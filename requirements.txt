@@ -1,4 +1,0 @@
-
-PySide6-Essentials>=6.8
-opencv-python-headless>=4.10
-pyinstaller>=6.10

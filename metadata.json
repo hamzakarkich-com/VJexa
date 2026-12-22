@@ -1,0 +1,5 @@
+{
+  "name": "VJexa",
+  "description": "Live visual performance and multi-layer video deck controller (web migration of VJexa / Mini Resolume).",
+  "requestFramePermissions": []
+}
