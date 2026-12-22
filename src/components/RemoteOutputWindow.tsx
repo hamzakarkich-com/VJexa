@@ -95,18 +95,21 @@ export function RemoteOutputWindow() {
             }
             const targetSec = Math.max(0, l.positionMs / 1000);
             const startPlayback = () => {
-              if (targetSec > 0 && Number.isFinite(v.duration)) {
-                try {
-                  v.currentTime = Math.min(targetSec, v.duration);
-                } catch {
-                  // ignore seek race before ready
+              if (Number.isFinite(v.duration)) {
+                const desiredSec = l.ended ? v.duration : targetSec;
+                if (desiredSec > 0) {
+                  try {
+                    v.currentTime = Math.min(desiredSec, v.duration);
+                  } catch {
+                    // ignore seek race before ready
+                  }
                 }
               }
-              if (l.playing) v.play().catch(() => {});
+              if (l.playing && !l.ended) v.play().catch(() => {});
             };
             v.addEventListener('loadedmetadata', startPlayback, { once: true, signal: controller.signal });
             v.addEventListener('loadeddata', () => {
-              if (l.playing && v.paused) v.play().catch(() => {});
+              if (l.playing && !l.ended && v.paused) v.play().catch(() => {});
             }, { once: true, signal: controller.signal });
             v.src = l.sourceUrl;
             hostRef.current?.appendChild(v);
@@ -124,6 +127,20 @@ export function RemoteOutputWindow() {
           elementsRef.current.set(l.id, el);
         } else if (el instanceof HTMLVideoElement) {
           el.loop = l.loop;
+          if (l.ended && !l.loop) {
+            if (!el.paused) el.pause();
+            if (el.readyState >= 1 && Number.isFinite(el.duration) && el.duration > 0) {
+              const distFromEnd = Math.abs(el.duration - el.currentTime);
+              if (distFromEnd > 0.35) {
+                try {
+                  el.currentTime = el.duration;
+                } catch {
+                  // ignore seek race
+                }
+              }
+            }
+            continue;
+          }
           if (el.readyState >= 1) {
             const drift = Math.abs(el.currentTime - l.positionMs / 1000);
             if (drift > 0.35) {

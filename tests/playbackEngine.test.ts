@@ -165,4 +165,41 @@ describe('PlaybackEngine', () => {
     engine.dispose();
     host.remove();
   });
+
+  it('holds the final frame on ended for non-looping videos and replays cleanly from start', () => {
+    const clip = { ...makeClip('once', 'video'), loop: false };
+    const layer = engine.triggerClip(clip, 'http://asset.localhost/C%3A%5Cintro.mp4');
+    const videoEl = host.querySelector('video');
+    expect(videoEl).not.toBeNull();
+
+    videoEl?.dispatchEvent(new Event('ended'));
+
+    // Layer and video element must stay mounted so preview and output keep showing the last frame
+    expect(engine.getLayers()).toHaveLength(1);
+    expect(host.querySelector('video')).toBe(videoEl);
+    const held = engine.getLayers()[0];
+    expect(held.playing).toBe(false);
+    expect(held.ended).toBe(true);
+    expect(engine.getSnapshot().layers?.[0]?.ended).toBe(true);
+
+    // resumeAll must not unexpectedly restart finished clips holding their last frame
+    engine.resumeAll();
+    expect(engine.getLayers()[0].playing).toBe(false);
+    expect(engine.getLayers()[0].ended).toBe(true);
+
+    // Clicking Play/Replay on the ended layer resets to start and plays
+    engine.togglePlayPause(layer.id);
+    const replayed = engine.getLayers()[0];
+    expect(replayed.playing).toBe(true);
+    expect(replayed.ended).toBe(false);
+    expect(replayed.positionMs).toBe(0);
+
+    // Manual stop clears the held layer cleanly
+    engine.stopLayer(layer.id);
+    expect(engine.getLayers()).toHaveLength(0);
+    expect(host.querySelector('video')).toBeNull();
+
+    engine.dispose();
+    host.remove();
+  });
 });

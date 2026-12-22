@@ -86,6 +86,8 @@ export interface LayerState {
   zIndex: number;
   enabled: boolean;
   playing: boolean;
+  /** True when a non-looping video has finished and is holding its final frame */
+  ended?: boolean;
   volume: number;
   opacity: number;
   blendMode: BlendMode;
@@ -244,6 +246,7 @@ export interface SceneSyncMessage {
     zIndex: number;
     enabled: boolean;
     playing: boolean;
+    ended?: boolean;
     opacity: number;
     blendMode: BlendMode;
     fadeFactor: number;

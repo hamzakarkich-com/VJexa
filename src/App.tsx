@@ -674,6 +674,15 @@ function VJexaStudio() {
     []
   );
 
+  // Backfill missing video/image thumbnails whenever PlaybackEngine decodes a frame
+  useEffect(() => {
+    engine.setThumbnailHandler((path, thumbnail) => {
+      if (thumbnail) {
+        updateAssetMetadata(path, { thumbnail });
+      }
+    });
+  }, [engine, updateAssetMetadata]);
+
   // Import native disk paths (Tauri v2 Windows desktop)
   const importNativePaths = useCallback(
     async (paths: string[], targetDeckId?: string, createNewDeckName?: string) => {
@@ -932,8 +941,15 @@ function VJexaStudio() {
       mediaUrlMapRef.current.set(targetPath, url);
 
       setMedia((prev) =>
-        prev.map((m) => (m.path === targetPath ? { ...m, url, available: true } : m))
+        prev.map((m) =>
+          m.path === targetPath
+            ? { ...m, url, available: true, thumbnail: mediaType === 'image' ? url : m.thumbnail }
+            : m
+        )
       );
+      if (mediaType === 'image') {
+        updateAssetMetadata(targetPath, { thumbnail: url });
+      }
 
       probeAndThumbnail(url, mediaType).then((info) => {
         updateAssetMetadata(targetPath, info);
@@ -1150,8 +1166,64 @@ function VJexaStudio() {
           : `Opened ${fileName}`,
         5500
       );
+
+      // Regenerate thumbnails for all available media when reopening a project or autosave
+      const toThumb = loadedMedia.filter((m) => m.available && m.url);
+      if (toThumb.length > 0) {
+        void (async () => {
+          for (const asset of toThumb) {
+            if (!asset.url) continue;
+            try {
+              let thumb = asset.thumbnail || '';
+              let duration = asset.duration;
+              let durationSec = asset.durationSec || 0;
+              let width = asset.width;
+              let height = asset.height;
+              let codec = asset.codec;
+              let hasAudio = asset.hasAudio;
+
+              if (tauri && asset.mediaType === 'video') {
+                const probe = await nativeProbeMedia(asset.path);
+                if (probe) {
+                  width = probe.width || width;
+                  height = probe.height || height;
+                  durationSec = probe.duration_sec || durationSec;
+                  duration = durationSec > 0 ? formatTimeSec(durationSec) : duration;
+                  codec = probe.codec ?? codec;
+                  hasAudio = probe.has_audio ?? hasAudio;
+                }
+                const nativeThumb = await nativeGenerateThumbnail(asset.path);
+                if (nativeThumb) thumb = nativeThumb;
+              }
+
+              if (!thumb || (asset.mediaType === 'image' && thumb === asset.url)) {
+                const info = await probeAndThumbnail(asset.url, asset.mediaType);
+                thumb = info.thumbnail || thumb;
+                duration = duration || info.duration;
+                durationSec = durationSec || info.durationSec;
+                width = width ?? info.width;
+                height = height ?? info.height;
+              }
+
+              if (thumb) {
+                updateAssetMetadata(asset.path, {
+                  thumbnail: thumb,
+                  duration,
+                  durationSec,
+                  width,
+                  height,
+                  codec,
+                  hasAudio,
+                });
+              }
+            } catch {
+              // Ignore individual background thumbnail failures
+            }
+          }
+        })();
+      }
     },
-    [engine, showStatus]
+    [engine, showStatus, updateAssetMetadata]
   );
 
   const createFromTemplate = useCallback(
@@ -1573,6 +1645,19 @@ function VJexaStudio() {
     }
     return map;
   }, [layers]);
+
+  const thumbnailByPath = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of media) {
+      if (m.thumbnail) map.set(m.path, m.thumbnail);
+    }
+    for (const d of decks) {
+      for (const c of d.clips) {
+        if (c.thumbnail && !map.has(c.path)) map.set(c.path, c.thumbnail);
+      }
+    }
+    return map;
+  }, [media, decks]);
 
   const seekDisplayMs = seekDraftMs ?? selectedLayer?.positionMs ?? 0;
   const seekMaxMs = selectedLayer?.durationMs ?? 0;
@@ -2156,8 +2241,11 @@ function VJexaStudio() {
                       ? 'Active'
                       : activeLayer.playing
                       ? 'Playing'
+                      : activeLayer.ended
+                      ? 'Ended'
                       : 'Paused'
                     : 'Ready';
+                  const clipThumb = clip.thumbnail || thumbnailByPath.get(clip.path);
 
                   return (
                     <div
@@ -2213,9 +2301,9 @@ function VJexaStudio() {
                       }`}
                     >
                       <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-black">
-                        {clip.thumbnail ? (
+                        {clipThumb ? (
                           <img
-                            src={clip.thumbnail}
+                            src={clipThumb}
                             alt={clip.name}
                             draggable={false}
                             referrerPolicy="no-referrer"
@@ -2323,10 +2411,12 @@ function VJexaStudio() {
                 >
                   {selectedLayer?.playing ? (
                     <Pause className="h-3.5 w-3.5 shrink-0 text-vj-secondary" />
+                  ) : selectedLayer?.ended ? (
+                    <RotateCcw className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
                   ) : (
                     <Play className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
                   )}
-                  {selectedLayer?.playing ? 'Pause' : 'Play'}
+                  {selectedLayer?.playing ? 'Pause' : selectedLayer?.ended ? 'Replay' : 'Play'}
                 </button>
                 <button
                   type="button"
@@ -2590,6 +2680,22 @@ function VJexaStudio() {
                         {l.enabled ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                       </button>
 
+                      <div className="flex h-[28px] w-[44px] shrink-0 items-center justify-center overflow-hidden rounded border border-vj-border/60 bg-black">
+                        {thumbnailByPath.get(l.path) ? (
+                          <img
+                            src={thumbnailByPath.get(l.path)}
+                            alt={l.name}
+                            draggable={false}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : l.mediaType === 'image' ? (
+                          <ImageIcon className="h-3.5 w-3.5 text-vj-text-faint" />
+                        ) : (
+                          <Film className="h-3.5 w-3.5 text-vj-text-faint" />
+                        )}
+                      </div>
+
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[12px] font-medium text-vj-text">
                           {l.name}
@@ -2607,7 +2713,15 @@ function VJexaStudio() {
                           {l.mediaType === 'video' && (
                             <>
                               <span aria-hidden="true"> · </span>
-                              <span>{l.fadingOut ? 'Fading out' : l.playing ? 'Playing' : 'Paused'}</span>
+                              <span className={l.ended ? 'text-vj-secondary-text' : ''}>
+                                {l.fadingOut
+                                  ? 'Fading out'
+                                  : l.playing
+                                  ? 'Playing'
+                                  : l.ended
+                                  ? 'Ended'
+                                  : 'Paused'}
+                              </span>
                             </>
                           )}
                         </div>

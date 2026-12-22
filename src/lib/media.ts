@@ -222,6 +222,42 @@ export function assetToClip(asset: MediaAsset): Clip {
 }
 
 /**
+ * Captures a crisp 320x180 JPEG thumbnail from an already-decoded video or image element.
+ * Returns an empty string if the element is not ready or canvas readback is blocked.
+ */
+export function captureLiveThumbnail(el: HTMLVideoElement | HTMLImageElement): string {
+  try {
+    let mediaW = 0;
+    let mediaH = 0;
+    if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      if (el.readyState < 2 || el.videoWidth === 0 || el.videoHeight === 0) return '';
+      mediaW = el.videoWidth;
+      mediaH = el.videoHeight;
+    } else if (typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement) {
+      if (!el.complete || el.naturalWidth === 0 || el.naturalHeight === 0) return '';
+      mediaW = el.naturalWidth;
+      mediaH = el.naturalHeight;
+    } else {
+      return '';
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    ctx.fillStyle = '#090a0e';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const scale = Math.min(canvas.width / mediaW, canvas.height / mediaH);
+    const w = mediaW * scale;
+    const h = mediaH * scale;
+    ctx.drawImage(el, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Generates real 320x180 JPEG thumbnail and extracts dimensions/duration
  * for either video or image media URLs.
  */
@@ -249,41 +285,9 @@ export function probeAndThumbnail(
           resolve({ thumbnail: url, duration: 'Still', durationSec: 0, error: ok ? undefined : 'Image failed to load' });
           return;
         }
-        try {
-          const canvas = document.createElement('canvas');
-          canvas.width = 320;
-          canvas.height = 180;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.fillStyle = '#090a0e';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            const scale = Math.min(
-              canvas.width / img.naturalWidth,
-              canvas.height / img.naturalHeight
-            );
-            const w = img.naturalWidth * scale;
-            const h = img.naturalHeight * scale;
-            ctx.drawImage(
-              img,
-              (canvas.width - w) / 2,
-              (canvas.height - h) / 2,
-              w,
-              h
-            );
-            resolve({
-              thumbnail: canvas.toDataURL('image/jpeg', 0.82),
-              duration: 'Still',
-              durationSec: 0,
-              width: img.naturalWidth,
-              height: img.naturalHeight,
-            });
-            return;
-          }
-        } catch {
-          // Canvas security fallback: use live URL directly
-        }
+        const liveThumb = captureLiveThumbnail(img);
         resolve({
-          thumbnail: url,
+          thumbnail: liveThumb || url,
           duration: 'Still',
           durationSec: 0,
           width: img.naturalWidth,
@@ -300,13 +304,14 @@ export function probeAndThumbnail(
     const video = document.createElement('video');
     video.muted = true;
     video.playsInline = true;
-    video.preload = 'metadata';
+    video.preload = 'auto';
     if (isCrossOriginHttpUrl(url)) {
       video.crossOrigin = 'anonymous';
     }
     video.src = url;
 
     let settled = false;
+    let sought = false;
     const finish = (
       thumbnail: string,
       durationSec: number,
@@ -318,6 +323,7 @@ export function probeAndThumbnail(
       settled = true;
       clearTimeout(timer);
       video.onloadedmetadata = null;
+      video.onloadeddata = null;
       video.onseeked = null;
       video.onerror = null;
       video.pause();
@@ -333,60 +339,45 @@ export function probeAndThumbnail(
       });
     };
 
+    const captureNow = (dur: number) => {
+      const thumb = captureLiveThumbnail(video);
+      finish(thumb, dur, video.videoWidth || undefined, video.videoHeight || undefined);
+    };
+
     const timer = window.setTimeout(() => {
-      finish('', Number.isFinite(video.duration) ? video.duration : 0, video.videoWidth || undefined, video.videoHeight || undefined);
-    }, 6000);
+      const dur = Number.isFinite(video.duration) ? video.duration : 0;
+      captureNow(dur);
+    }, 8000);
 
     video.onerror = () => finish('', 0, undefined, undefined, 'Unsupported codec or unreadable video file');
-
-    const capture = (dur: number) => {
-      try {
-        const canvas = document.createElement('canvas');
-        canvas.width = 320;
-        canvas.height = 180;
-        const ctx = canvas.getContext('2d');
-        if (ctx && video.videoWidth > 0 && video.videoHeight > 0) {
-          ctx.fillStyle = '#090a0e';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          const scale = Math.min(
-            canvas.width / video.videoWidth,
-            canvas.height / video.videoHeight
-          );
-          const w = video.videoWidth * scale;
-          const h = video.videoHeight * scale;
-          ctx.drawImage(
-            video,
-            (canvas.width - w) / 2,
-            (canvas.height - h) / 2,
-            w,
-            h
-          );
-          finish(canvas.toDataURL('image/jpeg', 0.82), dur, video.videoWidth, video.videoHeight);
-          return;
-        }
-      } catch {
-        // Fallback when codec cannot be painted
-      }
-      finish('', dur, video.videoWidth || undefined, video.videoHeight || undefined);
-    };
 
     video.onloadedmetadata = () => {
       const dur = Number.isFinite(video.duration) ? video.duration : 0;
       const seekTime = dur > 0 ? Math.min(dur * 0.1, 1.0) : 0;
-      if (seekTime <= 0.01) {
-        capture(dur);
-      } else {
+      if (seekTime > 0.01) {
         try {
+          sought = true;
           video.currentTime = seekTime;
+          return;
         } catch {
-          capture(dur);
+          sought = false;
         }
+      }
+      if (video.readyState >= 2 && video.videoWidth > 0) {
+        captureNow(dur);
+      }
+    };
+
+    video.onloadeddata = () => {
+      if (!sought && video.videoWidth > 0) {
+        const dur = Number.isFinite(video.duration) ? video.duration : 0;
+        captureNow(dur);
       }
     };
 
     video.onseeked = () => {
       const dur = Number.isFinite(video.duration) ? video.duration : 0;
-      capture(dur);
+      captureNow(dur);
     };
   });
 }

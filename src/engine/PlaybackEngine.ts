@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import {
   blendModeToCompositeOp,
+  captureLiveThumbnail,
   clamp,
   isCrossOriginHttpUrl,
   normalizeBlendMode,
@@ -56,6 +57,8 @@ export class PlaybackEngine {
   private outputWidth = 1920;
   private outputHeight = 1080;
   private onErrorCb?: (message: string) => void;
+  private onThumbnailCb?: (path: string, thumbnail: string) => void;
+  private capturedThumbPaths = new Set<string>();
   private tickTimer: number | null = null;
   private lastSyncBroadcastAt = 0;
   private totalErrors = 0;
@@ -67,6 +70,19 @@ export class PlaybackEngine {
 
   public setErrorHandler(cb: (message: string) => void): void {
     this.onErrorCb = cb;
+  }
+
+  public setThumbnailHandler(cb: (path: string, thumbnail: string) => void): void {
+    this.onThumbnailCb = cb;
+  }
+
+  private tryCaptureThumbnail(path: string, el: HTMLVideoElement | HTMLImageElement): void {
+    if (!this.onThumbnailCb || !path || this.capturedThumbPaths.has(path)) return;
+    const dataUrl = captureLiveThumbnail(el);
+    if (dataUrl) {
+      this.capturedThumbPaths.add(path);
+      this.onThumbnailCb(path, dataUrl);
+    }
   }
 
   public subscribe(listener: Listener): () => void {
@@ -114,14 +130,17 @@ export class PlaybackEngine {
             ? Math.floor(el.duration * 1000)
             : layer.durationMs;
         const playing = !el.paused && !el.ended;
+        const ended = !layer.loop && el.ended;
         if (
           Math.abs(posMs - layer.positionMs) > 60 ||
           durMs !== layer.durationMs ||
-          playing !== layer.playing
+          playing !== layer.playing ||
+          ended !== Boolean(layer.ended)
         ) {
           layer.positionMs = posMs;
           layer.durationMs = durMs;
           layer.playing = playing;
+          layer.ended = ended;
           changed = true;
         }
       }
@@ -161,6 +180,7 @@ export class PlaybackEngine {
         zIndex: l.zIndex,
         enabled: l.enabled,
         playing: l.playing,
+        ended: Boolean(l.ended),
         opacity: l.opacity,
         blendMode: l.blendMode,
         fadeFactor: l.fadeFactor,
@@ -373,6 +393,7 @@ export class PlaybackEngine {
       zIndex: this.zCounter,
       enabled: true,
       playing: clip.mediaType === 'video' && !this.blackout,
+      ended: false,
       volume: clip.mediaType === 'video' ? clamp(clip.volume, 0, 100) : 0,
       opacity: clamp(clip.opacity, 0, 100),
       blendMode: normalizeBlendMode(clip.blendMode),
@@ -405,6 +426,7 @@ export class PlaybackEngine {
             const cur = this.layers.find((l) => l.id === layerId);
             if (cur) {
               cur.playing = true;
+              cur.ended = false;
               this.emit();
             }
           },
@@ -417,6 +439,7 @@ export class PlaybackEngine {
             const cur = this.layers.find((l) => l.id === layerId);
             if (cur) {
               cur.playing = true;
+              cur.ended = false;
               this.emit(false);
             }
           },
@@ -440,7 +463,14 @@ export class PlaybackEngine {
           () => {
             const cur = this.layers.find((l) => l.id === layerId);
             if (cur && !cur.loop) {
-              this.stopLayer(layerId);
+              // Hold the final decoded video frame on screen until stopped or re-triggered
+              cur.playing = false;
+              cur.ended = true;
+              if (Number.isFinite(video.duration) && video.duration > 0) {
+                cur.durationMs = Math.floor(video.duration * 1000);
+                cur.positionMs = cur.durationMs;
+              }
+              this.emit();
             }
           },
           { signal }
@@ -461,6 +491,7 @@ export class PlaybackEngine {
         // Repaint as soon as a decoded video frame is ready or seeked (even while paused)
         const emitFrameReady = () => {
           if (this.elements.has(layerId)) {
+            this.tryCaptureThumbnail(clip.path, video);
             this.emit(false);
           }
         };
@@ -515,6 +546,7 @@ export class PlaybackEngine {
           'load',
           () => {
             if (this.elements.has(layerId)) {
+              this.tryCaptureThumbnail(clip.path, img);
               this.emit(false);
             }
           },
@@ -601,15 +633,30 @@ export class PlaybackEngine {
     if (!layer || layer.mediaType !== 'video') return;
     const el = this.elements.get(layerId);
     if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
-      if (el.paused) {
-        el.play?.().catch(() => {});
+      if (el.paused || el.ended || layer.ended) {
+        if (el.ended || layer.ended) {
+          try {
+            el.currentTime = 0;
+          } catch {
+            // Ignore seek errors before metadata is ready
+          }
+          layer.positionMs = 0;
+          layer.ended = false;
+        }
+        el.play?.()?.catch?.(() => {});
         layer.playing = true;
       } else {
         el.pause?.();
         layer.playing = false;
       }
     } else {
-      layer.playing = !layer.playing;
+      if (layer.ended) {
+        layer.positionMs = 0;
+        layer.ended = false;
+        layer.playing = true;
+      } else {
+        layer.playing = !layer.playing;
+      }
     }
     this.emit();
   }
@@ -627,6 +674,9 @@ export class PlaybackEngine {
       }
     }
     layer.positionMs = clampedMs;
+    if (layer.durationMs <= 0 || clampedMs < layer.durationMs - 50) {
+      layer.ended = false;
+    }
     this.emit();
   }
 
@@ -656,7 +706,7 @@ export class PlaybackEngine {
       if (!layer || layer.mediaType !== 'video') continue;
       const el = this.elements.get(id);
       if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
-        el.play?.().catch(() => {});
+        el.play?.()?.catch?.(() => {});
       }
       layer.playing = true;
     }
@@ -664,7 +714,7 @@ export class PlaybackEngine {
   }
 
   public resumeAll(): void {
-    this.resumeByIds(this.layers.map((l) => l.id));
+    this.resumeByIds(this.layers.filter((l) => !l.ended).map((l) => l.id));
   }
 
   private stopLayerInternal(layerId: string): void {
