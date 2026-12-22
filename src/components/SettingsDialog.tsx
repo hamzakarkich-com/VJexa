@@ -1,40 +1,90 @@
-import { useState } from 'react';
-import { Monitor, Keyboard, SlidersHorizontal, X } from 'lucide-react';
-import type { OutputSettings, ShortcutActionName } from '../types';
-import { RESOLUTION_PRESETS } from '../lib/media';
+import { useEffect, useState } from 'react';
+import { Cpu, Download, Keyboard, Monitor, SlidersHorizontal, X } from 'lucide-react';
+import type {
+  AvailableUpdateInfo,
+  EngineCapabilities,
+  EngineMetrics,
+  GridSize,
+  OutputSettings,
+  RemoteAnnouncement,
+  ShortcutActionName,
+  UpdatePreferences,
+  UpdateStatus,
+  UpdaterStatusInfo,
+} from '../types';
+import type { DownloadProgress } from '../lib/updater';
+import { APP_VERSION, RESOLUTION_PRESETS } from '../lib/media';
 import {
   DEFAULT_SHORTCUTS,
   SHORTCUT_NAMES,
   eventToKeyString,
   findShortcutConflict,
 } from '../lib/shortcuts';
-import { isTauriRuntime } from '../lib/tauriBridge';
+import { isTauriRuntime, nativeCheckEngineCapabilities } from '../lib/tauriBridge';
+import { UpdateCenterTab } from './UpdateCenter';
+
+type SettingsTabId = 'output' | 'shortcuts' | 'preferences' | 'engine' | 'updates';
 
 interface SettingsDialogProps {
   settings: OutputSettings;
   shortcuts: Record<ShortcutActionName, string>;
+  engineMetrics: EngineMetrics;
+  updateState: {
+    status: UpdateStatus;
+    statusMessage: string;
+    availableUpdate: AvailableUpdateInfo | null;
+    progress: DownloadProgress | null;
+    prefs: UpdatePreferences;
+    updaterStatus: UpdaterStatusInfo | null;
+    announcements: RemoteAnnouncement[];
+    onCheckNow: () => void;
+    onToggleAutoCheck: (enabled: boolean) => void;
+    onUpdateNow: () => void;
+    onRemindLater: () => void;
+  };
   onSaveSettings: (next: OutputSettings) => void;
   onSaveShortcuts: (next: Record<ShortcutActionName, string>) => void;
   onClose: () => void;
-  initialTab?: 'output' | 'shortcuts' | 'preferences';
+  initialTab?: SettingsTabId;
 }
 
 export function SettingsDialog({
   settings,
   shortcuts,
+  engineMetrics,
+  updateState,
   onSaveSettings,
   onSaveShortcuts,
   onClose,
   initialTab = 'output',
 }: SettingsDialogProps) {
-  const [tab, setTab] = useState<'output' | 'shortcuts' | 'preferences'>(initialTab);
+  const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [draftSettings, setDraftSettings] = useState<OutputSettings>({ ...settings });
   const [draftShortcuts, setDraftShortcuts] = useState<Record<ShortcutActionName, string>>({
     ...shortcuts,
   });
   const [recording, setRecording] = useState<ShortcutActionName | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
   const isTauri = isTauriRuntime();
+
+  useEffect(() => {
+    let active = true;
+    nativeCheckEngineCapabilities().then((caps) => {
+      if (active) setCapabilities(caps);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !recording) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, recording]);
 
   const handleSave = () => {
     const conflict = findShortcutConflict(draftShortcuts);
@@ -51,13 +101,29 @@ export function SettingsDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-      <div className="flex max-h-[88vh] w-[580px] max-w-full flex-col rounded-lg border border-[#2d3345] bg-[#151821] shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-dialog-title"
+        className="flex max-h-[88vh] w-[620px] max-w-full flex-col rounded-lg border border-[#2d3345] bg-[#151821] shadow-2xl"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#262b38] px-5 py-3.5">
-          <h2 className="text-[15px] font-semibold tracking-tight text-[#e6e9f2]">
-            Settings
-          </h2>
+          <div className="flex items-baseline gap-2">
+            <h2
+              id="settings-dialog-title"
+              className="text-[15px] font-semibold tracking-tight text-[#e6e9f2]"
+            >
+              Settings
+            </h2>
+            <span className="font-mono text-[11px] text-[#7c8499]">v{APP_VERSION}</span>
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -69,11 +135,13 @@ export function SettingsDialog({
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-1 border-b border-[#262b38] bg-[#12141c] px-5 pt-2">
+        <div role="tablist" className="flex gap-1 overflow-x-auto border-b border-[#262b38] bg-[#12141c] px-5 pt-2">
           {[
             { id: 'output' as const, label: 'Output', icon: Monitor },
             { id: 'shortcuts' as const, label: 'Shortcuts', icon: Keyboard },
             { id: 'preferences' as const, label: 'Preferences', icon: SlidersHorizontal },
+            { id: 'engine' as const, label: 'Media Engine', icon: Cpu },
+            { id: 'updates' as const, label: 'Updates', icon: Download },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -81,6 +149,8 @@ export function SettingsDialog({
               <button
                 key={item.id}
                 type="button"
+                role="tab"
+                aria-selected={active}
                 onClick={() => {
                   setTab(item.id);
                   setError(null);
@@ -137,10 +207,11 @@ export function SettingsDialog({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="mb-1.5 block text-[12px] text-[#939bb0]">
+                  <label htmlFor="settings-width" className="mb-1.5 block text-[12px] text-[#939bb0]">
                     Custom width (px)
                   </label>
                   <input
+                    id="settings-width"
                     type="number"
                     min={320}
                     max={7680}
@@ -152,10 +223,11 @@ export function SettingsDialog({
                   />
                 </div>
                 <div>
-                  <label className="mb-1.5 block text-[12px] text-[#939bb0]">
+                  <label htmlFor="settings-height" className="mb-1.5 block text-[12px] text-[#939bb0]">
                     Custom height (px)
                   </label>
                   <input
+                    id="settings-height"
                     type="number"
                     min={180}
                     max={4320}
@@ -170,10 +242,11 @@ export function SettingsDialog({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="mb-1.5 block text-[12px] text-[#939bb0]">
+                  <label htmlFor="settings-fit" className="mb-1.5 block text-[12px] text-[#939bb0]">
                     Scaling mode
                   </label>
                   <select
+                    id="settings-fit"
                     value={draftSettings.fitMode}
                     onChange={(e) =>
                       setDraftSettings((s) => ({
@@ -189,10 +262,11 @@ export function SettingsDialog({
                 </div>
 
                 <div>
-                  <label className="mb-1.5 block text-[12px] text-[#939bb0]">
+                  <label htmlFor="settings-fade" className="mb-1.5 block text-[12px] text-[#939bb0]">
                     Default transition
                   </label>
                   <select
+                    id="settings-fade"
                     value={draftSettings.defaultTransitionMs}
                     onChange={(e) =>
                       setDraftSettings((s) => ({
@@ -203,9 +277,11 @@ export function SettingsDialog({
                     className="w-full rounded-md border border-[#262b38] bg-[#0e1015] px-3 py-1.5 text-[12px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5] cursor-pointer"
                   >
                     <option value={0}>Cut (0 ms)</option>
+                    <option value={250}>Fade 0.25 s</option>
                     <option value={500}>Fade 0.5 s</option>
                     <option value={1000}>Fade 1.0 s</option>
                     <option value={2000}>Fade 2.0 s</option>
+                    <option value={3000}>Fade 3.0 s</option>
                   </select>
                 </div>
               </div>
@@ -219,7 +295,10 @@ export function SettingsDialog({
               </p>
 
               {error && (
-                <div className="mb-3 rounded-md border border-[#dc424f]/60 bg-[#3a1a1f] px-3 py-2 text-[12px] text-[#fca5a5]">
+                <div
+                  role="alert"
+                  className="mb-3 rounded-md border border-[#dc424f]/60 bg-[#3a1a1f] px-3 py-2 text-[12px] text-[#fca5a5]"
+                >
                   {error}
                 </div>
               )}
@@ -299,10 +378,13 @@ export function SettingsDialog({
             <div className="space-y-4">
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-[12px]">
-                  <label className="font-medium text-[#cbd1df]">Maximum active layers</label>
+                  <label htmlFor="settings-max-layers" className="font-medium text-[#cbd1df]">
+                    Maximum active layers
+                  </label>
                   <span className="font-mono text-[#a5a3ff]">{draftSettings.maxLayers}</span>
                 </div>
                 <input
+                  id="settings-max-layers"
                   type="range"
                   min={2}
                   max={16}
@@ -315,6 +397,28 @@ export function SettingsDialog({
                 <p className="mt-1 text-[11px] text-[#7c8499]">
                   Lower caps help maintain smooth frame pacing when compositing multiple high-resolution videos simultaneously.
                 </p>
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-[#cbd1df]">
+                  Clip grid size
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['compact', 'normal', 'large'] as GridSize[]).map((size) => (
+                    <button
+                      key={size}
+                      type="button"
+                      onClick={() => setDraftSettings((s) => ({ ...s, gridSize: size }))}
+                      className={`rounded-md border px-3 py-1.5 text-[12px] capitalize cursor-pointer ${
+                        draftSettings.gridSize === size
+                          ? 'border-[#6e6bf5] bg-[#222342] text-[#e6e9f2]'
+                          : 'border-[#262b38] bg-[#0e1015] text-[#cbd1df] hover:border-[#3c4358]'
+                      }`}
+                    >
+                      {size}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <label className="flex items-start gap-2.5 rounded-md border border-[#262b38] bg-[#0e1015] p-3 cursor-pointer">
@@ -336,15 +440,113 @@ export function SettingsDialog({
                 </div>
               </label>
 
-              <div className="border-t border-[#262b38] pt-3 text-[12px] text-[#939bb0]">
-                <div className="mb-1 font-medium text-[#cbd1df]">Runtime environment</div>
-                <p className="leading-relaxed">
-                  {isTauri
-                    ? 'Running inside the native Tauri v2 Windows desktop shell with direct file access, multi-monitor output windows, and Rust backend integration.'
-                    : 'Running in browser preview mode. When built with Tauri v2 on Windows, native folder scanning, ffprobe/ffmpeg thumbnailing, atomic JSON saving, and secondary-monitor fullscreen windows activate automatically.'}
+              <label className="flex items-start gap-2.5 rounded-md border border-[#262b38] bg-[#0e1015] p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draftSettings.autosaveEnabled}
+                  onChange={(e) =>
+                    setDraftSettings((s) => ({ ...s, autosaveEnabled: e.target.checked }))
+                  }
+                  className="vj-check mt-0.5"
+                />
+                <div>
+                  <div className="text-[12px] font-medium text-[#e6e9f2]">
+                    Enable autosave &amp; crash recovery
+                  </div>
+                  <div className="text-[11px] text-[#7c8499]">
+                    Periodically saves show structure locally so unsaved edits can be recovered after an unexpected close.
+                  </div>
+                </div>
+              </label>
+            </div>
+          )}
+
+          {tab === 'engine' && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-2.5">
+                {[
+                  {
+                    label: 'Runtime',
+                    value: isTauri ? 'Tauri v2 Desktop' : 'Web Browser Preview',
+                  },
+                  {
+                    label: 'Compositor',
+                    value: isTauri ? 'WebView2 HTML5 Canvas2D' : 'Browser HTML5 Canvas2D',
+                  },
+                  {
+                    label: 'FFmpeg (thumbnails)',
+                    value: capabilities?.ffmpegAvailable ? capabilities.ffmpegVersion || 'Detected' : 'Not detected',
+                  },
+                  {
+                    label: 'ffprobe (metadata)',
+                    value: capabilities?.ffprobeAvailable ? capabilities.ffprobeVersion || 'Detected' : 'Not detected',
+                  },
+                  {
+                    label: 'Active layers',
+                    value: `${engineMetrics.activeLayers} (${engineMetrics.playingVideos} video playing, ${engineMetrics.imageLayers} image)`,
+                  },
+                  {
+                    label: 'Hardware accel',
+                    value: 'Not verified (HTML5 / WebView2)',
+                  },
+                ].map((row) => (
+                  <div
+                    key={row.label}
+                    className="rounded-md border border-[#262b38] bg-[#0e1015] px-3 py-2"
+                  >
+                    <div className="text-[10px] uppercase tracking-wider text-[#7c8499]">
+                      {row.label}
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-[#e6e9f2]">
+                      {row.value}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="rounded-md border border-[#262b38] bg-[#0e1015] p-3">
+                <div className="mb-1.5 text-[12px] font-medium text-[#cbd1df]">
+                  Live render diagnostics
+                </div>
+                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] text-[#a8b0c4]">
+                  <div>Fading: {engineMetrics.fadingLayers}</div>
+                  <div>Last draw: {engineMetrics.lastRenderMs.toFixed(2)} ms</div>
+                  <div>Media errors: {engineMetrics.totalErrors}</div>
+                </div>
+              </div>
+
+              <div className="rounded-md border border-[#3a2f18] bg-[#1e1910] p-3 text-[11px] leading-relaxed text-[#e6cf99]">
+                <div className="mb-1 font-semibold text-[#fbbf24]">
+                  Media Engine Transparency Note
+                </div>
+                <p>
+                  VJexa v{APP_VERSION} currently composites video and image layers with the HTML5/WebView2 2D Canvas engine. While it supports multi-layer playback, blend modes, crossfades, and secondary-monitor output, it is not equivalent to a dedicated native libmpv or FFmpeg GPU shader engine for high-bitrate ProRes/HAP/4K live sets.
                 </p>
+                {capabilities && capabilities.notes.length > 0 && (
+                  <ul className="mt-2 list-disc space-y-1 pl-4 text-[#d8c49a]">
+                    {capabilities.notes.map((n) => (
+                      <li key={n}>{n}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
+          )}
+
+          {tab === 'updates' && (
+            <UpdateCenterTab
+              status={updateState.status}
+              statusMessage={updateState.statusMessage}
+              availableUpdate={updateState.availableUpdate}
+              progress={updateState.progress}
+              updatePrefs={updateState.prefs}
+              updaterStatus={updateState.updaterStatus}
+              announcements={updateState.announcements}
+              onCheckNow={updateState.onCheckNow}
+              onToggleAutoCheck={updateState.onToggleAutoCheck}
+              onUpdateNow={updateState.onUpdateNow}
+              onRemindLater={updateState.onRemindLater}
+            />
           )}
         </div>
 

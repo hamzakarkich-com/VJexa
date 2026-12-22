@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SceneSyncMessage } from '../types';
-import { broadcastSceneSync, subscribeSceneSync } from '../lib/tauriBridge';
+import { blendModeToCompositeOp, clamp, isCrossOriginHttpUrl } from '../lib/media';
+import {
+  broadcastSceneSync,
+  nativeCloseOutputWindow,
+  subscribeSceneSync,
+} from '../lib/tauriBridge';
 
 /**
  * Independent fullscreen output surface used by Tauri's secondary-monitor
@@ -11,6 +16,7 @@ export function RemoteOutputWindow() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const elementsRef = useRef<Map<string, HTMLVideoElement | HTMLImageElement>>(new Map());
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const stateRef = useRef<SceneSyncMessage>({
     type: 'STATE_SNAPSHOT',
     layers: [],
@@ -23,23 +29,51 @@ export function RemoteOutputWindow() {
   const [dims, setDims] = useState({ w: 1920, h: 1080 });
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        broadcastSceneSync({ type: 'OUTPUT_CLOSED' });
+        void nativeCloseOutputWindow().catch(() => {
+          window.close();
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    const removeElement = (id: string) => {
+      const controller = abortControllersRef.current.get(id);
+      if (controller) {
+        controller.abort();
+        abortControllersRef.current.delete(id);
+      }
+      const el = elementsRef.current.get(id);
+      if (el) {
+        elementsRef.current.delete(id);
+        if (el instanceof HTMLVideoElement) {
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+        }
+        el.remove();
+      }
+    };
+
     const syncElements = (snapshot: SceneSyncMessage) => {
       stateRef.current = snapshot;
       if (snapshot.outputWidth && snapshot.outputHeight) {
-        setDims({ w: snapshot.outputWidth, h: snapshot.outputHeight });
+        setDims((prev) =>
+          prev.w === snapshot.outputWidth && prev.h === snapshot.outputHeight
+            ? prev
+            : { w: snapshot.outputWidth!, h: snapshot.outputHeight! }
+        );
       }
       const nextIds = new Set((snapshot.layers || []).map((l) => l.id));
 
-      // Remove stale elements
-      for (const [id, el] of elementsRef.current.entries()) {
+      for (const id of [...elementsRef.current.keys()]) {
         if (!nextIds.has(id)) {
-          if (el instanceof HTMLVideoElement) {
-            el.pause();
-            el.removeAttribute('src');
-            el.load();
-          }
-          el.remove();
-          elementsRef.current.delete(id);
+          removeElement(id);
         }
       }
 
@@ -47,31 +81,54 @@ export function RemoteOutputWindow() {
       for (const l of snapshot.layers || []) {
         let el = elementsRef.current.get(l.id);
         if (!el) {
+          const controller = new AbortController();
+          abortControllersRef.current.set(l.id, controller);
+
           if (l.mediaType === 'video') {
             const v = document.createElement('video');
-            v.src = l.sourceUrl;
             v.muted = true;
             v.playsInline = true;
             v.loop = l.loop;
             v.preload = 'auto';
-            v.crossOrigin = 'anonymous';
-            v.currentTime = l.positionMs / 1000;
-            if (l.playing) v.play().catch(() => {});
+            if (isCrossOriginHttpUrl(l.sourceUrl)) {
+              v.crossOrigin = 'anonymous';
+            }
+            const targetSec = Math.max(0, l.positionMs / 1000);
+            v.addEventListener(
+              'loadedmetadata',
+              () => {
+                if (targetSec > 0 && Number.isFinite(v.duration)) {
+                  v.currentTime = Math.min(targetSec, v.duration);
+                }
+                if (l.playing) v.play().catch(() => {});
+              },
+              { once: true, signal: controller.signal }
+            );
+            v.src = l.sourceUrl;
             hostRef.current?.appendChild(v);
             el = v;
           } else {
             const img = document.createElement('img');
+            if (isCrossOriginHttpUrl(l.sourceUrl)) {
+              img.crossOrigin = 'anonymous';
+            }
+            img.alt = l.name;
             img.src = l.sourceUrl;
-            img.crossOrigin = 'anonymous';
             hostRef.current?.appendChild(img);
             el = img;
           }
           elementsRef.current.set(l.id, el);
         } else if (el instanceof HTMLVideoElement) {
           el.loop = l.loop;
-          const drift = Math.abs(el.currentTime - l.positionMs / 1000);
-          if (drift > 0.35) {
-            el.currentTime = l.positionMs / 1000;
+          if (el.readyState >= 1) {
+            const drift = Math.abs(el.currentTime - l.positionMs / 1000);
+            if (drift > 0.35) {
+              try {
+                el.currentTime = Math.max(0, l.positionMs / 1000);
+              } catch {
+                // ignore seek race
+              }
+            }
           }
           if (l.playing && el.paused) el.play().catch(() => {});
           if (!l.playing && !el.paused) el.pause();
@@ -88,15 +145,9 @@ export function RemoteOutputWindow() {
     const els = elementsRef.current;
     return () => {
       unsub();
-      els.forEach((el) => {
-        if (el instanceof HTMLVideoElement) {
-          el.pause();
-          el.removeAttribute('src');
-          el.load();
-        }
-        el.remove();
-      });
-      els.clear();
+      for (const id of [...els.keys()]) {
+        removeElement(id);
+      }
     };
   }, []);
 
@@ -104,21 +155,22 @@ export function RemoteOutputWindow() {
     let rafId = 0;
     const render = () => {
       const canvas = canvasRef.current;
-      const ctx = canvas?.getContext('2d');
+      const ctx = canvas?.getContext('2d', { alpha: false });
       const snap = stateRef.current;
       if (canvas && ctx) {
         const cw = canvas.width;
         const ch = canvas.height;
+        ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
         ctx.fillStyle = '#000000';
         ctx.fillRect(0, 0, cw, ch);
 
         if (!snap.blackout) {
           const ordered = [...(snap.layers || [])].sort((a, b) => a.zIndex - b.zIndex);
-          const masterOp = (snap.masterOpacity ?? 100) / 100;
+          const masterOp = clamp(snap.masterOpacity ?? 100, 0, 100) / 100;
           for (const l of ordered) {
             if (!l.enabled) continue;
-            const alpha = (l.opacity / 100) * masterOp * l.fadeFactor;
+            const alpha = (clamp(l.opacity, 0, 100) / 100) * masterOp * clamp(l.fadeFactor, 0, 1);
             if (alpha <= 0.001) continue;
             const el = elementsRef.current.get(l.id);
             if (!el) continue;
@@ -135,7 +187,8 @@ export function RemoteOutputWindow() {
               mh = el.naturalHeight;
             }
 
-            ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+            ctx.globalCompositeOperation = blendModeToCompositeOp(l.blendMode);
+            ctx.globalAlpha = clamp(alpha, 0, 1);
             const scale =
               snap.fitMode === 'cover'
                 ? Math.max(cw / mw, ch / mh)
@@ -144,6 +197,7 @@ export function RemoteOutputWindow() {
             const dh = mh * scale;
             ctx.drawImage(el, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
           }
+          ctx.globalCompositeOperation = 'source-over';
           ctx.globalAlpha = 1;
         }
       }
@@ -164,6 +218,7 @@ export function RemoteOutputWindow() {
         ref={canvasRef}
         width={dims.w}
         height={dims.h}
+        aria-label="VJexa live fullscreen output"
         className="h-full w-full bg-black object-contain"
       />
     </div>

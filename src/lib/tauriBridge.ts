@@ -1,9 +1,15 @@
-import type { MonitorInfo, OutputSettings, ProjectData, SceneSyncMessage } from '../types';
+import type {
+  EngineCapabilities,
+  MonitorInfo,
+  OutputSettings,
+  ProjectData,
+  SceneSyncMessage,
+} from '../types';
 
 /**
  * Runtime-safe bridge between the React frontend and Tauri v2's Rust backend.
- * In browser preview (Google AI Studio), cleanly uses web APIs / BroadcastChannel.
- * In the packaged Windows Tauri app, invokes real native Rust commands.
+ * In browser preview, cleanly uses web APIs / BroadcastChannel.
+ * In the packaged Windows Tauri app, invokes real native Rust commands and dialogs.
  */
 
 interface TauriInternals {
@@ -20,11 +26,13 @@ interface TauriEventModule {
 }
 
 function getTauriInternals(): TauriInternals | null {
+  if (typeof window === 'undefined') return null;
   const w = window as unknown as { __TAURI_INTERNALS__?: TauriInternals };
   return w.__TAURI_INTERNALS__ ?? null;
 }
 
 function getTauriEvent(): TauriEventModule | null {
+  if (typeof window === 'undefined') return null;
   const w = window as unknown as { __TAURI__?: { event?: TauriEventModule } };
   return w.__TAURI__?.event ?? null;
 }
@@ -35,7 +43,7 @@ export function isTauriRuntime(): boolean {
 
 export function resolveLocalMediaUrl(path: string): string {
   const internals = getTauriInternals();
-  if (internals?.convertFileSrc) {
+  if (internals?.convertFileSrc && path && !/^(blob:|data:|https?:|asset:)/i.test(path)) {
     return internals.convertFileSrc(path, 'asset');
   }
   return path;
@@ -58,6 +66,58 @@ export interface NativeProbeResult {
   has_audio?: boolean;
 }
 
+export async function nativeCheckEngineCapabilities(): Promise<EngineCapabilities> {
+  const internals = getTauriInternals();
+  if (internals) {
+    try {
+      const res = await internals.invoke<{
+        ffmpeg_available: boolean;
+        ffmpeg_version: string | null;
+        ffprobe_available: boolean;
+        ffprobe_version: string | null;
+      }>('check_engine_capabilities');
+      const notes = [
+        'Active video compositor: WebView2 HTML5 multi-layer canvas engine.',
+        res.ffmpeg_available
+          ? `FFmpeg detected (${res.ffmpeg_version ?? 'available'}) for fast native thumbnail extraction.`
+          : 'FFmpeg not found on PATH — falling back to WebView2 metadata thumbnailing.',
+        res.ffprobe_available
+          ? `ffprobe detected (${res.ffprobe_version ?? 'available'}) for accurate codec/duration probing.`
+          : 'ffprobe not found on PATH — codec and audio stream probing unavailable.',
+        'Native libmpv / FFmpeg GPU compositor integration is planned for a future release; hardware acceleration status is NOT verified.',
+      ];
+      return {
+        runtime: 'tauri-desktop',
+        mediaEngine: 'webview2-html5',
+        ffmpegAvailable: res.ffmpeg_available,
+        ffmpegVersion: res.ffmpeg_version,
+        ffprobeAvailable: res.ffprobe_available,
+        ffprobeVersion: res.ffprobe_version,
+        nativeHardwareAccelVerified: false,
+        notes,
+      };
+    } catch {
+      // fall through
+    }
+  }
+
+  return {
+    runtime: isTauriRuntime() ? 'tauri-desktop' : 'web-browser',
+    mediaEngine: isTauriRuntime() ? 'webview2-html5' : 'browser-html5',
+    ffmpegAvailable: false,
+    ffmpegVersion: null,
+    ffprobeAvailable: false,
+    ffprobeVersion: null,
+    nativeHardwareAccelVerified: false,
+    notes: [
+      'Running in browser HTML5 multi-layer canvas preview mode.',
+      'Codecs supported depend on the host browser/WebView2 build (H.264/AAC MP4, VP8/VP9/AV1 WebM recommended).',
+      'Local file access requires selecting or dropping files; native folder scanning, ffprobe/ffmpeg, and secondary monitor windows require the Tauri v2 Windows desktop build.',
+      'Browser canvas compositing is NOT a substitute for a dedicated native FFmpeg/libmpv GPU VJ engine.',
+    ],
+  };
+}
+
 export async function nativeListMonitors(): Promise<MonitorInfo[]> {
   const internals = getTauriInternals();
   if (internals) {
@@ -71,14 +131,87 @@ export async function nativeListMonitors(): Promise<MonitorInfo[]> {
     {
       id: 'primary',
       name: 'Primary Display',
-      width: window.screen?.width || 1920,
-      height: window.screen?.height || 1080,
+      width: (typeof window !== 'undefined' && window.screen?.width) || 1920,
+      height: (typeof window !== 'undefined' && window.screen?.height) || 1080,
       x: 0,
       y: 0,
-      scaleFactor: window.devicePixelRatio || 1,
+      scaleFactor: (typeof window !== 'undefined' && window.devicePixelRatio) || 1,
       isPrimary: true,
     },
   ];
+}
+
+export async function nativePickMediaFolder(): Promise<string | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    const result = await internals.invoke<string | null>('plugin:dialog|open', {
+      options: { directory: true, multiple: false, title: 'Select media folder' },
+    });
+    return typeof result === 'string' && result ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function nativePickMediaFiles(): Promise<string[] | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    const result = await internals.invoke<string[] | string | null>('plugin:dialog|open', {
+      options: {
+        directory: false,
+        multiple: true,
+        title: 'Import media files',
+        filters: [
+          {
+            name: 'Video & Image Media',
+            extensions: ['mp4', 'mov', 'avi', 'mkv', 'webm', 'wmv', 'm4v', 'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'],
+          },
+        ],
+      },
+    });
+    if (Array.isArray(result)) return result;
+    if (typeof result === 'string' && result) return [result];
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function nativePickOpenProjectPath(): Promise<string | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    const result = await internals.invoke<string | null>('plugin:dialog|open', {
+      options: {
+        directory: false,
+        multiple: false,
+        title: 'Open VJexa project',
+        filters: [{ name: 'VJexa Project', extensions: ['json'] }],
+      },
+    });
+    return typeof result === 'string' && result ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function nativePickSaveProjectPath(defaultPath?: string): Promise<string | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    const result = await internals.invoke<string | null>('plugin:dialog|save', {
+      options: {
+        title: 'Save VJexa project',
+        defaultPath: defaultPath || 'Untitled Show.json',
+        filters: [{ name: 'VJexa Project', extensions: ['json'] }],
+      },
+    });
+    return typeof result === 'string' && result ? result : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function nativeScanMediaFolder(folderPath: string): Promise<NativeMediaEntry[]> {
@@ -109,7 +242,7 @@ export async function nativeGenerateThumbnail(filePath: string): Promise<string 
 
 export async function nativeCheckFilesExist(paths: string[]): Promise<Record<string, boolean>> {
   const internals = getTauriInternals();
-  if (!internals) return {};
+  if (!internals || paths.length === 0) return {};
   try {
     return await internals.invoke<Record<string, boolean>>('check_files_exist', { paths });
   } catch {
@@ -183,6 +316,7 @@ export async function nativeLoadPreferences(): Promise<OutputSettings | null> {
   }
 }
 
+// Unified event name shared with Rust src-tauri/src/lib.rs
 const CHANNEL_NAME = 'vjexa-scene-sync';
 let broadcastChannel: BroadcastChannel | null = null;
 
@@ -198,8 +332,9 @@ export function broadcastSceneSync(message: SceneSyncMessage): void {
   const eventMod = getTauriEvent();
   if (eventMod) {
     eventMod.emit(CHANNEL_NAME, message).catch(() => {});
+  } else {
+    getChannel()?.postMessage(message);
   }
-  getChannel()?.postMessage(message);
 }
 
 export function subscribeSceneSync(

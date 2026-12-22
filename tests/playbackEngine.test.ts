@@ -1,0 +1,137 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { PlaybackEngine } from '../src/engine/PlaybackEngine';
+import type { Clip } from '../src/types';
+
+function makeClip(id: string, mediaType: 'video' | 'image' = 'video'): Clip {
+  return {
+    id,
+    assetId: `asset_${id}`,
+    path: `C:\\Media\\${id}.${mediaType === 'video' ? 'mp4' : 'png'}`,
+    name: `Clip ${id}`,
+    folder: 'Media',
+    mediaType,
+    extension: mediaType === 'video' ? '.mp4' : '.png',
+    duration: mediaType === 'video' ? '0:10' : 'Still',
+    durationSec: mediaType === 'video' ? 10 : 0,
+    volume: mediaType === 'video' ? 80 : 0,
+    opacity: 100,
+    blendMode: 'normal',
+    loop: mediaType === 'video',
+    mute: false,
+  };
+}
+
+describe('PlaybackEngine', () => {
+  let engine: PlaybackEngine;
+  let host: HTMLDivElement;
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    engine = new PlaybackEngine();
+    engine.setHostContainer(host);
+    engine.setFadeMs(0);
+  });
+
+  it('creates, updates, reorders, and removes layers', () => {
+    const l1 = engine.triggerClip(makeClip('1', 'image'), 'data:image/png;base64,AA==');
+    const l2 = engine.triggerClip(makeClip('2', 'image'), 'data:image/png;base64,AA==');
+
+    expect(engine.getLayers()).toHaveLength(2);
+    expect(engine.getOrderedLayers().map((l) => l.id)).toEqual([l1.id, l2.id]);
+
+    engine.moveLayerOrder(l1.id, 'up');
+    expect(engine.getOrderedLayers().map((l) => l.id)).toEqual([l2.id, l1.id]);
+
+    engine.updateLayer(l1.id, { opacity: 45, blendMode: 'screen', enabled: false });
+    const updated = engine.getLayers().find((l) => l.id === l1.id)!;
+    expect(updated.opacity).toBe(45);
+    expect(updated.blendMode).toBe('screen');
+    expect(updated.enabled).toBe(false);
+
+    engine.stopLayer(l1.id);
+    expect(engine.getLayers()).toHaveLength(1);
+    expect(engine.getLayers()[0].id).toBe(l2.id);
+
+    engine.dispose();
+    host.remove();
+  });
+
+  it('enforces single-layer mode and maxLayers cap', () => {
+    engine.setParallel(false);
+    engine.triggerClip(makeClip('1', 'image'), 'data:image/png;base64,AA==');
+    engine.triggerClip(makeClip('2', 'image'), 'data:image/png;base64,AA==');
+    expect(engine.getLayers()).toHaveLength(1);
+    expect(engine.getLayers()[0].clipId).toBe('2');
+
+    engine.setParallel(true);
+    engine.setMaxLayers(2);
+    engine.triggerClip(makeClip('3', 'image'), 'data:image/png;base64,AA==');
+    engine.triggerClip(makeClip('4', 'image'), 'data:image/png;base64,AA==');
+    expect(engine.getLayers()).toHaveLength(2);
+    expect(engine.getOrderedLayers().map((l) => l.clipId)).toEqual(['3', '4']);
+
+    engine.dispose();
+    host.remove();
+  });
+
+  it('computes effective audio volume with layer volume, master volume, mute, and blackout', () => {
+    const layer = engine.triggerClip(makeClip('v1', 'video'), 'blob:mock-1');
+    engine.setMasterVolume(50);
+    expect(engine.computeEffectiveVolume({ ...layer, fadeFactor: 1 })).toBeCloseTo(0.4, 5);
+
+    engine.setMasterMute(true);
+    expect(engine.computeEffectiveVolume({ ...layer, fadeFactor: 1 })).toBe(0);
+
+    engine.setMasterMute(false);
+    engine.setBlackout(true);
+    expect(engine.computeEffectiveVolume({ ...layer, fadeFactor: 1 })).toBe(0);
+
+    engine.setBlackout(false);
+    engine.updateLayer(layer.id, { mute: true });
+    const muted = engine.getLayers()[0];
+    expect(engine.computeEffectiveVolume({ ...muted, fadeFactor: 1 })).toBe(0);
+
+    engine.dispose();
+    host.remove();
+  });
+
+  it('handles blackout pause/restore and emergency stop', () => {
+    const l1 = engine.triggerClip(makeClip('v1', 'video'), 'blob:mock-1');
+    expect(engine.hasActiveMotion()).toBe(true);
+
+    engine.setBlackout(true);
+    expect(engine.getBlackout()).toBe(true);
+    expect(engine.hasActiveMotion()).toBe(false);
+
+    engine.setBlackout(false);
+    expect(engine.getBlackout()).toBe(false);
+    expect(engine.getLayers().find((l) => l.id === l1.id)?.playing).toBe(true);
+
+    engine.emergencyStop();
+    expect(engine.getLayers()).toHaveLength(0);
+    expect(engine.getBlackout()).toBe(true);
+
+    engine.dispose();
+    host.remove();
+  });
+
+  it('stops layers by clip id and builds consistent sync snapshots', () => {
+    const clip = makeClip('shared', 'image');
+    engine.triggerClip(clip, 'data:image/png;base64,AA==', true);
+    engine.triggerClip(clip, 'data:image/png;base64,AA==', true);
+    expect(engine.getLayers()).toHaveLength(2);
+
+    engine.setMasterOpacity(65);
+    const snap = engine.getSnapshot();
+    expect(snap.type).toBe('STATE_SNAPSHOT');
+    expect(snap.masterOpacity).toBe(65);
+    expect(snap.layers).toHaveLength(2);
+
+    engine.stopByClipId('shared');
+    expect(engine.getLayers()).toHaveLength(0);
+
+    engine.dispose();
+    host.remove();
+  });
+});

@@ -10,8 +10,15 @@ use std::process::Command;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 use walkdir::WalkDir;
 
-const VIDEO_EXTS: &[&str] = &["mp4", "mov", "avi", "mkv", "webm", "wmv"];
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const VIDEO_EXTS: &[&str] = &["mp4", "mov", "avi", "mkv", "webm", "wmv", "m4v"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
+const SCENE_SYNC_EVENT: &str = "vjexa-scene-sync";
 
 #[derive(Debug, Serialize)]
 pub struct MonitorInfo {
@@ -46,6 +53,90 @@ pub struct NativeProbeResult {
     pub has_audio: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct EngineCapabilitiesResult {
+    pub ffmpeg_available: bool,
+    pub ffmpeg_version: Option<String>,
+    pub ffprobe_available: bool,
+    pub ffprobe_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpdaterStatusResult {
+    pub configured: bool,
+    pub endpoint: Option<String>,
+    pub current_version: String,
+    pub reason: Option<String>,
+}
+
+fn read_updater_config(app: &AppHandle) -> (bool, Option<String>, Option<String>) {
+    let plugins = &app.config().plugins.0;
+    let Some(updater) = plugins.get("updater") else {
+        return (
+            false,
+            None,
+            Some("Updater plugin configuration is missing from tauri.conf.json.".into()),
+        );
+    };
+    let pubkey = updater
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let endpoint = updater
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    if pubkey.is_empty() {
+        return (
+            false,
+            endpoint,
+            Some("Update signing public key is not configured for this build.".into()),
+        );
+    }
+    if let Some(ref url) = endpoint {
+        if !url.starts_with("https://") {
+            return (
+                false,
+                Some(url.clone()),
+                Some("Updater endpoint must use HTTPS.".into()),
+            );
+        }
+    } else {
+        return (
+            false,
+            None,
+            Some("No HTTPS updater endpoint is configured.".into()),
+        );
+    }
+
+    (true, endpoint, None)
+}
+
+#[tauri::command]
+fn get_updater_status(app: AppHandle) -> UpdaterStatusResult {
+    let (configured, endpoint, reason) = read_updater_config(&app);
+    UpdaterStatusResult {
+        configured,
+        endpoint,
+        current_version: app.package_info().version.to_string(),
+        reason,
+    }
+}
+
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        // Prevent console window flicker over live VJ output on Windows
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn classify_extension(path: &Path) -> Option<(&'static str, String)> {
     let ext = path.extension()?.to_str()?.to_lowercase();
     if VIDEO_EXTS.contains(&ext.as_str()) {
@@ -54,6 +145,46 @@ fn classify_extension(path: &Path) -> Option<(&'static str, String)> {
         Some(("image", format!(".{}", ext)))
     } else {
         None
+    }
+}
+
+fn validate_json_path(file_path: &str) -> Result<PathBuf, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Project file path cannot be empty.".into());
+    }
+    let path = PathBuf::from(trimmed);
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if !is_json {
+        return Err("Project file must have a .json extension.".into());
+    }
+    Ok(path)
+}
+
+fn probe_tool_version(program: &str) -> (bool, Option<String>) {
+    match hidden_command(program).arg("-version").output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let first = text.lines().next().map(|l| l.trim().to_string());
+            (true, first)
+        }
+        _ => (false, None),
+    }
+}
+
+#[tauri::command]
+fn check_engine_capabilities() -> EngineCapabilitiesResult {
+    let (ffmpeg_available, ffmpeg_version) = probe_tool_version("ffmpeg");
+    let (ffprobe_available, ffprobe_version) = probe_tool_version("ffprobe");
+    EngineCapabilitiesResult {
+        ffmpeg_available,
+        ffmpeg_version,
+        ffprobe_available,
+        ffprobe_version,
     }
 }
 
@@ -104,11 +235,6 @@ fn open_output_window(
     height: u32,
     fullscreen: bool,
 ) -> Result<(), String> {
-    // Close existing output window if already open
-    if let Some(existing) = app.get_webview_window("output") {
-        let _ = existing.close();
-    }
-
     let monitors = app
         .available_monitors()
         .map_err(|e| format!("Could not read monitors: {}", e))?;
@@ -119,6 +245,25 @@ fn open_output_window(
         .unwrap_or(0);
 
     let target = monitors.get(selected_idx).or_else(|| monitors.first());
+
+    // Reuse existing output window cleanly instead of racing destroy/create in WebView2
+    if let Some(existing) = app.get_webview_window("output") {
+        let _ = existing.set_fullscreen(false);
+        if let Some(mon) = target {
+            let pos = mon.position();
+            let size = mon.size();
+            let _ = existing.set_position(PhysicalPosition::new(pos.x, pos.y));
+            let _ = existing.set_size(PhysicalSize::new(size.width, size.height));
+        } else {
+            let _ = existing.set_size(PhysicalSize::new(width.max(320), height.max(180)));
+        }
+        if fullscreen {
+            let _ = existing.set_fullscreen(true);
+        }
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
 
     let mut builder = WebviewWindowBuilder::new(
         &app,
@@ -134,9 +279,10 @@ fn open_output_window(
     if let Some(mon) = target {
         let pos = mon.position();
         let size = mon.size();
+        let scale = mon.scale_factor().max(0.5);
         builder = builder
-            .position(pos.x as f64 / mon.scale_factor(), pos.y as f64 / mon.scale_factor())
-            .inner_size(size.width as f64 / mon.scale_factor(), size.height as f64 / mon.scale_factor());
+            .position(pos.x as f64 / scale, pos.y as f64 / scale)
+            .inner_size(size.width as f64 / scale, size.height as f64 / scale);
 
         let win = builder
             .build()
@@ -149,7 +295,7 @@ fn open_output_window(
         }
     } else {
         let win = builder
-            .inner_size(width as f64, height as f64)
+            .inner_size(width.max(320) as f64, height.max(180) as f64)
             .build()
             .map_err(|e| format!("Failed to create output window: {}", e))?;
         if fullscreen {
@@ -176,7 +322,11 @@ fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>, Strin
     }
 
     let mut entries = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -205,12 +355,18 @@ fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>, Strin
         }
     }
 
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(entries)
 }
 
 #[tauri::command]
 fn probe_media(file_path: String) -> Result<NativeProbeResult, String> {
-    let output = Command::new("ffprobe")
+    let path = Path::new(&file_path);
+    if !path.is_file() {
+        return Err("Media file does not exist.".into());
+    }
+
+    let output = hidden_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -265,16 +421,15 @@ fn probe_media(file_path: String) -> Result<NativeProbeResult, String> {
     })
 }
 
-#[tauri::command]
-fn generate_thumbnail(file_path: String) -> Result<String, String> {
-    let output = Command::new("ffmpeg")
+fn run_ffmpeg_thumbnail(file_path: &str, seek_sec: &str) -> Result<Vec<u8>, String> {
+    let output = hidden_command("ffmpeg")
         .args([
             "-v",
             "error",
             "-ss",
-            "1",
+            seek_sec,
             "-i",
-            &file_path,
+            file_path,
             "-frames:v",
             "1",
             "-vf",
@@ -291,8 +446,20 @@ fn generate_thumbnail(file_path: String) -> Result<String, String> {
     if !output.status.success() || output.stdout.is_empty() {
         return Err("ffmpeg could not extract thumbnail frame".into());
     }
+    Ok(output.stdout)
+}
 
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&output.stdout);
+#[tauri::command]
+fn generate_thumbnail(file_path: String) -> Result<String, String> {
+    if !Path::new(&file_path).is_file() {
+        return Err("Media file does not exist.".into());
+    }
+
+    // Try frame at 1s first, then fall back to frame 0s for short clips (< 1s)
+    let bytes = run_ffmpeg_thumbnail(&file_path, "1")
+        .or_else(|_| run_ffmpeg_thumbnail(&file_path, "0"))?;
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(format!("data:image/jpeg;base64,{}", b64))
 }
 
@@ -301,24 +468,63 @@ fn check_files_exist(paths: Vec<String>) -> HashMap<String, bool> {
     paths
         .into_iter()
         .map(|p| {
-            let exists = Path::new(&p).exists();
+            let exists = Path::new(&p).is_file();
             (p, exists)
         })
         .collect()
 }
 
-#[tauri::command]
-fn save_project_file(file_path: String, contents: String) -> Result<(), String> {
-    let target = PathBuf::from(&file_path);
-    let tmp = target.with_extension("json.tmp");
+fn save_project_file_atomic(file_path: &str, contents: &str) -> Result<(), String> {
+    let target = validate_json_path(file_path)?;
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create directory: {}", e))?;
+        }
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project.json");
+    let tmp = target.with_file_name(format!(".{}.tmp", file_name));
+
     fs::write(&tmp, contents.as_bytes()).map_err(|e| format!("Write failed: {}", e))?;
-    fs::rename(&tmp, &target).map_err(|e| format!("Atomic rename failed: {}", e))?;
+
+    if let Err(_err) = fs::rename(&tmp, &target) {
+        // Windows rename fallback when destination exists or is briefly locked
+        #[cfg(windows)]
+        {
+            if target.exists() {
+                let _ = fs::remove_file(&target);
+            }
+            if let Err(retry_err) = fs::rename(&tmp, &target) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Atomic rename failed: {}", retry_err));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Atomic rename failed: {}", _err));
+        }
+    }
+
     Ok(())
 }
 
 #[tauri::command]
+fn save_project_file(file_path: String, contents: String) -> Result<(), String> {
+    save_project_file_atomic(&file_path, &contents)
+}
+
+#[tauri::command]
 fn load_project_file(file_path: String) -> Result<String, String> {
-    fs::read_to_string(&file_path).map_err(|e| format!("Could not read project: {}", e))
+    let path = validate_json_path(&file_path)?;
+    if !path.is_file() {
+        return Err("Project file does not exist.".into());
+    }
+    fs::read_to_string(&path).map_err(|e| format!("Could not read project: {}", e))
 }
 
 fn prefs_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -333,7 +539,9 @@ fn prefs_path(app: &AppHandle) -> Result<PathBuf, String> {
 #[tauri::command]
 fn save_preferences(app: AppHandle, contents: String) -> Result<(), String> {
     let path = prefs_path(&app)?;
-    fs::write(path, contents.as_bytes()).map_err(|e| e.to_string())
+    let tmp = path.with_file_name(".preferences.json.tmp");
+    fs::write(&tmp, contents.as_bytes()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -351,21 +559,37 @@ fn sync_engine_snapshot(
     state: tauri::State<'_, PlaybackState>,
     snapshot: EngineSnapshot,
 ) -> Result<(), String> {
+    let sanitized = snapshot.sanitized();
     {
         let mut guard = state.0.lock().map_err(|_| "State lock poisoned")?;
-        *guard = snapshot.clone();
+        *guard = sanitized.clone();
     }
-    let _ = app.emit("vjexa-engine-snapshot", snapshot);
+    let _ = app.emit(SCENE_SYNC_EVENT, sanitized);
     Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(PlaybackState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_process::init());
+
+    #[cfg(desktop)]
+    let builder = builder.setup(|app| {
+        let (configured, _, _) = read_updater_config(app.handle());
+        if configured {
+            app.handle()
+                .plugin(tauri_plugin_updater::Builder::new().build())?;
+        }
+        Ok(())
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
+            check_engine_capabilities,
+            get_updater_status,
             list_monitors,
             open_output_window,
             close_output_window,
@@ -381,4 +605,54 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_extension_recognizes_media_types() {
+        assert_eq!(
+            classify_extension(Path::new("loop.MP4")),
+            Some(("video", ".mp4".to_string()))
+        );
+        assert_eq!(
+            classify_extension(Path::new("clip.m4v")),
+            Some(("video", ".m4v".to_string()))
+        );
+        assert_eq!(
+            classify_extension(Path::new("still.PNG")),
+            Some(("image", ".png".to_string()))
+        );
+        assert_eq!(classify_extension(Path::new("notes.txt")), None);
+        assert_eq!(classify_extension(Path::new("noext")), None);
+    }
+
+    #[test]
+    fn validate_json_path_rejects_invalid_targets() {
+        assert!(validate_json_path("").is_err());
+        assert!(validate_json_path("   ").is_err());
+        assert!(validate_json_path("show.exe").is_err());
+        assert!(validate_json_path("C:\\shows\\live.JSON").is_ok());
+    }
+
+    #[test]
+    fn save_project_file_atomic_creates_and_overwrites() {
+        let dir = std::env::temp_dir().join(format!("vjexa_test_{}", std::process::id()));
+        let file = dir.join("nested").join("show.json");
+        let path_str = file.to_string_lossy().to_string();
+
+        save_project_file_atomic(&path_str, "{\"version\":2}").expect("initial save failed");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"version\":2}");
+
+        save_project_file_atomic(&path_str, "{\"version\":2,\"updated\":true}")
+            .expect("overwrite failed");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "{\"version\":2,\"updated\":true}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

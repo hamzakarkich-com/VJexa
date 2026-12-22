@@ -11,12 +11,15 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
+  Link2,
   Monitor,
   MonitorOff,
   OctagonX,
   Pause,
   Play,
   Plus,
+  RotateCcw,
   Save,
   Search,
   Settings,
@@ -28,28 +31,51 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type {
+  AutosaveRecord,
+  AvailableUpdateInfo,
+  BlendMode,
   Clip,
   Deck,
+  GridSize,
   LayerState,
   MediaAsset,
   MonitorInfo,
   OutputSettings,
+  ProjectData,
+  ProjectTemplate,
+  RecentProject,
+  RemoteAnnouncement,
+  RemoteConfig,
   ShortcutActionName,
+  UpdatePreferences,
+  UpdateStatus,
+  UpdaterStatusInfo,
 } from './types';
 import {
   ACCEPT_MEDIA_ATTR,
+  APP_VERSION,
+  BLEND_MODES,
+  PROJECT_TEMPLATES,
   assetToClip,
+  clearAutosave,
   createDeck,
   detectMediaType,
   downloadJsonFile,
   formatTimeMs,
+  formatTimeSec,
   getExtension,
   getFileName,
   getFolderName,
+  loadAutosave,
   loadLocalPreferences,
+  loadRecentProjects,
   parseProjectJson,
   probeAndThumbnail,
+  removeRecentProject,
+  sanitizeOutputSettings,
+  saveAutosave,
   saveLocalPreferences,
+  saveRecentProject,
   serializeProject,
   snapshotProjectState,
   stripExtension,
@@ -64,11 +90,22 @@ import {
 } from './lib/shortcuts';
 import {
   isTauriRuntime,
+  nativeCheckFilesExist,
   nativeCloseOutputWindow,
+  nativeGenerateThumbnail,
   nativeListMonitors,
   nativeLoadPreferences,
+  nativeLoadProjectFile,
   nativeOpenOutputWindow,
+  nativePickMediaFiles,
+  nativePickMediaFolder,
+  nativePickOpenProjectPath,
+  nativePickSaveProjectPath,
+  nativeProbeMedia,
   nativeSavePreferences,
+  nativeSaveProjectFile,
+  nativeScanMediaFolder,
+  resolveLocalMediaUrl,
   subscribeSceneSync,
 } from './lib/tauriBridge';
 import { PlaybackEngine } from './engine/PlaybackEngine';
@@ -76,14 +113,41 @@ import { SceneCanvas } from './components/SceneCanvas';
 import { RemoteOutputWindow } from './components/RemoteOutputWindow';
 import { SettingsDialog } from './components/SettingsDialog';
 import { ContextMenu } from './components/ContextMenu';
-import { ConfirmDialog, TextInputDialog } from './components/Dialogs';
+import { ConfirmDialog, TemplatesDialog, TextInputDialog } from './components/Dialogs';
+import { AnnouncementBar, UpdateNotificationBanner } from './components/UpdateCenter';
+import {
+  dismissAnnouncementId,
+  filterActiveAnnouncements,
+  loadCachedRemoteConfig,
+  loadDismissedAnnouncements,
+} from './lib/remoteConfig';
+import {
+  AUTO_CHECK_INTERVAL_MS,
+  checkForUpdates,
+  downloadAndInstallUpdate,
+  getNativeUpdaterStatus,
+  isUpdateSnoozed,
+  loadUpdatePreferences,
+  saveUpdatePreferences,
+  snoozeUpdateVersion,
+  type DownloadProgress,
+} from './lib/updater';
+import type { Update as TauriUpdate } from '@tauri-apps/plugin-updater';
 
 const TRANSITIONS = [
   { label: 'Cut', ms: 0 },
+  { label: 'Fade 0.25 s', ms: 250 },
   { label: 'Fade 0.5 s', ms: 500 },
   { label: 'Fade 1.0 s', ms: 1000 },
   { label: 'Fade 2.0 s', ms: 2000 },
+  { label: 'Fade 3.0 s', ms: 3000 },
 ];
+
+const GRID_COLUMNS: Record<GridSize, string> = {
+  compact: 'grid-cols-[repeat(auto-fill,minmax(136px,1fr))]',
+  normal: 'grid-cols-[repeat(auto-fill,minmax(176px,1fr))]',
+  large: 'grid-cols-[repeat(auto-fill,minmax(236px,1fr))]',
+};
 
 type PendingDialog =
   | {
@@ -125,7 +189,10 @@ function VJexaStudio() {
   const engine = engineRef.current;
 
   const initialDeck = useMemo(() => createDeck('Deck 1'), []);
+  const initialSettings = useMemo(() => loadLocalPreferences(), []);
+
   const [projectName, setProjectName] = useState('Untitled Show.json');
+  const [projectPath, setProjectPath] = useState<string | undefined>(undefined);
   const [media, setMedia] = useState<MediaAsset[]>([]);
   const [decks, setDecks] = useState<Deck[]>([initialDeck]);
   const [activeDeckId, setActiveDeckId] = useState(initialDeck.id);
@@ -133,15 +200,20 @@ function VJexaStudio() {
   const [layers, setLayers] = useState<LayerState[]>([]);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
 
-  const [settings, setSettings] = useState<OutputSettings>(() => loadLocalPreferences());
+  const [settings, setSettings] = useState<OutputSettings>(initialSettings);
   const [shortcuts, setShortcuts] = useState<Record<ShortcutActionName, string>>(() =>
     loadShortcuts()
   );
+  const [recentProjects, setRecentProjects] = useState<RecentProject[]>(() => loadRecentProjects());
+  const [recoveryCandidate, setRecoveryCandidate] = useState<AutosaveRecord | null>(() =>
+    loadAutosave()
+  );
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [parallel, setParallel] = useState(true);
-  const [fadeMs, setFadeMs] = useState<number>(() => loadLocalPreferences().defaultTransitionMs);
+  const [fadeMs, setFadeMs] = useState<number>(initialSettings.defaultTransitionMs);
   const [blackout, setBlackout] = useState(false);
   const [masterOpacity, setMasterOpacity] = useState(100);
+  const [masterVolume, setMasterVolume] = useState(100);
   const [masterMute, setMasterMute] = useState(false);
   const [outputOpen, setOutputOpen] = useState(false);
   const [nativeOutputActive, setNativeOutputActive] = useState(false);
@@ -151,20 +223,41 @@ function VJexaStudio() {
   const [mediaTypeFilter, setMediaTypeFilter] = useState<'all' | 'video' | 'image'>('all');
   const [selectedFolder, setSelectedFolder] = useState<string>('__ALL__');
   const [cleanSnapshot, setCleanSnapshot] = useState(() =>
-    snapshotProjectState([], [initialDeck], loadLocalPreferences())
+    snapshotProjectState([], [initialDeck], initialSettings, {
+      parallel: true,
+      masterOpacity: 100,
+      masterVolume: 100,
+      masterMute: false,
+      fadeMs: initialSettings.defaultTransitionMs,
+    })
   );
 
   // UI state
   const [statusMsg, setStatusMsg] = useState('Ready');
   const [pendingImports, setPendingImports] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'output' | 'shortcuts' | 'preferences' | 'engine' | 'updates'>('output');
+  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [dialog, setDialog] = useState<PendingDialog>(null);
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [seekDraftMs, setSeekDraftMs] = useState<number | null>(null);
 
+  // Update & remote announcement state
+  const [updatePrefs, setUpdatePrefs] = useState<UpdatePreferences>(() => loadUpdatePreferences());
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>('idle');
+  const [updateMessage, setUpdateMessage] = useState<string>('');
+  const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<DownloadProgress | null>(null);
+  const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusInfo | null>(null);
+  const [remoteConfig, setRemoteConfig] = useState<RemoteConfig | null>(() => loadCachedRemoteConfig());
+  const [dismissedAnnouncementIds, setDismissedAnnouncementIds] = useState<string[]>(() =>
+    loadDismissedAnnouncements()
+  );
+
   // Refs
+  const rawUpdateRef = useRef<TauriUpdate | null>(null);
   const mediaUrlMapRef = useRef<Map<string, string>>(new Map());
   const hiddenHostRef = useRef<HTMLDivElement | null>(null);
   const outputOverlayRef = useRef<HTMLDivElement | null>(null);
@@ -174,6 +267,13 @@ function VJexaStudio() {
   const relinkFileRef = useRef<HTMLInputElement | null>(null);
   const relinkTargetPathRef = useRef<string | null>(null);
   const statusTimerRef = useRef<number | null>(null);
+
+  const revokeAllBlobUrls = useCallback(() => {
+    mediaUrlMapRef.current.forEach((u) => {
+      if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+    });
+    mediaUrlMapRef.current.clear();
+  }, []);
 
   const showStatus = useCallback((msg: string, durationMs = 4500) => {
     setStatusMsg(msg);
@@ -197,6 +297,7 @@ function VJexaStudio() {
     engine.setMaxLayers(settings.maxLayers);
     engine.setFadeMs(fadeMs);
     engine.setParallel(parallel);
+    engine.setMasterVolume(masterVolume);
     engine.startClock();
 
     const unsub = engine.subscribe(() => {
@@ -204,6 +305,7 @@ function VJexaStudio() {
       setLayers(nextLayers);
       setBlackout(engine.getBlackout());
       setMasterOpacity(engine.getMasterOpacity());
+      setMasterVolume(engine.getMasterVolume());
       setMasterMute(engine.getMasterMute());
       setParallel(engine.getParallel());
       setSelectedLayerId((cur) => {
@@ -215,6 +317,10 @@ function VJexaStudio() {
     const unsubSync = subscribeSceneSync((msg) => {
       if (msg.type === 'REQUEST_SNAPSHOT') {
         engine.pushSyncSnapshot();
+      } else if (msg.type === 'OUTPUT_CLOSED') {
+        setNativeOutputActive(false);
+        setOutputOpen(false);
+        showStatus('Output window closed', 2500);
       }
     });
 
@@ -226,16 +332,26 @@ function VJexaStudio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine]);
 
-  // Revoke object URLs on unmount
+  // Revoke object URLs and clear status timer on unmount
   useEffect(() => {
-    const urls = mediaUrlMapRef.current;
     return () => {
-      urls.forEach((u) => {
-        if (u.startsWith('blob:')) URL.revokeObjectURL(u);
-      });
-      urls.clear();
+      if (statusTimerRef.current !== null) {
+        window.clearTimeout(statusTimerRef.current);
+      }
+      revokeAllBlobUrls();
     };
-  }, []);
+  }, [revokeAllBlobUrls]);
+
+  // Sync fullscreenchange listener so exiting browser fullscreen via browser UI updates state
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!document.fullscreenElement && !nativeOutputActive) {
+        setOutputOpen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, [nativeOutputActive]);
 
   // Load monitors and native preferences on mount
   useEffect(() => {
@@ -254,13 +370,15 @@ function VJexaStudio() {
     });
 
     if (isTauriRuntime()) {
-      nativeLoadPreferences().then((prefs) => {
-        if (active && prefs) {
+      nativeLoadPreferences().then((rawPrefs) => {
+        if (active && rawPrefs) {
+          const prefs = sanitizeOutputSettings(rawPrefs);
           setSettings(prefs);
           setFadeMs(prefs.defaultTransitionMs);
           engine.setOutputConfig(prefs.width, prefs.height, prefs.fitMode);
           engine.setMaxLayers(prefs.maxLayers);
           engine.setFadeMs(prefs.defaultTransitionMs);
+          saveLocalPreferences(prefs);
         }
       });
     }
@@ -269,6 +387,131 @@ function VJexaStudio() {
       active = false;
     };
   }, [engine]);
+
+  // Run update check & fetch remote announcements
+  const runUpdateCheck = useCallback(async (manual = false) => {
+    setUpdateStatus('checking');
+    setUpdateMessage('Checking HTTPS release endpoint and announcements...');
+    try {
+      const result = await checkForUpdates();
+      const prevRaw = rawUpdateRef.current;
+      if (prevRaw && prevRaw !== result.rawUpdate) {
+        void prevRaw.close().catch(() => {});
+      }
+      rawUpdateRef.current = result.rawUpdate ?? null;
+      setUpdateStatus(result.status);
+      setUpdateMessage(result.message);
+      setAvailableUpdate(result.availableUpdate);
+      setUpdaterStatus(result.updaterStatus);
+      if (result.remoteConfig) {
+        setRemoteConfig(result.remoteConfig);
+      }
+      setUpdatePrefs((prev) => ({ ...prev, lastCheckedAt: result.checkedAt }));
+      if (manual) {
+        showStatus(result.message, 4500);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Update check failed';
+      setUpdateStatus('error');
+      setUpdateMessage(msg);
+      if (manual) showStatus(msg, 4500);
+    }
+  }, [showStatus]);
+
+  const performInstallUpdate = useCallback(async () => {
+    const raw = rawUpdateRef.current;
+    if (!raw) {
+      setUpdateStatus('error');
+      setUpdateMessage('No verified desktop update package is queued. Please check for updates again.');
+      return;
+    }
+    setUpdateStatus('downloading');
+    setUpdateProgress({ downloadedBytes: 0, totalBytes: null, percent: null, stage: 'downloading' });
+    setUpdateMessage('Downloading signed update package...');
+    try {
+      await downloadAndInstallUpdate(raw, (progress) => {
+        setUpdateProgress(progress);
+        setUpdateStatus(progress.stage);
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      setUpdateStatus('error');
+      setUpdateProgress(null);
+      setUpdateMessage(`Update failed (no user data was modified): ${detail}`);
+      showStatus(`Update failed: ${detail}`, 7000);
+    }
+  }, [showStatus]);
+
+  const handleUpdateNow = useCallback(() => {
+    if (!availableUpdate?.canInstallInApp) return;
+    const isLive = outputOpen || engine.getLayers().some((l) => l.playing);
+    if (isLive) {
+      setDialog({
+        kind: 'confirm',
+        title: 'Install update during live session?',
+        message: `Updating to v${availableUpdate.version} will close active output and restart VJexa. Your projects, settings, and media paths will be preserved.`,
+        confirmLabel: 'Install & Restart',
+        danger: true,
+        onConfirm: () => {
+          void performInstallUpdate();
+        },
+      });
+      return;
+    }
+    void performInstallUpdate();
+  }, [availableUpdate, outputOpen, engine, performInstallUpdate]);
+
+  const handleToggleAutoCheck = useCallback((enabled: boolean) => {
+    setUpdatePrefs((prev) => {
+      const next = { ...prev, autoCheckUpdates: enabled };
+      saveUpdatePreferences(next);
+      return next;
+    });
+  }, []);
+
+  const handleRemindLater = useCallback(() => {
+    if (!availableUpdate || !availableUpdate.allowSkip) return;
+    const next = snoozeUpdateVersion(availableUpdate.version, 24);
+    setUpdatePrefs(next);
+    showStatus(`Reminder snoozed for v${availableUpdate.version} (24 hours)`, 3000);
+  }, [availableUpdate, showStatus]);
+
+  const activeAnnouncements = useMemo<RemoteAnnouncement[]>(
+    () => filterActiveAnnouncements(remoteConfig, APP_VERSION, dismissedAnnouncementIds),
+    [remoteConfig, dismissedAnnouncementIds]
+  );
+
+  const showUpdateBanner = useMemo(() => {
+    if (!availableUpdate || updateStatus === 'disabled-by-policy') return false;
+    if (updateStatus === 'downloading' || updateStatus === 'installing' || updateStatus === 'restarting') {
+      return true;
+    }
+    if (!availableUpdate.allowSkip) return true;
+    return !isUpdateSnoozed(availableUpdate.version, updatePrefs);
+  }, [availableUpdate, updateStatus, updatePrefs]);
+
+  // Initial updater status + startup & periodic update checks
+  useEffect(() => {
+    let active = true;
+    getNativeUpdaterStatus().then((info) => {
+      if (active) setUpdaterStatus(info);
+    });
+
+    if (!updatePrefs.autoCheckUpdates) return () => { active = false; };
+
+    const startupTimer = window.setTimeout(() => {
+      if (active) void runUpdateCheck(false);
+    }, 4000);
+    const interval = window.setInterval(() => {
+      if (active) void runUpdateCheck(false);
+    }, AUTO_CHECK_INTERVAL_MS);
+
+    return () => {
+      active = false;
+      window.clearTimeout(startupTimer);
+      window.clearInterval(interval);
+    };
+  }, [updatePrefs.autoCheckUpdates, runUpdateCheck]);
 
   const activeDeck = useMemo(
     () => decks.find((d) => d.id === activeDeckId) ?? decks[0],
@@ -281,9 +524,75 @@ function VJexaStudio() {
   );
 
   const isDirty = useMemo(
-    () => snapshotProjectState(media, decks, settings) !== cleanSnapshot,
-    [media, decks, settings, cleanSnapshot]
+    () =>
+      snapshotProjectState(media, decks, settings, {
+        parallel,
+        masterOpacity,
+        masterVolume,
+        masterMute,
+        fadeMs,
+      }) !== cleanSnapshot,
+    [media, decks, settings, parallel, masterOpacity, masterVolume, masterMute, fadeMs, cleanSnapshot]
   );
+
+  // Warn before accidentally closing window with unsaved changes
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!isDirty) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
+
+  // Autosave dirty project state every 10 seconds when enabled
+  useEffect(() => {
+    if (!settings.autosaveEnabled || !isDirty) return;
+    const id = window.setTimeout(() => {
+      const data = serializeProject(
+        projectName,
+        media,
+        decks,
+        layers,
+        parallel,
+        masterOpacity,
+        masterVolume,
+        masterMute,
+        fadeMs,
+        settings
+      );
+      saveAutosave({
+        savedAt: new Date().toISOString(),
+        projectName,
+        projectPath,
+        data,
+      });
+    }, 10000);
+    return () => window.clearTimeout(id);
+  }, [
+    settings,
+    isDirty,
+    projectName,
+    projectPath,
+    media,
+    decks,
+    layers,
+    parallel,
+    masterOpacity,
+    masterVolume,
+    masterMute,
+    fadeMs,
+  ]);
+
+  // Derived availability map from media state (avoids stale ref reads in render)
+  const availabilityByPath = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const m of media) {
+      map.set(m.path, Boolean(m.available && m.url));
+    }
+    return map;
+  }, [media]);
 
   const folderList = useMemo(() => {
     const set = new Set<string>();
@@ -304,6 +613,177 @@ function VJexaStudio() {
     });
   }, [media, sidebarSearch, selectedFolder, mediaTypeFilter]);
 
+  const updateAssetMetadata = useCallback(
+    (
+      path: string,
+      info: {
+        thumbnail?: string;
+        duration?: string;
+        durationSec?: number;
+        width?: number;
+        height?: number;
+        codec?: string;
+        hasAudio?: boolean;
+      }
+    ) => {
+      setMedia((prev) =>
+        prev.map((m) =>
+          m.path === path
+            ? {
+                ...m,
+                thumbnail: info.thumbnail || m.thumbnail,
+                duration: info.duration || m.duration,
+                durationSec: info.durationSec ?? m.durationSec,
+                width: info.width ?? m.width,
+                height: info.height ?? m.height,
+                codec: info.codec ?? m.codec,
+                hasAudio: info.hasAudio ?? m.hasAudio,
+                available: true,
+              }
+            : m
+        )
+      );
+      setDecks((prev) =>
+        prev.map((d) => ({
+          ...d,
+          clips: d.clips.map((c) =>
+            c.path === path
+              ? {
+                  ...c,
+                  thumbnail: info.thumbnail || c.thumbnail,
+                  duration: info.duration || c.duration,
+                  durationSec: info.durationSec ?? c.durationSec,
+                  width: info.width ?? c.width,
+                  height: info.height ?? c.height,
+                  codec: info.codec ?? c.codec,
+                  hasAudio: info.hasAudio ?? c.hasAudio,
+                }
+              : c
+          ),
+        }))
+      );
+    },
+    []
+  );
+
+  // Import native disk paths (Tauri v2 Windows desktop)
+  const importNativePaths = useCallback(
+    async (paths: string[], targetDeckId?: string, createNewDeckName?: string) => {
+      if (paths.length === 0) return;
+      let deckId = targetDeckId ?? activeDeckId;
+      if (createNewDeckName) {
+        const created = createDeck(createNewDeckName);
+        setDecks((prev) => [...prev, created]);
+        setActiveDeckId(created.id);
+        deckId = created.id;
+      }
+
+      const addedAssets: MediaAsset[] = [];
+      let skipped = 0;
+      for (const filePath of paths) {
+        const mediaType = detectMediaType(filePath);
+        if (!mediaType) {
+          skipped += 1;
+          continue;
+        }
+        const url = resolveLocalMediaUrl(filePath);
+        mediaUrlMapRef.current.set(filePath, url);
+        addedAssets.push({
+          id: uid(),
+          path: filePath,
+          name: stripExtension(getFileName(filePath)),
+          folder: getFolderName(filePath),
+          mediaType,
+          extension: getExtension(filePath),
+          duration: mediaType === 'image' ? 'Still' : '',
+          durationSec: 0,
+          thumbnail: mediaType === 'image' ? url : undefined,
+          url,
+          available: true,
+          fav: false,
+        });
+      }
+
+      if (addedAssets.length === 0) {
+        if (skipped > 0) showStatus(`Skipped ${skipped} unsupported file(s)`, 4500);
+        return;
+      }
+
+      setMedia((prev) => {
+        const map = new Map(prev.map((m) => [m.path, m]));
+        for (const a of addedAssets) map.set(a.path, a);
+        return [...map.values()];
+      });
+      const newClips = addedAssets.map((a) => assetToClip(a));
+      setDecks((prev) =>
+        prev.map((d) => (d.id === deckId ? { ...d, clips: [...d.clips, ...newClips] } : d))
+      );
+
+      setPendingImports((n) => n + addedAssets.length);
+      showStatus(`Importing ${addedAssets.length} file(s)...`, 0);
+
+      for (const asset of addedAssets) {
+        try {
+          let thumb = asset.thumbnail || '';
+          let duration = asset.duration;
+          let durationSec = 0;
+          let width: number | undefined;
+          let height: number | undefined;
+          let codec: string | undefined;
+          let hasAudio: boolean | undefined;
+
+          if (asset.mediaType === 'video') {
+            const probe = await nativeProbeMedia(asset.path);
+            if (probe) {
+              width = probe.width || undefined;
+              height = probe.height || undefined;
+              durationSec = probe.duration_sec || 0;
+              duration = durationSec > 0 ? formatTimeSec(durationSec) : '';
+              codec = probe.codec;
+              hasAudio = probe.has_audio;
+            }
+            const nativeThumb = await nativeGenerateThumbnail(asset.path);
+            if (nativeThumb) thumb = nativeThumb;
+          }
+
+          if (!thumb && asset.url) {
+            const fallback = await probeAndThumbnail(asset.url, asset.mediaType);
+            thumb = fallback.thumbnail || thumb;
+            duration = duration || fallback.duration;
+            durationSec = durationSec || fallback.durationSec;
+            width = width ?? fallback.width;
+            height = height ?? fallback.height;
+          }
+
+          updateAssetMetadata(asset.path, {
+            thumbnail: thumb,
+            duration,
+            durationSec,
+            width,
+            height,
+            codec,
+            hasAudio,
+          });
+        } finally {
+          setPendingImports((n) => {
+            const next = Math.max(0, n - 1);
+            if (next === 0) {
+              showStatus(
+                skipped > 0
+                  ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
+                  : `Imported ${addedAssets.length} file(s)`,
+                4500
+              );
+            }
+            return next;
+          });
+        }
+      }
+    },
+    [activeDeckId, showStatus, updateAssetMetadata]
+  );
+
+  // Import browser File objects (web preview / drag-and-drop)
   const importFiles = useCallback(
     (files: File[], targetDeckId?: string, createNewDeckName?: string) => {
       if (files.length === 0) return;
@@ -331,9 +811,6 @@ function VJexaStudio() {
         if (prevUrl && prevUrl.startsWith('blob:')) URL.revokeObjectURL(prevUrl);
         const url = URL.createObjectURL(file);
         mediaUrlMapRef.current.set(relPath, url);
-        if (file.name !== relPath && !mediaUrlMapRef.current.has(file.name)) {
-          mediaUrlMapRef.current.set(file.name, url);
-        }
 
         const asset: MediaAsset = {
           id: uid(),
@@ -373,43 +850,14 @@ function VJexaStudio() {
         for (const asset of addedAssets) {
           if (!asset.url) continue;
           probeAndThumbnail(asset.url, asset.mediaType).then((info) => {
-            setMedia((prev) =>
-              prev.map((m) =>
-                m.path === asset.path
-                  ? {
-                      ...m,
-                      thumbnail: info.thumbnail || m.thumbnail,
-                      duration: info.duration || m.duration,
-                      durationSec: info.durationSec,
-                      width: info.width,
-                      height: info.height,
-                      available: true,
-                    }
-                  : m
-              )
-            );
-            setDecks((prev) =>
-              prev.map((d) => ({
-                ...d,
-                clips: d.clips.map((c) =>
-                  c.path === asset.path
-                    ? {
-                        ...c,
-                        thumbnail: info.thumbnail || c.thumbnail,
-                        duration: info.duration || c.duration,
-                        durationSec: info.durationSec,
-                        width: info.width,
-                        height: info.height,
-                      }
-                    : c
-                ),
-              }))
-            );
+            updateAssetMetadata(asset.path, info);
             setPendingImports((n) => {
               const next = Math.max(0, n - 1);
               if (next === 0) {
                 showStatus(
-                  skipped > 0
+                  info.error
+                    ? `Imported with warning: ${info.error}`
+                    : skipped > 0
                     ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
                     : `Imported ${addedAssets.length} file(s)`,
                   4500
@@ -423,8 +871,45 @@ function VJexaStudio() {
         showStatus(`Skipped ${skipped} unsupported file(s)`, 5000);
       }
     },
-    [activeDeckId, showStatus]
+    [activeDeckId, showStatus, updateAssetMetadata]
   );
+
+  const handleImportFilesClick = useCallback(async () => {
+    if (isTauriRuntime()) {
+      const picked = await nativePickMediaFiles();
+      if (picked && picked.length > 0) {
+        void importNativePaths(picked);
+      }
+      return;
+    }
+    importFilesRef.current?.click();
+  }, [importNativePaths]);
+
+  const handleImportFolderClick = useCallback(async () => {
+    if (isTauriRuntime()) {
+      const folderPath = await nativePickMediaFolder();
+      if (!folderPath) return;
+      try {
+        const entries = await nativeScanMediaFolder(folderPath);
+        if (entries.length === 0) {
+          showStatus('No supported media files found in folder', 4000);
+          return;
+        }
+        void importNativePaths(
+          entries.map((e) => e.path),
+          undefined,
+          getFileName(folderPath)
+        );
+      } catch (err) {
+        showStatus(
+          err instanceof Error ? `Folder scan failed: ${err.message}` : 'Folder scan failed',
+          5000
+        );
+      }
+      return;
+    }
+    importFolderRef.current?.click();
+  }, [importNativePaths, showStatus]);
 
   const handleRelinkFile = useCallback(
     (file: File, targetPath: string) => {
@@ -438,45 +923,22 @@ function VJexaStudio() {
       const url = URL.createObjectURL(file);
       mediaUrlMapRef.current.set(targetPath, url);
 
+      setMedia((prev) =>
+        prev.map((m) => (m.path === targetPath ? { ...m, url, available: true } : m))
+      );
+
       probeAndThumbnail(url, mediaType).then((info) => {
-        setMedia((prev) =>
-          prev.map((m) =>
-            m.path === targetPath
-              ? {
-                  ...m,
-                  url,
-                  available: true,
-                  thumbnail: info.thumbnail || m.thumbnail,
-                  duration: info.duration || m.duration,
-                  durationSec: info.durationSec,
-                  width: info.width,
-                  height: info.height,
-                }
-              : m
-          )
-        );
-        setDecks((prev) =>
-          prev.map((d) => ({
-            ...d,
-            clips: d.clips.map((c) =>
-              c.path === targetPath
-                ? {
-                    ...c,
-                    thumbnail: info.thumbnail || c.thumbnail,
-                    duration: info.duration || c.duration,
-                    durationSec: info.durationSec,
-                    width: info.width,
-                    height: info.height,
-                  }
-                : c
-            ),
-          }))
-        );
+        updateAssetMetadata(targetPath, info);
       });
       showStatus(`Relinked ${getFileName(targetPath)}`, 3500);
     },
-    [showStatus]
+    [showStatus, updateAssetMetadata]
   );
+
+  const promptRelink = useCallback((path: string) => {
+    relinkTargetPathRef.current = path;
+    relinkFileRef.current?.click();
+  }, []);
 
   const triggerClip = useCallback(
     (clip: Clip, forceNewLayer = false) => {
@@ -593,24 +1055,153 @@ function VJexaStudio() {
     [isDirty]
   );
 
-  const newProject = useCallback(() => {
-    confirmDiscardIfDirty(() => {
+  const applyProjectData = useCallback(
+    async (data: ProjectData, fileName: string, filePath?: string) => {
       engine.stopAll();
-      const fresh = createDeck('Deck 1');
-      setProjectName('Untitled Show.json');
-      setMedia([]);
-      setDecks([fresh]);
-      setActiveDeckId(fresh.id);
+
+      const tauri = isTauriRuntime();
+      let existenceMap: Record<string, boolean> = {};
+      if (tauri && data.media.length > 0) {
+        existenceMap = await nativeCheckFilesExist(data.media.map((m) => m.path));
+      }
+
+      const loadedMedia: MediaAsset[] = data.media.map((m) => {
+        const existingBlob = mediaUrlMapRef.current.get(m.path);
+        const nativeExists = tauri && existenceMap[m.path] === true;
+        const resolvedUrl = existingBlob ?? (nativeExists ? resolveLocalMediaUrl(m.path) : undefined);
+        if (resolvedUrl && !existingBlob) {
+          mediaUrlMapRef.current.set(m.path, resolvedUrl);
+        }
+        return {
+          ...m,
+          url: resolvedUrl,
+          available: Boolean(resolvedUrl),
+          thumbnail: m.mediaType === 'image' && resolvedUrl ? resolvedUrl : undefined,
+        };
+      });
+
+      const loadedDecks: Deck[] = data.decks.map((d) => ({
+        id: d.id,
+        name: d.name,
+        clips: d.clips.map((c) => ({
+          ...c,
+          blendMode: c.blendMode ?? 'normal',
+          thumbnail:
+            c.mediaType === 'image' ? mediaUrlMapRef.current.get(c.path) : undefined,
+        })),
+      }));
+
+      const nextFade = data.fadeMs ?? data.settings.defaultTransitionMs;
+      const nextMasterVolume = data.masterVolume ?? 100;
+
+      setProjectName(fileName);
+      setProjectPath(filePath);
+      setMedia(loadedMedia);
+      setDecks(loadedDecks);
+      setActiveDeckId(loadedDecks[0].id);
       setSelectedClipId(null);
       setSelectedFolder('__ALL__');
-      setCleanSnapshot(snapshotProjectState([], [fresh], settings));
-      showStatus('New project created', 2500);
-    });
-  }, [confirmDiscardIfDirty, engine, settings, showStatus]);
+      setSettings(data.settings);
+      setFadeMs(nextFade);
+      setParallel(data.parallel);
+      setMasterOpacity(data.masterOpacity);
+      setMasterVolume(nextMasterVolume);
+      setMasterMute(data.masterMute);
+
+      engine.setOutputConfig(data.settings.width, data.settings.height, data.settings.fitMode);
+      engine.setMaxLayers(data.settings.maxLayers);
+      engine.setFadeMs(nextFade);
+      engine.setParallel(data.parallel);
+      engine.setMasterOpacity(data.masterOpacity);
+      engine.setMasterVolume(nextMasterVolume);
+      engine.setMasterMute(data.masterMute);
+
+      setCleanSnapshot(
+        snapshotProjectState(loadedMedia, loadedDecks, data.settings, {
+          parallel: data.parallel,
+          masterOpacity: data.masterOpacity,
+          masterVolume: nextMasterVolume,
+          masterMute: data.masterMute,
+          fadeMs: nextFade,
+        })
+      );
+
+      const updatedRecent = saveRecentProject({
+        name: fileName,
+        path: filePath,
+        savedAt: new Date().toISOString(),
+        deckCount: loadedDecks.length,
+        clipCount: loadedDecks.reduce((acc, d) => acc + d.clips.length, 0),
+      });
+      setRecentProjects(updatedRecent);
+
+      const missingCount = loadedMedia.filter((m) => !m.available).length;
+      showStatus(
+        missingCount > 0
+          ? `Opened ${fileName} · ${missingCount} file(s) need relinking`
+          : `Opened ${fileName}`,
+        5500
+      );
+    },
+    [engine, showStatus]
+  );
+
+  const createFromTemplate = useCallback(
+    (template: ProjectTemplate) => {
+      confirmDiscardIfDirty(() => {
+        engine.stopAll();
+        revokeAllBlobUrls();
+        const createdDecks = template.deckNames.map((name) => createDeck(name));
+        const nextSettings: OutputSettings = {
+          ...settings,
+          defaultTransitionMs: template.defaultTransitionMs,
+        };
+        setProjectName(`${template.name}.json`);
+        setProjectPath(undefined);
+        setMedia([]);
+        setDecks(createdDecks);
+        setActiveDeckId(createdDecks[0].id);
+        setSelectedClipId(null);
+        setSelectedFolder('__ALL__');
+        setParallel(template.parallel);
+        setFadeMs(template.defaultTransitionMs);
+        setSettings(nextSettings);
+        engine.setParallel(template.parallel);
+        engine.setFadeMs(template.defaultTransitionMs);
+        clearAutosave();
+        setRecoveryCandidate(null);
+        setCleanSnapshot(
+          snapshotProjectState([], createdDecks, nextSettings, {
+            parallel: template.parallel,
+            masterOpacity,
+            masterVolume,
+            masterMute,
+            fadeMs: template.defaultTransitionMs,
+          })
+        );
+        setTemplatesOpen(false);
+        showStatus(`Created project from "${template.name}"`, 3000);
+      });
+    },
+    [
+      confirmDiscardIfDirty,
+      engine,
+      revokeAllBlobUrls,
+      settings,
+      masterOpacity,
+      masterVolume,
+      masterMute,
+      showStatus,
+    ]
+  );
+
+  const newProject = useCallback(() => {
+    setTemplatesOpen(true);
+  }, []);
 
   const saveProject = useCallback(
     (askName = false) => {
-      const doSave = (fileName: string) => {
+      const finalizeSave = async (fileName: string, targetPath?: string) => {
         const safeName = fileName.endsWith('.json') ? fileName : `${fileName}.json`;
         const data = serializeProject(
           safeName,
@@ -619,14 +1210,63 @@ function VJexaStudio() {
           layers,
           parallel,
           masterOpacity,
+          masterVolume,
           masterMute,
+          fadeMs,
           settings
         );
-        downloadJsonFile(data, safeName);
-        setProjectName(safeName);
-        setCleanSnapshot(snapshotProjectState(media, decks, settings));
-        showStatus(`Saved ${safeName}`, 3500);
+
+        let savedPath = targetPath;
+        if (isTauriRuntime()) {
+          if (!savedPath || askName) {
+            const picked = await nativePickSaveProjectPath(savedPath ?? safeName);
+            if (!picked) return;
+            savedPath = picked;
+          }
+          try {
+            await nativeSaveProjectFile(savedPath, data);
+          } catch (err) {
+            setDialog({
+              kind: 'notice',
+              title: 'Save failed',
+              message: err instanceof Error ? err.message : 'Could not write project file.',
+            });
+            return;
+          }
+        } else {
+          downloadJsonFile(data, safeName);
+        }
+
+        const displayName = savedPath ? getFileName(savedPath) : safeName;
+        setProjectName(displayName);
+        setProjectPath(savedPath);
+        clearAutosave();
+        setRecoveryCandidate(null);
+        setCleanSnapshot(
+          snapshotProjectState(media, decks, settings, {
+            parallel,
+            masterOpacity,
+            masterVolume,
+            masterMute,
+            fadeMs,
+          })
+        );
+        setRecentProjects(
+          saveRecentProject({
+            name: displayName,
+            path: savedPath,
+            savedAt: new Date().toISOString(),
+            deckCount: decks.length,
+            clipCount: decks.reduce((acc, d) => acc + d.clips.length, 0),
+          })
+        );
+        showStatus(`Saved ${displayName}`, 3500);
       };
+
+      if (isTauriRuntime()) {
+        void finalizeSave(projectName, projectPath);
+        return;
+      }
 
       if (askName) {
         setDialog({
@@ -634,58 +1274,83 @@ function VJexaStudio() {
           title: 'Save project as',
           label: 'Project filename',
           initialValue: projectName,
-          onConfirm: doSave,
+          onConfirm: (name) => void finalizeSave(name),
         });
       } else {
-        doSave(projectName);
+        void finalizeSave(projectName);
       }
     },
-    [media, decks, layers, parallel, masterOpacity, masterMute, settings, projectName, showStatus]
+    [
+      media,
+      decks,
+      layers,
+      parallel,
+      masterOpacity,
+      masterVolume,
+      masterMute,
+      fadeMs,
+      settings,
+      projectName,
+      projectPath,
+      showStatus,
+    ]
   );
 
   const openProject = useCallback(() => {
-    confirmDiscardIfDirty(() => openProjectRef.current?.click());
-  }, [confirmDiscardIfDirty]);
+    confirmDiscardIfDirty(async () => {
+      if (isTauriRuntime()) {
+        const filePath = await nativePickOpenProjectPath();
+        if (!filePath) return;
+        try {
+          const text = await nativeLoadProjectFile(filePath);
+          if (!text) return;
+          const data = parseProjectJson(text);
+          await applyProjectData(data, getFileName(filePath), filePath);
+        } catch (err) {
+          setDialog({
+            kind: 'notice',
+            title: 'Could not open project',
+            message: err instanceof Error ? err.message : 'Invalid JSON project file.',
+          });
+        }
+        return;
+      }
+      openProjectRef.current?.click();
+    });
+  }, [confirmDiscardIfDirty, applyProjectData]);
+
+  const handleOpenRecent = useCallback(
+    (recent: RecentProject) => {
+      if (isTauriRuntime() && recent.path) {
+        confirmDiscardIfDirty(async () => {
+          try {
+            const text = await nativeLoadProjectFile(recent.path!);
+            if (!text) throw new Error('File returned empty contents.');
+            const data = parseProjectJson(text);
+            setTemplatesOpen(false);
+            await applyProjectData(data, recent.name, recent.path);
+          } catch (err) {
+            setDialog({
+              kind: 'notice',
+              title: 'Could not open recent project',
+              message: err instanceof Error ? err.message : 'File may have been moved or deleted.',
+            });
+          }
+        });
+        return;
+      }
+      setTemplatesOpen(false);
+      openProject();
+    },
+    [confirmDiscardIfDirty, applyProjectData, openProject]
+  );
 
   const handleOpenProjectFile = useCallback(
     async (file: File) => {
       try {
         const text = await file.text();
         const data = parseProjectJson(text);
-        engine.stopAll();
-
-        const loadedMedia: MediaAsset[] = data.media.map((m) => ({
-          ...m,
-          url: mediaUrlMapRef.current.get(m.path),
-          available: mediaUrlMapRef.current.has(m.path),
-        }));
-        const loadedDecks: Deck[] = data.decks.map((d) => ({
-          id: d.id,
-          name: d.name,
-          clips: d.clips,
-        }));
-
-        setProjectName(file.name);
-        setMedia(loadedMedia);
-        setDecks(loadedDecks);
-        setActiveDeckId(loadedDecks[0].id);
-        setSettings(data.settings);
-        setFadeMs(data.settings.defaultTransitionMs);
-        engine.setOutputConfig(data.settings.width, data.settings.height, data.settings.fitMode);
-        engine.setMaxLayers(data.settings.maxLayers);
-        engine.setFadeMs(data.settings.defaultTransitionMs);
-        engine.setParallel(data.parallel);
-        engine.setMasterOpacity(data.masterOpacity);
-        engine.setMasterMute(data.masterMute);
-        setCleanSnapshot(snapshotProjectState(loadedMedia, loadedDecks, data.settings));
-
-        const missingCount = loadedMedia.filter((m) => !m.available).length;
-        showStatus(
-          missingCount > 0
-            ? `Opened ${file.name} · ${missingCount} file(s) need relinking`
-            : `Opened ${file.name}`,
-          5500
-        );
+        await applyProjectData(data, file.name);
       } catch (err) {
         setDialog({
           kind: 'notice',
@@ -694,7 +1359,7 @@ function VJexaStudio() {
         });
       }
     },
-    [engine, showStatus]
+    [applyProjectData]
   );
 
   const openOutput = useCallback(async () => {
@@ -745,7 +1410,8 @@ function VJexaStudio() {
   }, [outputOpen, closeOutput, openOutput]);
 
   const handleSaveSettings = useCallback(
-    (next: OutputSettings) => {
+    (rawNext: OutputSettings) => {
+      const next = sanitizeOutputSettings(rawNext);
       setSettings(next);
       setFadeMs(next.defaultTransitionMs);
       engine.setOutputConfig(next.width, next.height, next.fitMode);
@@ -758,13 +1424,19 @@ function VJexaStudio() {
     [engine, showStatus]
   );
 
-  const handleSaveShortcuts = useCallback(
-    (next: Record<ShortcutActionName, string>) => {
-      setShortcuts(next);
-      saveShortcuts(next);
-    },
-    []
-  );
+  const handleSaveShortcuts = useCallback((next: Record<ShortcutActionName, string>) => {
+    setShortcuts(next);
+    saveShortcuts(next);
+  }, []);
+
+  const cycleGridSize = useCallback(() => {
+    const order: GridSize[] = ['compact', 'normal', 'large'];
+    const nextSize = order[(order.indexOf(settings.gridSize) + 1) % order.length];
+    const next = { ...settings, gridSize: nextSize };
+    setSettings(next);
+    saveLocalPreferences(next);
+    void nativeSavePreferences(next);
+  }, [settings]);
 
   const reorderClipInDeck = (fromId: string, toId: string) => {
     if (fromId === toId) return;
@@ -788,7 +1460,7 @@ function VJexaStudio() {
       'Play / pause layer': () => {
         if (selectedLayerId) engine.togglePlayPause(selectedLayerId);
       },
-      'Import media': () => importFilesRef.current?.click(),
+      'Import media': () => void handleImportFilesClick(),
       'Save project': () => saveProject(false),
       'Save project as': () => saveProject(true),
       'Open project': openProject,
@@ -811,14 +1483,14 @@ function VJexaStudio() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen) return;
+      if (settingsOpen || templatesOpen) return;
       const seq = eventToKeyString(e);
       if (!seq) return;
       const norm = normalizeKeyString(seq);
 
       if (normalizeKeyString(shortcuts['Blackout output']) === norm) {
         const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
           e.preventDefault();
           actions['Blackout output']();
           return;
@@ -863,11 +1535,13 @@ function VJexaStudio() {
   }, [
     shortcuts,
     settingsOpen,
+    templatesOpen,
     dialog,
     selectedLayerId,
     selectedClipId,
     activeDeck,
     engine,
+    handleImportFilesClick,
     saveProject,
     openProject,
     newProject,
@@ -887,7 +1561,7 @@ function VJexaStudio() {
   const layerStateByClipId = useMemo(() => {
     const map = new Map<string, LayerState>();
     for (const l of layers) {
-      if (l.clipId) map.set(l.clipId, l);
+      if (l.clipId && !l.fadingOut) map.set(l.clipId, l);
     }
     return map;
   }, [layers]);
@@ -922,7 +1596,7 @@ function VJexaStudio() {
         className="pointer-events-none fixed bottom-0 right-0 h-px w-px overflow-hidden opacity-0"
       />
 
-      {/* File inputs */}
+      {/* File inputs (web fallback / relinking) */}
       <input
         ref={importFilesRef}
         type="file"
@@ -939,7 +1613,7 @@ function VJexaStudio() {
         ref={importFolderRef}
         type="file"
         multiple
-        webkitdirectory=""
+        {...({ webkitdirectory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
         className="hidden"
         onChange={(e) => {
           const files = e.target.files ? Array.from(e.target.files) : [];
@@ -976,6 +1650,67 @@ function VJexaStudio() {
         }}
       />
 
+      {/* Remote Announcements Banner */}
+      <AnnouncementBar
+        announcements={activeAnnouncements}
+        onDismiss={(id) => setDismissedAnnouncementIds(dismissAnnouncementId(id))}
+      />
+
+      {/* In-App Update Notification Banner */}
+      {showUpdateBanner && availableUpdate && (
+        <UpdateNotificationBanner
+          status={updateStatus}
+          updateInfo={availableUpdate}
+          progress={updateProgress}
+          errorMessage={updateStatus === 'error' ? updateMessage : null}
+          onUpdateNow={handleUpdateNow}
+          onRemindLater={handleRemindLater}
+          onOpenUpdateCenter={() => {
+            setSettingsInitialTab('updates');
+            setSettingsOpen(true);
+          }}
+        />
+      )}
+
+      {/* Crash Recovery Banner */}
+      {recoveryCandidate && (
+        <div
+          role="status"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-[#5b4c24] bg-[#241e12] px-4 py-1.5 text-[12px] text-[#f3dfb0]"
+        >
+          <span className="truncate">
+            Recovered unsaved session: <strong>{recoveryCandidate.projectName}</strong>{' '}
+            <span className="text-[#c7b384]">
+              ({new Date(recoveryCandidate.savedAt).toLocaleString()})
+            </span>
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const candidate = recoveryCandidate;
+                setRecoveryCandidate(null);
+                void applyProjectData(candidate.data, candidate.projectName, candidate.projectPath);
+              }}
+              className="flex items-center gap-1 rounded bg-[#6e6bf5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#8380ff] cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Restore
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearAutosave();
+                setRecoveryCandidate(null);
+              }}
+              className="rounded border border-[#5b4c24] px-2.5 py-1 text-[11px] text-[#f3dfb0] hover:bg-[#332a17] cursor-pointer"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Top Toolbar */}
       <header className="flex h-[48px] shrink-0 items-center justify-between gap-4 border-b border-[#262b38] bg-[#12141c] px-4">
         {/* Brand + Project Name */}
@@ -1009,12 +1744,12 @@ function VJexaStudio() {
         </div>
 
         {/* Center Actions */}
-        <div className="flex shrink-0 items-center gap-1">
+        <nav aria-label="Project controls" className="flex shrink-0 items-center gap-1">
           {[
-            { label: 'New', icon: FilePlus2, onClick: newProject, title: 'New project (Ctrl+N)' },
+            { label: 'New', icon: FilePlus2, onClick: newProject, title: 'New project / templates / recent (Ctrl+N)' },
             { label: 'Open', icon: FolderOpen, onClick: openProject, title: 'Open project (Ctrl+O)' },
             { label: 'Save', icon: Save, onClick: () => saveProject(false), title: 'Save project (Ctrl+S)' },
-            { label: 'Settings', icon: Settings, onClick: () => setSettingsOpen(true), title: 'Settings & shortcuts' },
+            { label: 'Settings', icon: Settings, onClick: () => setSettingsOpen(true), title: 'Settings, shortcuts & engine diagnostics' },
           ].map((btn) => {
             const Icon = btn.icon;
             return (
@@ -1030,12 +1765,13 @@ function VJexaStudio() {
               </button>
             );
           })}
-        </div>
+        </nav>
 
         {/* Right Primary Output Control */}
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
+            aria-pressed={outputOpen}
             onClick={toggleOutput}
             className={`flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[12px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               outputOpen
@@ -1052,11 +1788,14 @@ function VJexaStudio() {
       {/* Main 3-Pane Studio Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar: Media Library */}
-        <aside className="flex w-[264px] shrink-0 flex-col border-r border-[#262b38] bg-[#151821]">
+        <aside
+          aria-label="Media library"
+          className="flex w-[264px] shrink-0 flex-col border-r border-[#262b38] bg-[#151821]"
+        >
           <div className="flex items-center gap-1.5 border-b border-[#262b38] p-3">
             <button
               type="button"
-              onClick={() => importFilesRef.current?.click()}
+              onClick={() => void handleImportFilesClick()}
               className="flex flex-1 items-center justify-center gap-1.5 rounded-md bg-[#1c202c] border border-[#2d3345] px-2.5 py-1.5 text-[12px] font-medium text-[#e6e9f2] hover:border-[#6e6bf5] whitespace-nowrap cursor-pointer"
             >
               <Upload className="h-3.5 w-3.5 text-[#8380ff]" />
@@ -1064,7 +1803,7 @@ function VJexaStudio() {
             </button>
             <button
               type="button"
-              onClick={() => importFolderRef.current?.click()}
+              onClick={() => void handleImportFolderClick()}
               className="flex flex-1 items-center justify-center gap-1.5 rounded-md bg-[#1c202c] border border-[#2d3345] px-2.5 py-1.5 text-[12px] font-medium text-[#e6e9f2] hover:border-[#6e6bf5] whitespace-nowrap cursor-pointer"
             >
               <FolderInput className="h-3.5 w-3.5 text-[#4f86f7]" />
@@ -1077,6 +1816,7 @@ function VJexaStudio() {
               <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[#7c8499]" />
               <input
                 type="text"
+                aria-label="Search media library"
                 value={sidebarSearch}
                 onChange={(e) => setSidebarSearch(e.target.value)}
                 placeholder="Search media..."
@@ -1089,6 +1829,7 @@ function VJexaStudio() {
                 <button
                   key={mode}
                   type="button"
+                  aria-pressed={mediaTypeFilter === mode}
                   onClick={() => setMediaTypeFilter(mode)}
                   className={`flex-1 rounded py-1 text-[11px] font-medium capitalize transition-colors cursor-pointer ${
                     mediaTypeFilter === mode
@@ -1125,6 +1866,7 @@ function VJexaStudio() {
                 <button
                   key={item.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setSelectedFolder(item.id)}
                   className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] transition-colors cursor-pointer ${
                     active
@@ -1187,17 +1929,32 @@ function VJexaStudio() {
                       <div className="flex items-center gap-1.5 text-[11px] text-[#7c8499] font-mono">
                         <span className="capitalize">{asset.mediaType}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{asset.available ? asset.duration || asset.extension.slice(1) : 'Missing'}</span>
+                        <span className={!asset.available ? 'text-[#f87171]' : ''}>
+                          {asset.available ? asset.duration || asset.extension.slice(1) : 'Missing'}
+                        </span>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      title="Add to active deck"
-                      onClick={() => addAssetToDeck(asset)}
-                      className="shrink-0 rounded p-1 text-[#7c8499] opacity-0 group-hover:opacity-100 hover:bg-[#2a3040] hover:text-[#e6e9f2] cursor-pointer"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
+                    {!asset.available ? (
+                      <button
+                        type="button"
+                        title="Relink missing file"
+                        aria-label={`Relink ${asset.name}`}
+                        onClick={() => promptRelink(asset.path)}
+                        className="shrink-0 rounded p-1 text-[#fbbf24] hover:bg-[#2c2512] cursor-pointer"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        title="Add to active deck"
+                        aria-label={`Add ${asset.name} to active deck`}
+                        onClick={() => addAssetToDeck(asset)}
+                        className="shrink-0 rounded p-1 text-[#7c8499] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-[#2a3040] hover:text-[#e6e9f2] cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1209,13 +1966,15 @@ function VJexaStudio() {
         <main className="flex min-w-0 flex-1 flex-col bg-[#0e1015]">
           {/* Deck Tab Bar */}
           <div className="flex h-[40px] shrink-0 items-center justify-between gap-2 border-b border-[#262b38] bg-[#12141c] px-3">
-            <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+            <div role="tablist" aria-label="Decks" className="flex min-w-0 items-center gap-1 overflow-x-auto">
               {decks.map((d) => {
                 const active = d.id === activeDeck.id;
                 return (
                   <button
                     key={d.id}
                     type="button"
+                    role="tab"
+                    aria-selected={active}
                     onClick={() => setActiveDeckId(d.id)}
                     onDoubleClick={() =>
                       setDialog({
@@ -1245,6 +2004,16 @@ function VJexaStudio() {
             <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
+                onClick={cycleGridSize}
+                title={`Grid size: ${settings.gridSize} (click to cycle)`}
+                aria-label={`Change clip grid size (currently ${settings.gridSize})`}
+                className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] capitalize text-[#939bb0] hover:bg-[#1c202c] hover:text-[#e6e9f2] whitespace-nowrap cursor-pointer"
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                {settings.gridSize}
+              </button>
+              <button
+                type="button"
                 onClick={() => addDeck()}
                 title="New deck (Ctrl+D)"
                 className="flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] text-[#cbd1df] hover:bg-[#1c202c] hover:text-[#e6e9f2] whitespace-nowrap cursor-pointer"
@@ -1256,6 +2025,7 @@ function VJexaStudio() {
                 type="button"
                 onClick={deleteDeck}
                 title="Delete current deck"
+                aria-label="Delete current deck"
                 className="rounded-md p-1.5 text-[#8e97ad] hover:bg-[#3a1a1f] hover:text-[#f87171] cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -1295,7 +2065,7 @@ function VJexaStudio() {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => importFilesRef.current?.click()}
+                    onClick={() => void handleImportFilesClick()}
                     className="flex items-center gap-2 rounded-md bg-[#6e6bf5] px-4 py-2 text-[12px] font-semibold text-white hover:bg-[#8380ff] cursor-pointer"
                   >
                     <Upload className="h-3.5 w-3.5" />
@@ -1303,7 +2073,7 @@ function VJexaStudio() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => importFolderRef.current?.click()}
+                    onClick={() => void handleImportFolderClick()}
                     className="flex items-center gap-2 rounded-md border border-[#2d3345] bg-[#1c202c] px-4 py-2 text-[12px] font-medium text-[#e6e9f2] hover:border-[#6e6bf5] cursor-pointer"
                   >
                     <FolderInput className="h-3.5 w-3.5" />
@@ -1312,10 +2082,10 @@ function VJexaStudio() {
                 </div>
               </div>
             ) : (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-3">
+              <div className={`grid gap-3 ${GRID_COLUMNS[settings.gridSize]}`}>
                 {activeDeck.clips.map((clip, idx) => {
                   const activeLayer = layerStateByClipId.get(clip.id);
-                  const isMissing = !mediaUrlMapRef.current.has(clip.path);
+                  const isMissing = !availabilityByPath.get(clip.path);
                   const isSelected = selectedClipId === clip.id;
                   const stateText = isMissing
                     ? 'Missing'
@@ -1330,7 +2100,10 @@ function VJexaStudio() {
                   return (
                     <div
                       key={clip.id}
+                      role="button"
+                      tabIndex={0}
                       draggable
+                      aria-label={`${clip.name}, ${clip.mediaType}, ${stateText}`}
                       onDragStart={() => setDraggedClipId(clip.id)}
                       onDragEnd={() => setDraggedClipId(null)}
                       onDragOver={(e) => {
@@ -1350,6 +2123,13 @@ function VJexaStudio() {
                         setSelectedClipId(clip.id);
                         triggerClip(clip);
                       }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedClipId(clip.id);
+                          triggerClip(clip);
+                        }
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         setSelectedClipId(clip.id);
@@ -1360,11 +2140,13 @@ function VJexaStudio() {
                           deckId: activeDeck.id,
                         });
                       }}
-                      className={`group flex cursor-pointer flex-col overflow-hidden rounded-md border transition-colors ${
+                      className={`group flex cursor-pointer flex-col overflow-hidden rounded-md border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[#6e6bf5] ${
                         activeLayer
                           ? 'border-[#6e6bf5] bg-[#1e2036]'
                           : isSelected
                           ? 'border-[#4f86f7] bg-[#181c28]'
+                          : isMissing
+                          ? 'border-[#5c2b2f] bg-[#191418] hover:border-[#dc424f]'
                           : 'border-[#262b38] bg-[#151821] hover:border-[#3c4358]'
                       }`}
                     >
@@ -1390,6 +2172,20 @@ function VJexaStudio() {
                         )}
                         {clip.fav && (
                           <Star className="absolute right-1.5 top-1.5 h-3.5 w-3.5 fill-[#eab308] text-[#eab308]" />
+                        )}
+                        {isMissing && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              promptRelink(clip.path);
+                            }}
+                            title="Relink missing file"
+                            className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded bg-[#dc424f] px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-[#e8505d] cursor-pointer"
+                          >
+                            <Link2 className="h-3 w-3" />
+                            Relink
+                          </button>
                         )}
                       </div>
                       <div className="px-2.5 py-2">
@@ -1432,6 +2228,7 @@ function VJexaStudio() {
             <div className="mb-2 flex items-center gap-3">
               <input
                 type="range"
+                aria-label="Seek active layer position"
                 min={0}
                 max={Math.max(0, seekMaxMs)}
                 value={Math.min(seekDisplayMs, Math.max(0, seekMaxMs))}
@@ -1507,7 +2304,7 @@ function VJexaStudio() {
                   className="flex items-center gap-1.5 rounded-md bg-[#dc424f] px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-[#e8505d] cursor-pointer"
                 >
                   <OctagonX className="h-3.5 w-3.5" />
-                  Stop & Blackout
+                  Stop &amp; Blackout
                 </button>
               </div>
             </div>
@@ -1515,7 +2312,10 @@ function VJexaStudio() {
         </main>
 
         {/* Right Panel: Preview Monitor + Output Controls + Layer Management */}
-        <aside className="flex w-[348px] shrink-0 flex-col border-l border-[#262b38] bg-[#151821] overflow-y-auto">
+        <aside
+          aria-label="Preview and layer controls"
+          className="flex w-[348px] shrink-0 flex-col border-l border-[#262b38] bg-[#151821] overflow-y-auto"
+        >
           {/* Preview Monitor Section */}
           <div className="border-b border-[#262b38] p-3.5">
             <div className="mb-2 flex items-center justify-between">
@@ -1544,6 +2344,7 @@ function VJexaStudio() {
             <div className="mt-2.5 flex gap-1.5">
               <button
                 type="button"
+                aria-pressed={blackout}
                 onClick={() => {
                   const next = !blackout;
                   engine.setBlackout(next);
@@ -1559,8 +2360,9 @@ function VJexaStudio() {
               </button>
               <button
                 type="button"
+                aria-pressed={masterMute}
                 onClick={() => engine.setMasterMute(!masterMute)}
-                title="Toggle master mute"
+                title="Toggle master mute (F6)"
                 className={`flex items-center justify-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] font-medium cursor-pointer ${
                   masterMute
                     ? 'border-[#6e6bf5] bg-[#222342] text-[#a5a3ff]'
@@ -1583,11 +2385,13 @@ function VJexaStudio() {
             </div>
 
             <select
+              aria-label="Target output monitor"
               value={settings.selectedMonitorId}
               onChange={(e) => {
                 const next = { ...settings, selectedMonitorId: e.target.value };
                 setSettings(next);
                 saveLocalPreferences(next);
+                void nativeSavePreferences(next);
               }}
               className="w-full rounded-md border border-[#262b38] bg-[#0e1015] px-2.5 py-1.5 text-[12px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5] cursor-pointer"
             >
@@ -1606,7 +2410,7 @@ function VJexaStudio() {
                   setFadeMs(ms);
                   engine.setFadeMs(ms);
                 }}
-                aria-label="Transition"
+                aria-label="Transition duration"
                 className="rounded-md border border-[#262b38] bg-[#0e1015] px-2 py-1.5 text-[12px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5] cursor-pointer"
               >
                 {TRANSITIONS.map((t) => (
@@ -1618,6 +2422,7 @@ function VJexaStudio() {
 
               <button
                 type="button"
+                aria-pressed={parallel}
                 onClick={() => engine.setParallel(!parallel)}
                 className={`flex items-center justify-center gap-1.5 rounded-md border px-2 py-1.5 text-[12px] font-medium cursor-pointer ${
                   parallel
@@ -1632,15 +2437,38 @@ function VJexaStudio() {
 
             <div>
               <div className="mb-1 flex items-center justify-between text-[12px]">
-                <span className="text-[#a8b0c4]">Master opacity</span>
+                <label htmlFor="master-opacity-slider" className="text-[#a8b0c4]">
+                  Master opacity
+                </label>
                 <span className="font-mono text-[11px] text-[#e6e9f2]">{masterOpacity}%</span>
               </div>
               <input
+                id="master-opacity-slider"
                 type="range"
                 min={0}
                 max={100}
                 value={masterOpacity}
                 onChange={(e) => engine.setMasterOpacity(Number(e.target.value))}
+                className="vj-slider"
+              />
+            </div>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between text-[12px]">
+                <label htmlFor="master-volume-slider" className="text-[#a8b0c4]">
+                  Master volume
+                </label>
+                <span className="font-mono text-[11px] text-[#e6e9f2]">
+                  {masterMute ? 'Muted' : `${masterVolume}%`}
+                </span>
+              </div>
+              <input
+                id="master-volume-slider"
+                type="range"
+                min={0}
+                max={100}
+                value={masterVolume}
+                onChange={(e) => engine.setMasterVolume(Number(e.target.value))}
                 className="vj-slider"
               />
             </div>
@@ -1673,7 +2501,7 @@ function VJexaStudio() {
                         isSelected
                           ? 'border-[#6e6bf5] bg-[#1e2036]'
                           : 'border-[#262b38] bg-[#0e1015] hover:border-[#3c4358]'
-                      }`}
+                      } ${l.fadingOut ? 'opacity-60' : ''}`}
                     >
                       <button
                         type="button"
@@ -1682,6 +2510,7 @@ function VJexaStudio() {
                           engine.updateLayer(l.id, { enabled: !l.enabled });
                         }}
                         title={l.enabled ? 'Hide layer' : 'Show layer'}
+                        aria-label={l.enabled ? `Hide ${l.name}` : `Show ${l.name}`}
                         className={`rounded p-1 cursor-pointer ${
                           l.enabled ? 'text-[#a5a3ff]' : 'text-[#5b6275]'
                         }`}
@@ -1697,10 +2526,16 @@ function VJexaStudio() {
                           <span className="capitalize">{l.mediaType}</span>
                           <span aria-hidden="true"> · </span>
                           <span>{l.opacity}%</span>
+                          {l.blendMode !== 'normal' && (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              <span className="capitalize text-[#a5a3ff]">{l.blendMode}</span>
+                            </>
+                          )}
                           {l.mediaType === 'video' && (
                             <>
                               <span aria-hidden="true"> · </span>
-                              <span>{l.playing ? 'Playing' : 'Paused'}</span>
+                              <span>{l.fadingOut ? 'Fading out' : l.playing ? 'Playing' : 'Paused'}</span>
                             </>
                           )}
                         </div>
@@ -1711,6 +2546,7 @@ function VJexaStudio() {
                           type="button"
                           disabled={!canMoveUp}
                           title="Move layer up (higher z-index)"
+                          aria-label={`Move ${l.name} up`}
                           onClick={(e) => {
                             e.stopPropagation();
                             engine.moveLayerOrder(l.id, 'up');
@@ -1723,6 +2559,7 @@ function VJexaStudio() {
                           type="button"
                           disabled={!canMoveDown}
                           title="Move layer down (lower z-index)"
+                          aria-label={`Move ${l.name} down`}
                           onClick={(e) => {
                             e.stopPropagation();
                             engine.moveLayerOrder(l.id, 'down');
@@ -1734,6 +2571,7 @@ function VJexaStudio() {
                         <button
                           type="button"
                           title="Stop layer"
+                          aria-label={`Stop ${l.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             engine.stopLayer(l.id);
@@ -1756,12 +2594,46 @@ function VJexaStudio() {
                   Inspector: {selectedLayer.name}
                 </div>
 
+                <div className="grid grid-cols-[1fr_auto] items-center gap-2">
+                  <label htmlFor="layer-blend-select" className="text-[11px] text-[#939bb0]">
+                    Blend mode
+                  </label>
+                  <select
+                    id="layer-blend-select"
+                    value={selectedLayer.blendMode}
+                    onChange={(e) => {
+                      const val = e.target.value as BlendMode;
+                      engine.updateLayer(selectedLayer.id, { blendMode: val });
+                      if (selectedLayer.clipId) {
+                        setDecks((prev) =>
+                          prev.map((d) => ({
+                            ...d,
+                            clips: d.clips.map((c) =>
+                              c.id === selectedLayer.clipId ? { ...c, blendMode: val } : c
+                            ),
+                          }))
+                        );
+                      }
+                    }}
+                    className="rounded border border-[#262b38] bg-[#0e1015] px-2 py-1 text-[11px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5] cursor-pointer"
+                  >
+                    {BLEND_MODES.map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <div>
                   <div className="mb-1 flex items-center justify-between text-[11px]">
-                    <span className="text-[#939bb0]">Opacity</span>
+                    <label htmlFor="layer-opacity-slider" className="text-[#939bb0]">
+                      Opacity
+                    </label>
                     <span className="font-mono text-[#e6e9f2]">{selectedLayer.opacity}%</span>
                   </div>
                   <input
+                    id="layer-opacity-slider"
                     type="range"
                     min={0}
                     max={100}
@@ -1788,10 +2660,13 @@ function VJexaStudio() {
                   <>
                     <div>
                       <div className="mb-1 flex items-center justify-between text-[11px]">
-                        <span className="text-[#939bb0]">Volume</span>
+                        <label htmlFor="layer-volume-slider" className="text-[#939bb0]">
+                          Volume
+                        </label>
                         <span className="font-mono text-[#e6e9f2]">{selectedLayer.volume}%</span>
                       </div>
                       <input
+                        id="layer-volume-slider"
                         type="range"
                         min={0}
                         max={100}
@@ -1925,8 +2800,12 @@ function VJexaStudio() {
           clip={contextMenu.clip}
           decks={decks}
           currentDeckId={contextMenu.deckId}
+          isActive={layerStateByClipId.has(contextMenu.clip.id)}
+          isMissing={!availabilityByPath.get(contextMenu.clip.path)}
           onClose={() => setContextMenu(null)}
           onPlayNewLayer={() => triggerClip(contextMenu.clip, true)}
+          onStopClip={() => engine.stopByClipId(contextMenu.clip.id)}
+          onRelink={() => promptRelink(contextMenu.clip.path)}
           onRename={() => {
             const { clip, deckId } = contextMenu;
             setDialog({
@@ -1947,7 +2826,8 @@ function VJexaStudio() {
                       : d
                   )
                 );
-                layers
+                engine
+                  .getLayers()
                   .filter((l) => l.clipId === clip.id)
                   .forEach((l) => engine.updateLayer(l.id, { name: newName }));
               },
@@ -1998,14 +2878,44 @@ function VJexaStudio() {
         />
       )}
 
+      {/* Templates & Recent Projects Dialog */}
+      {templatesOpen && (
+        <TemplatesDialog
+          templates={PROJECT_TEMPLATES}
+          recentProjects={recentProjects}
+          onSelectTemplate={createFromTemplate}
+          onOpenRecent={handleOpenRecent}
+          onRemoveRecent={(recent) => setRecentProjects(removeRecentProject(recent))}
+          onClose={() => setTemplatesOpen(false)}
+        />
+      )}
+
       {/* Settings Dialog */}
       {settingsOpen && (
         <SettingsDialog
           settings={settings}
           shortcuts={shortcuts}
+          engineMetrics={engine.getMetrics()}
+          initialTab={settingsInitialTab}
+          updateState={{
+            status: updateStatus,
+            statusMessage: updateMessage,
+            availableUpdate,
+            progress: updateProgress,
+            prefs: updatePrefs,
+            updaterStatus,
+            announcements: activeAnnouncements,
+            onCheckNow: () => void runUpdateCheck(true),
+            onToggleAutoCheck: handleToggleAutoCheck,
+            onUpdateNow: handleUpdateNow,
+            onRemindLater: handleRemindLater,
+          }}
           onSaveSettings={handleSaveSettings}
           onSaveShortcuts={handleSaveShortcuts}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsInitialTab('output');
+          }}
         />
       )}
 
@@ -2050,8 +2960,7 @@ function VJexaStudio() {
             const relink = dialog.relinkPath;
             setDialog(null);
             if (relink) {
-              relinkTargetPathRef.current = relink;
-              relinkFileRef.current?.click();
+              promptRelink(relink);
             }
           }}
           onCancel={() => setDialog(null)}

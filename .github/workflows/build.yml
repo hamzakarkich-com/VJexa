@@ -1,8 +1,10 @@
-name: Build VJexa (Web & Windows Tauri)
+name: Build & Release VJexa (Web & Windows Tauri)
 
 on:
   push:
     branches: [main]
+    tags:
+      - "v*.*.*"
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -11,8 +13,8 @@ permissions:
   contents: write
 
 jobs:
-  web:
-    name: Web Check
+  verify-web:
+    name: Verify Version, Lint, Tests & Web Build
     runs-on: ubuntu-latest
 
     steps:
@@ -27,8 +29,28 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      - name: Verify semantic version consistency
+        run: npm run check:version
+
+      - name: Verify remote config schema and URL allowlist
+        run: npm run check:remote-config
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          echo "Tag version: ${TAG_VERSION} | package.json version: ${PKG_VERSION}"
+          if [ "${TAG_VERSION}" != "${PKG_VERSION}" ]; then
+            echo "ERROR: Git tag v${TAG_VERSION} does not match package.json version ${PKG_VERSION}"
+            exit 1
+          fi
+
       - name: Type check
         run: npm run lint
+
+      - name: Run automated unit tests
+        run: npm test
 
       - name: Build web frontend
         run: npm run build
@@ -41,8 +63,8 @@ jobs:
           if-no-files-found: error
 
   windows-tauri:
-    name: Windows Tauri Build
-    needs: web
+    name: Windows x64 Tauri Build & Installers
+    needs: verify-web
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
 
@@ -66,15 +88,131 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      - name: Build Windows executable with Tauri v2
-        run: npx @tauri-apps/cli@2 build
+      - name: Verify semantic version consistency
+        run: npm run check:version
 
-      - name: Upload Windows installers
+      - name: Verify remote config schema and URL allowlist
+        run: npm run check:remote-config
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --locked || cargo test
+
+      - name: Build Windows installers (NSIS, MSI) & binary with Tauri v2
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          $hasPrivateKey = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
+          $hasPublicKey  = -not [string]::IsNullOrWhiteSpace($env:TAURI_UPDATER_PUBKEY)
+
+          if ($hasPrivateKey -and $hasPublicKey) {
+            Write-Host "Signing secrets detected — enabling Tauri v2 updater artifacts and signature verification."
+            $override = @{
+              bundle = @{
+                createUpdaterArtifacts = $true
+              }
+              plugins = @{
+                updater = @{
+                  pubkey = $env:TAURI_UPDATER_PUBKEY.Trim()
+                  endpoints = @(
+                    "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
+                  )
+                  windows = @{
+                    installMode = "passive"
+                  }
+                }
+              }
+            } | ConvertTo-Json -Depth 6
+            $overridePath = Join-Path $env:RUNNER_TEMP "tauri-updater-override.json"
+            Set-Content -Path $overridePath -Value $override -Encoding UTF8
+            "UPDATER_SIGNED=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+            npx @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --config $overridePath
+          } else {
+            Write-Warning "TAURI_SIGNING_PRIVATE_KEY and/or TAURI_UPDATER_PUBKEY secrets are not configured. Building standard unsigned installers without .sig or latest.json."
+            "UPDATER_SIGNED=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+            npx @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc
+          }
+
+      - name: Stage installers, portable executable, updater manifest & checksums
+        shell: pwsh
+        run: |
+          $out = "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $nsis = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $msi  = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $bin  = Get-Item "src-tauri/target/x86_64-pc-windows-msvc/release/vjexa.exe" -ErrorAction SilentlyContinue
+
+          if (-not $nsis -or -not $msi -or -not $bin) {
+            Write-Error "Missing expected build outputs (NSIS, MSI, or vjexa.exe)."
+            exit 1
+          }
+
+          $ver = (node -p "require('./package.json').version").Trim()
+          Copy-Item $nsis.FullName -Destination $out
+          Copy-Item $msi.FullName  -Destination $out
+          Copy-Item $bin.FullName  -Destination (Join-Path $out "VJexa_${ver}_x64_portable.exe")
+
+          if ($env:UPDATER_SIGNED -eq "true") {
+            $nsisSig = Get-Item "$($nsis.FullName).sig" -ErrorAction SilentlyContinue
+            $msiSig  = Get-Item "$($msi.FullName).sig" -ErrorAction SilentlyContinue
+            if ($nsisSig) { Copy-Item $nsisSig.FullName -Destination $out }
+            if ($msiSig)  { Copy-Item $msiSig.FullName  -Destination $out }
+
+            $preferredInstaller = if ($nsisSig) { $nsis } elseif ($msiSig) { $msi } else { $null }
+            $preferredSig       = if ($nsisSig) { $nsisSig } elseif ($msiSig) { $msiSig } else { $null }
+
+            if (-not $preferredInstaller -or -not $preferredSig) {
+              Write-Error "Signed build expected .sig updater artifact next to installer, but none was generated."
+              exit 1
+            }
+
+            $sigContent = (Get-Content -Path $preferredSig.FullName -Raw).Trim()
+            $assetName = $preferredInstaller.Name
+            $encodedAssetName = [uri]::EscapeDataString($assetName)
+            $tagName = if ("${{ github.ref }}".StartsWith("refs/tags/")) { "${{ github.ref_name }}" } else { "v$ver" }
+            $downloadUrl = "https://github.com/${{ github.repository }}/releases/download/$tagName/$encodedAssetName"
+            $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $notes = "VJexa $ver release. See CHANGELOG.md for full details."
+
+            $manifest = [ordered]@{
+              version   = $ver
+              notes     = $notes
+              pub_date  = $pubDate
+              platforms = [ordered]@{
+                "windows-x86_64" = [ordered]@{
+                  signature = $sigContent
+                  url       = $downloadUrl
+                }
+              }
+            } | ConvertTo-Json -Depth 5
+
+            Set-Content -Path (Join-Path $out "latest.json") -Value $manifest -Encoding UTF8
+            Write-Host "Generated signed updater manifest: latest.json (target: $assetName)"
+          }
+
+          Get-ChildItem $out -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content (Join-Path $out "SHA256SUMS.txt")
+
+          Get-ChildItem $out -File | Select-Object Name, Length
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VJexa-Windows-Tauri
-          path: |
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/vjexa.exe
+          name: VJexa-Windows-x64
+          path: release-artifacts/*
           if-no-files-found: error
+
+      - name: Create GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') || startsWith(github.ref_name, 'v0.') }}
+          body_path: CHANGELOG.md

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-22T12:00:00Z",
+  "updatePolicy": {
+    "recommendedVersion": "0.2.0",
+    "minimumSafeVersion": null,
+    "disabledVersions": [],
+    "criticalVersions": [],
+    "releaseNotesOverrides": {
+      "0.2.0": {
+        "title": "VJexa 0.2.0 — Pre-1.0 Production Hardening",
+        "severity": "recommended",
+        "notes": "Adds Master Volume, per-layer blend modes (Normal, Screen, Add, Multiply), smooth outgoing/incoming crossfades, project templates, recent projects, autosave & crash recovery, Media Engine diagnostics, and native Tauri v2 updater & remote announcement support."
+      }
+    }
+  },
+  "announcements": [
+    {
+      "id": "vjexa-0-2-0-welcome",
+      "title": "VJexa 0.2.0 Pre-1.0 Release",
+      "message": "Includes blend modes, master volume, crash recovery, and the new Update Center. Automated Windows signed installers require repository signing secrets before auto-updates activate.",
+      "date": "2026-12-22",
+      "severity": "feature",
+      "active": true,
+      "linkUrl": "https://github.com/hamzakarkich-com/VJexa/releases",
+      "linkLabel": "View Releases"
+    }
+  ]
+}

@@ -1,5 +1,18 @@
-import type { Clip, FitMode, LayerState, SceneSyncMessage } from '../types';
-import { uid } from '../lib/media';
+import type {
+  BlendMode,
+  Clip,
+  EngineMetrics,
+  FitMode,
+  LayerState,
+  SceneSyncMessage,
+} from '../types';
+import {
+  blendModeToCompositeOp,
+  clamp,
+  isCrossOriginHttpUrl,
+  normalizeBlendMode,
+  uid,
+} from '../lib/media';
 import { broadcastSceneSync } from '../lib/tauriBridge';
 
 type Listener = () => void;
@@ -10,21 +23,29 @@ export interface CompositorOptions {
   fitMode: FitMode;
 }
 
+function smoothstep(t: number): number {
+  const x = clamp(t, 0, 1);
+  return x * x * (3 - 2 * x);
+}
+
 /**
  * Decoupled multi-layer real-time playback engine and compositor.
  * Manages one live media element (HTMLVideoElement or HTMLImageElement) per layer
  * so preview and fullscreen output composite from the exact same synchronized source
- * with zero double audio or React re-render overhead per video frame.
+ * with zero double audio, clean resource disposal, smooth crossfades, blend modes,
+ * and minimal React re-render overhead.
  */
 export class PlaybackEngine {
   private layers: LayerState[] = [];
   private elements = new Map<string, HTMLVideoElement | HTMLImageElement>();
+  private abortControllers = new Map<string, AbortController>();
   private fadeRafs = new Map<string, number>();
   private hostContainer: HTMLElement | null = null;
   private listeners = new Set<Listener>();
 
   private parallel = true;
   private masterOpacity = 100;
+  private masterVolume = 100;
   private masterMute = false;
   private blackout = false;
   private heldPlayingLayerIds: string[] = [];
@@ -36,6 +57,9 @@ export class PlaybackEngine {
   private outputHeight = 1080;
   private onErrorCb?: (message: string) => void;
   private tickTimer: number | null = null;
+  private lastSyncBroadcastAt = 0;
+  private totalErrors = 0;
+  private lastRenderMs = 0;
 
   public setHostContainer(el: HTMLElement | null): void {
     this.hostContainer = el;
@@ -50,15 +74,40 @@ export class PlaybackEngine {
     return () => this.listeners.delete(listener);
   }
 
+  public hasActiveMotion(): boolean {
+    if (this.blackout) return false;
+    if (this.fadeRafs.size > 0) return true;
+    return this.layers.some((l) => l.enabled && l.mediaType === 'video' && l.playing);
+  }
+
+  public getMetrics(): EngineMetrics {
+    let playingVideos = 0;
+    let imageLayers = 0;
+    for (const l of this.layers) {
+      if (l.mediaType === 'image') imageLayers += 1;
+      else if (l.playing) playingVideos += 1;
+    }
+    return {
+      activeLayers: this.layers.length,
+      playingVideos,
+      fadingLayers: this.fadeRafs.size,
+      imageLayers,
+      totalErrors: this.totalErrors,
+      lastRenderMs: this.lastRenderMs,
+    };
+  }
+
   public startClock(): void {
-    if (this.tickTimer !== null) return;
+    if (this.tickTimer !== null || typeof window === 'undefined') return;
     this.tickTimer = window.setInterval(() => {
       if (this.layers.length === 0) return;
       let changed = false;
       for (const layer of this.layers) {
         if (layer.mediaType !== 'video') continue;
         const el = this.elements.get(layer.id);
-        if (!(el instanceof HTMLVideoElement)) continue;
+        if (!el || typeof HTMLVideoElement === 'undefined' || !(el instanceof HTMLVideoElement)) {
+          continue;
+        }
         const posMs = Math.floor((el.currentTime || 0) * 1000);
         const durMs =
           Number.isFinite(el.duration) && el.duration > 0
@@ -83,19 +132,21 @@ export class PlaybackEngine {
   }
 
   public stopClock(): void {
-    if (this.tickTimer !== null) {
+    if (this.tickTimer !== null && typeof window !== 'undefined') {
       window.clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
   }
 
-  private emit(): void {
+  private emit(broadcast = true): void {
     this.listeners.forEach((fn) => fn());
-    this.pushSyncSnapshot();
+    if (broadcast) {
+      this.pushSyncSnapshot();
+    }
   }
 
-  public pushSyncSnapshot(): void {
-    const msg: SceneSyncMessage = {
+  public getSnapshot(): SceneSyncMessage {
+    return {
       type: 'STATE_SNAPSHOT',
       blackout: this.blackout,
       masterOpacity: this.masterOpacity,
@@ -111,12 +162,24 @@ export class PlaybackEngine {
         enabled: l.enabled,
         playing: l.playing,
         opacity: l.opacity,
+        blendMode: l.blendMode,
         fadeFactor: l.fadeFactor,
         loop: l.loop,
         positionMs: l.positionMs,
       })),
     };
-    broadcastSceneSync(msg);
+  }
+
+  public pushSyncSnapshot(): void {
+    this.lastSyncBroadcastAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    broadcastSceneSync(this.getSnapshot());
+  }
+
+  private throttledSyncSnapshot(): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - this.lastSyncBroadcastAt >= 32) {
+      this.pushSyncSnapshot();
+    }
   }
 
   public getLayers(): LayerState[] {
@@ -135,6 +198,10 @@ export class PlaybackEngine {
     return this.masterOpacity;
   }
 
+  public getMasterVolume(): number {
+    return this.masterVolume;
+  }
+
   public getMasterMute(): boolean {
     return this.masterMute;
   }
@@ -148,17 +215,17 @@ export class PlaybackEngine {
   }
 
   public setMaxLayers(cap: number): void {
-    this.maxLayers = Math.max(1, Math.min(16, cap));
+    this.maxLayers = Math.round(clamp(cap, 1, 16));
   }
 
   public setFadeMs(ms: number): void {
-    this.fadeMs = Math.max(0, ms);
+    this.fadeMs = Math.round(clamp(ms, 0, 10000));
   }
 
   public setOutputConfig(width: number, height: number, fitMode: FitMode): void {
-    this.outputWidth = width;
-    this.outputHeight = height;
-    this.fitMode = fitMode;
+    this.outputWidth = Math.round(clamp(width, 320, 7680));
+    this.outputHeight = Math.round(clamp(height, 180, 4320));
+    this.fitMode = fitMode === 'cover' ? 'cover' : 'contain';
     this.emit();
   }
 
@@ -168,14 +235,22 @@ export class PlaybackEngine {
       const ordered = this.getOrderedLayers();
       const keep = ordered[ordered.length - 1];
       ordered.forEach((l) => {
-        if (l.id !== keep.id) this.stopLayer(l.id);
+        if (l.id !== keep.id) this.stopLayerInternal(l.id);
       });
     }
     this.emit();
   }
 
   public setMasterOpacity(value: number): void {
-    this.masterOpacity = Math.max(0, Math.min(100, value));
+    this.masterOpacity = clamp(value, 0, 100);
+    this.emit();
+  }
+
+  public setMasterVolume(value: number): void {
+    this.masterVolume = clamp(value, 0, 100);
+    for (const layer of this.layers) {
+      this.applyMediaProps(layer);
+    }
     this.emit();
   }
 
@@ -198,13 +273,65 @@ export class PlaybackEngine {
     this.emit();
   }
 
+  public computeEffectiveVolume(layer: Pick<LayerState, 'volume' | 'mute' | 'enabled' | 'fadeFactor' | 'mediaType'>): number {
+    if (layer.mediaType !== 'video') return 0;
+    if (layer.mute || !layer.enabled || this.masterMute || this.blackout) return 0;
+    const layerVol = clamp(layer.volume, 0, 100) / 100;
+    const masterVol = clamp(this.masterVolume, 0, 100) / 100;
+    const fade = clamp(layer.fadeFactor, 0, 1);
+    return clamp(layerVol * masterVol * fade, 0, 1);
+  }
+
   private applyMediaProps(layer: LayerState): void {
     const el = this.elements.get(layer.id);
-    if (el instanceof HTMLVideoElement) {
-      el.volume = Math.max(0, Math.min(1, layer.volume / 100));
-      el.muted = layer.mute || !layer.enabled || this.masterMute;
+    if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      el.volume = this.computeEffectiveVolume(layer);
+      el.muted = layer.mute || !layer.enabled || this.masterMute || this.blackout || this.masterVolume <= 0;
       el.loop = layer.loop;
     }
+  }
+
+  private cancelFade(layerId: string): void {
+    const raf = this.fadeRafs.get(layerId);
+    if (raf !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(raf);
+      this.fadeRafs.delete(layerId);
+    }
+  }
+
+  private startFadeOut(layerId: string, durationMs: number): void {
+    const layer = this.layers.find((l) => l.id === layerId);
+    if (!layer) return;
+    this.cancelFade(layerId);
+
+    if (durationMs <= 0 || typeof requestAnimationFrame !== 'function') {
+      this.stopLayerInternal(layerId);
+      return;
+    }
+
+    layer.fadingOut = true;
+    const startFactor = layer.fadeFactor;
+    const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    const step = (now: number) => {
+      const cur = this.layers.find((l) => l.id === layerId);
+      if (!cur) {
+        this.fadeRafs.delete(layerId);
+        return;
+      }
+      const progress = Math.min(1, (now - startTime) / durationMs);
+      cur.fadeFactor = startFactor * (1 - smoothstep(progress));
+      this.applyMediaProps(cur);
+      if (progress < 1) {
+        this.fadeRafs.set(layerId, requestAnimationFrame(step));
+        this.throttledSyncSnapshot();
+      } else {
+        this.fadeRafs.delete(layerId);
+        this.stopLayerInternal(layerId);
+        this.emit();
+      }
+    };
+    this.fadeRafs.set(layerId, requestAnimationFrame(step));
   }
 
   public triggerClip(clip: Clip, sourceUrl: string, forceNewLayer = false): LayerState {
@@ -212,17 +339,24 @@ export class PlaybackEngine {
       forceNewLayer
         ? []
         : this.layers
-            .filter((l) => !this.parallel || l.clipId === clip.id)
+            .filter((l) => !l.fadingOut && (!this.parallel || l.clipId === clip.id))
             .map((l) => l.id);
 
-    if (this.fadeMs === 0) {
+    const useFade = this.fadeMs > 0 && typeof requestAnimationFrame === 'function';
+
+    if (!useFade) {
       for (const id of toReplace) this.stopLayerInternal(id);
+    } else {
+      for (const id of toReplace) this.startFadeOut(id, this.fadeMs);
     }
 
-    while (this.layers.length >= this.maxLayers) {
-      const lowest = this.getOrderedLayers()[0];
-      if (!lowest) break;
-      this.stopLayerInternal(lowest.id);
+    // Evict oldest non-fading-out layer (or oldest overall) when at capacity
+    const capLimit = useFade && toReplace.length > 0 ? this.maxLayers + toReplace.length : this.maxLayers;
+    while (this.layers.length >= capLimit) {
+      const ordered = this.getOrderedLayers();
+      const victim = ordered.find((l) => l.fadingOut) ?? ordered[0];
+      if (!victim) break;
+      this.stopLayerInternal(victim.id);
     }
 
     const layerId = uid();
@@ -238,95 +372,143 @@ export class PlaybackEngine {
       sourceUrl,
       zIndex: this.zCounter,
       enabled: true,
-      playing: clip.mediaType === 'video',
-      volume: clip.mediaType === 'video' ? clip.volume : 0,
-      opacity: clip.opacity,
-      fadeFactor: this.fadeMs > 0 ? 0 : 1,
+      playing: clip.mediaType === 'video' && !this.blackout,
+      volume: clip.mediaType === 'video' ? clamp(clip.volume, 0, 100) : 0,
+      opacity: clamp(clip.opacity, 0, 100),
+      blendMode: normalizeBlendMode(clip.blendMode),
+      fadeFactor: useFade ? 0 : 1,
+      fadingOut: false,
       loop: clip.loop,
       mute: clip.mute,
       positionMs: 0,
       durationMs: clip.durationSec > 0 ? Math.floor(clip.durationSec * 1000) : 0,
     };
 
-    if (clip.mediaType === 'video') {
-      const video = document.createElement('video');
-      video.src = sourceUrl;
-      video.playsInline = true;
-      video.preload = 'auto';
-      video.crossOrigin = 'anonymous';
-      video.loop = clip.loop;
-      video.volume = Math.max(0, Math.min(1, clip.volume / 100));
-      video.muted = clip.mute || this.masterMute;
+    if (typeof document !== 'undefined') {
+      const controller = new AbortController();
+      this.abortControllers.set(layerId, controller);
+      const { signal } = controller;
 
-      video.addEventListener('play', () => {
-        const cur = this.layers.find((l) => l.id === layerId);
-        if (cur) {
-          cur.playing = true;
-          this.emit();
+      if (clip.mediaType === 'video') {
+        const video = document.createElement('video');
+        video.playsInline = true;
+        video.preload = 'auto';
+        if (isCrossOriginHttpUrl(sourceUrl)) {
+          video.crossOrigin = 'anonymous';
         }
-      });
+        video.loop = clip.loop;
+        video.src = sourceUrl;
 
-      video.addEventListener('pause', () => {
-        const cur = this.layers.find((l) => l.id === layerId);
-        if (cur) {
-          cur.playing = false;
-          this.emit();
+        video.addEventListener(
+          'play',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur) {
+              cur.playing = true;
+              this.emit();
+            }
+          },
+          { signal }
+        );
+
+        video.addEventListener(
+          'pause',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur) {
+              cur.playing = false;
+              this.emit();
+            }
+          },
+          { signal }
+        );
+
+        video.addEventListener(
+          'ended',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur && !cur.loop) {
+              this.stopLayer(layerId);
+            }
+          },
+          { signal }
+        );
+
+        video.addEventListener(
+          'loadedmetadata',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur && Number.isFinite(video.duration)) {
+              cur.durationMs = Math.floor(video.duration * 1000);
+              this.emit();
+            }
+          },
+          { signal }
+        );
+
+        video.addEventListener(
+          'error',
+          () => {
+            if (!this.elements.has(layerId)) return;
+            this.totalErrors += 1;
+            this.stopLayer(layerId);
+            this.onErrorCb?.(`Cannot play "${clip.name}": unsupported format or corrupted file.`);
+          },
+          { signal }
+        );
+
+        this.hostContainer?.appendChild(video);
+        this.elements.set(layerId, video);
+        this.applyMediaProps(layer);
+        if (!this.blackout && typeof video.play === 'function') {
+          const playPromise = video.play();
+          if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(() => {
+              // Browser autoplay policy may pause audio-bearing video until user gesture
+            });
+          }
         }
-      });
-
-      video.addEventListener('ended', () => {
-        const cur = this.layers.find((l) => l.id === layerId);
-        if (cur && !cur.loop) {
-          this.stopLayer(layerId);
+      } else {
+        const img = document.createElement('img');
+        if (isCrossOriginHttpUrl(sourceUrl)) {
+          img.crossOrigin = 'anonymous';
         }
-      });
-
-      video.addEventListener('loadedmetadata', () => {
-        const cur = this.layers.find((l) => l.id === layerId);
-        if (cur && Number.isFinite(video.duration)) {
-          cur.durationMs = Math.floor(video.duration * 1000);
-          this.emit();
-        }
-      });
-
-      video.addEventListener('error', () => {
-        this.stopLayer(layerId);
-        this.onErrorCb?.(`Cannot play "${clip.name}": unsupported format or corrupted file.`);
-      });
-
-      this.hostContainer?.appendChild(video);
-      this.elements.set(layerId, video);
-      video.play().catch(() => {
-        // Browser may require gesture before audio autoplay
-      });
-    } else {
-      const img = document.createElement('img');
-      img.src = sourceUrl;
-      img.crossOrigin = 'anonymous';
-      img.alt = clip.name;
-      img.addEventListener('error', () => {
-        this.stopLayer(layerId);
-        this.onErrorCb?.(`Cannot load image "${clip.name}".`);
-      });
-      this.hostContainer?.appendChild(img);
-      this.elements.set(layerId, img);
+        img.alt = clip.name;
+        img.addEventListener(
+          'error',
+          () => {
+            if (!this.elements.has(layerId)) return;
+            this.totalErrors += 1;
+            this.stopLayer(layerId);
+            this.onErrorCb?.(`Cannot load image "${clip.name}".`);
+          },
+          { signal }
+        );
+        img.src = sourceUrl;
+        this.hostContainer?.appendChild(img);
+        this.elements.set(layerId, img);
+      }
     }
 
     this.layers.push(layer);
 
-    if (this.fadeMs > 0) {
-      const start = performance.now();
+    if (useFade) {
+      const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const duration = this.fadeMs;
       const step = (now: number) => {
         const cur = this.layers.find((l) => l.id === layerId);
-        if (!cur) return;
+        if (!cur || cur.fadingOut) {
+          this.fadeRafs.delete(layerId);
+          return;
+        }
         const progress = Math.min(1, (now - start) / duration);
-        cur.fadeFactor = progress;
+        cur.fadeFactor = smoothstep(progress);
+        this.applyMediaProps(cur);
         if (progress < 1) {
           this.fadeRafs.set(layerId, requestAnimationFrame(step));
+          this.throttledSyncSnapshot();
         } else {
           this.fadeRafs.delete(layerId);
-          for (const oldId of toReplace) this.stopLayerInternal(oldId);
           this.emit();
         }
       };
@@ -339,11 +521,17 @@ export class PlaybackEngine {
 
   public updateLayer(
     layerId: string,
-    patch: Partial<Pick<LayerState, 'enabled' | 'opacity' | 'volume' | 'mute' | 'loop' | 'name'>>
+    patch: Partial<Pick<LayerState, 'enabled' | 'opacity' | 'volume' | 'mute' | 'loop' | 'name' | 'blendMode'>>
   ): void {
     const layer = this.layers.find((l) => l.id === layerId);
     if (!layer) return;
-    Object.assign(layer, patch);
+    if (patch.enabled !== undefined) layer.enabled = patch.enabled;
+    if (patch.opacity !== undefined) layer.opacity = clamp(patch.opacity, 0, 100);
+    if (patch.volume !== undefined) layer.volume = clamp(patch.volume, 0, 100);
+    if (patch.mute !== undefined) layer.mute = patch.mute;
+    if (patch.loop !== undefined) layer.loop = patch.loop;
+    if (patch.name !== undefined) layer.name = patch.name;
+    if (patch.blendMode !== undefined) layer.blendMode = normalizeBlendMode(patch.blendMode);
     this.applyMediaProps(layer);
     this.emit();
   }
@@ -366,13 +554,16 @@ export class PlaybackEngine {
     const layer = this.layers.find((l) => l.id === layerId);
     if (!layer || layer.mediaType !== 'video') return;
     const el = this.elements.get(layerId);
-    if (!(el instanceof HTMLVideoElement)) return;
-    if (el.paused) {
-      el.play().catch(() => {});
-      layer.playing = true;
+    if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      if (el.paused) {
+        el.play?.().catch(() => {});
+        layer.playing = true;
+      } else {
+        el.pause?.();
+        layer.playing = false;
+      }
     } else {
-      el.pause();
-      layer.playing = false;
+      layer.playing = !layer.playing;
     }
     this.emit();
   }
@@ -380,10 +571,16 @@ export class PlaybackEngine {
   public seek(layerId: string, positionMs: number): void {
     const layer = this.layers.find((l) => l.id === layerId);
     if (!layer || layer.mediaType !== 'video') return;
+    const clampedMs = Math.max(0, layer.durationMs > 0 ? Math.min(positionMs, layer.durationMs) : positionMs);
     const el = this.elements.get(layerId);
-    if (!(el instanceof HTMLVideoElement)) return;
-    el.currentTime = Math.max(0, positionMs / 1000);
-    layer.positionMs = Math.max(0, positionMs);
+    if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      try {
+        el.currentTime = clampedMs / 1000;
+      } catch {
+        // Ignore seek errors before metadata is loaded
+      }
+    }
+    layer.positionMs = clampedMs;
     this.emit();
   }
 
@@ -392,8 +589,13 @@ export class PlaybackEngine {
     for (const layer of this.layers) {
       if (layer.mediaType !== 'video') continue;
       const el = this.elements.get(layer.id);
-      if (el instanceof HTMLVideoElement && !el.paused) {
-        el.pause();
+      if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+        if (!el.paused) {
+          el.pause();
+          layer.playing = false;
+          pausedIds.push(layer.id);
+        }
+      } else if (layer.playing) {
         layer.playing = false;
         pausedIds.push(layer.id);
       }
@@ -407,10 +609,10 @@ export class PlaybackEngine {
       const layer = this.layers.find((l) => l.id === id);
       if (!layer || layer.mediaType !== 'video') continue;
       const el = this.elements.get(id);
-      if (el instanceof HTMLVideoElement) {
-        el.play().catch(() => {});
-        layer.playing = true;
+      if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+        el.play?.().catch(() => {});
       }
+      layer.playing = true;
     }
     this.emit();
   }
@@ -420,20 +622,21 @@ export class PlaybackEngine {
   }
 
   private stopLayerInternal(layerId: string): void {
-    const raf = this.fadeRafs.get(layerId);
-    if (raf !== undefined) {
-      cancelAnimationFrame(raf);
-      this.fadeRafs.delete(layerId);
+    this.cancelFade(layerId);
+    const controller = this.abortControllers.get(layerId);
+    if (controller) {
+      controller.abort();
+      this.abortControllers.delete(layerId);
     }
     const el = this.elements.get(layerId);
     if (el) {
-      if (el instanceof HTMLVideoElement) {
+      this.elements.delete(layerId);
+      if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
         el.pause();
         el.removeAttribute('src');
         el.load();
       }
       el.remove();
-      this.elements.delete(layerId);
     }
     this.layers = this.layers.filter((l) => l.id !== layerId);
   }
@@ -469,25 +672,30 @@ export class PlaybackEngine {
    * (shared between Preview Monitor and Fullscreen Output canvas).
    */
   public renderToCanvas(canvas: HTMLCanvasElement, options?: Partial<CompositorOptions>): void {
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
 
+    const start = typeof performance !== 'undefined' ? performance.now() : 0;
     const cw = canvas.width;
     const ch = canvas.height;
     const fit = options?.fitMode ?? this.fitMode;
 
+    ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, cw, ch);
 
-    if (this.blackout) return;
+    if (this.blackout) {
+      this.lastRenderMs = typeof performance !== 'undefined' ? performance.now() - start : 0;
+      return;
+    }
 
     const ordered = this.getOrderedLayers();
-    const masterOp = this.masterOpacity / 100;
+    const masterOp = clamp(this.masterOpacity, 0, 100) / 100;
 
     for (const layer of ordered) {
       if (!layer.enabled) continue;
-      const alpha = (layer.opacity / 100) * masterOp * layer.fadeFactor;
+      const alpha = (clamp(layer.opacity, 0, 100) / 100) * masterOp * clamp(layer.fadeFactor, 0, 1);
       if (alpha <= 0.001) continue;
 
       const el = this.elements.get(layer.id);
@@ -495,17 +703,20 @@ export class PlaybackEngine {
 
       let mediaW = 0;
       let mediaH = 0;
-      if (el instanceof HTMLVideoElement) {
+      if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
         if (el.readyState < 2 || el.videoWidth === 0) continue;
         mediaW = el.videoWidth;
         mediaH = el.videoHeight;
-      } else {
+      } else if (typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement) {
         if (!el.complete || el.naturalWidth === 0) continue;
         mediaW = el.naturalWidth;
         mediaH = el.naturalHeight;
+      } else {
+        continue;
       }
 
-      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+      ctx.globalCompositeOperation = blendModeToCompositeOp(layer.blendMode);
+      ctx.globalAlpha = clamp(alpha, 0, 1);
       const scale =
         fit === 'cover'
           ? Math.max(cw / mediaW, ch / mediaH)
@@ -515,7 +726,9 @@ export class PlaybackEngine {
       ctx.drawImage(el, (cw - drawW) / 2, (ch - drawH) / 2, drawW, drawH);
     }
 
+    ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
+    this.lastRenderMs = typeof performance !== 'undefined' ? performance.now() - start : 0;
   }
 
   public dispose(): void {
@@ -524,3 +737,5 @@ export class PlaybackEngine {
     this.listeners.clear();
   }
 }
+
+export type { BlendMode };

@@ -1,18 +1,32 @@
 import type {
+  AutosaveRecord,
+  BlendMode,
   Clip,
   Deck,
+  GridSize,
   LayerState,
   MediaAsset,
   MediaType,
   OutputSettings,
   ProjectData,
+  ProjectTemplate,
+  RecentProject,
 } from '../types';
 
-export const VIDEO_EXTS = new Set(['.mp4', '.mov', '.avi', '.mkv', '.webm', '.wmv']);
+export const APP_VERSION = '0.2.0';
+
+export const VIDEO_EXTS = new Set(['.mp4', '.mov', '.avi', '.mkv', '.webm', '.wmv', '.m4v']);
 export const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif']);
 export const ALL_MEDIA_EXTS = new Set([...VIDEO_EXTS, ...IMAGE_EXTS]);
 
 export const ACCEPT_MEDIA_ATTR = [...ALL_MEDIA_EXTS].join(',') + ',video/*,image/*';
+
+export const BLEND_MODES: Array<{ value: BlendMode; label: string; compositeOp: GlobalCompositeOperation }> = [
+  { value: 'normal', label: 'Normal', compositeOp: 'source-over' },
+  { value: 'screen', label: 'Screen', compositeOp: 'screen' },
+  { value: 'add', label: 'Add', compositeOp: 'lighter' },
+  { value: 'multiply', label: 'Multiply', compositeOp: 'multiply' },
+];
 
 export const RESOLUTION_PRESETS: Array<{ label: string; width: number; height: number }> = [
   { label: '1280 × 720 (HD 16:9)', width: 1280, height: 720 },
@@ -23,6 +37,41 @@ export const RESOLUTION_PRESETS: Array<{ label: string; width: number; height: n
   { label: '1080 × 1920 (Portrait 9:16)', width: 1080, height: 1920 },
 ];
 
+export const PROJECT_TEMPLATES: ProjectTemplate[] = [
+  {
+    id: 'blank',
+    name: 'Blank Show',
+    description: 'Single empty deck ready for fast clip loading with cut transitions.',
+    parallel: true,
+    defaultTransitionMs: 0,
+    deckNames: ['Deck 1'],
+  },
+  {
+    id: 'dual-deck',
+    name: 'Dual-Deck Live Set',
+    description: 'Separate Backgrounds and Overlays decks configured for smooth 0.5 s crossfades.',
+    parallel: true,
+    defaultTransitionMs: 500,
+    deckNames: ['Backgrounds', 'Overlays'],
+  },
+  {
+    id: 'club-set',
+    name: 'Club Performance (4 Decks)',
+    description: 'Warmup, Peak, Visuals, and Stingers decks with 1.0 s fades for long live sets.',
+    parallel: true,
+    defaultTransitionMs: 1000,
+    deckNames: ['Warmup', 'Peak', 'Visuals', 'Stingers'],
+  },
+  {
+    id: 'single-switcher',
+    name: 'Single-Layer Switcher',
+    description: 'Classic A/B switcher where triggering any clip replaces the current output with a fade.',
+    parallel: false,
+    defaultTransitionMs: 1000,
+    deckNames: ['Main Program', 'B-Roll'],
+  },
+];
+
 export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   width: 1920,
   height: 1080,
@@ -31,17 +80,62 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   selectedMonitorId: 'primary',
   maxLayers: 8,
   confirmDeletes: true,
+  gridSize: 'normal',
+  autosaveEnabled: true,
 };
 
 const PREFS_KEY = 'vjexa_preferences_v2';
+const RECENT_KEY = 'vjexa_recent_projects_v1';
+const AUTOSAVE_KEY = 'vjexa_autosave_v1';
+const MAX_RECENT_PROJECTS = 8;
+
+export function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, value));
+}
+
+export function normalizeBlendMode(value: unknown): BlendMode {
+  if (value === 'screen' || value === 'add' || value === 'multiply') return value;
+  return 'normal';
+}
+
+export function normalizeGridSize(value: unknown): GridSize {
+  if (value === 'compact' || value === 'large') return value;
+  return 'normal';
+}
+
+export function blendModeToCompositeOp(mode: BlendMode): GlobalCompositeOperation {
+  switch (mode) {
+    case 'screen':
+      return 'screen';
+    case 'add':
+      return 'lighter';
+    case 'multiply':
+      return 'multiply';
+    default:
+      return 'source-over';
+  }
+}
+
+export function isCrossOriginHttpUrl(url: string): boolean {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (typeof window === 'undefined' || !window.location?.origin) return false;
+  try {
+    const parsed = new URL(url, window.location.href);
+    return parsed.origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
 
 export function uid(): string {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }
 
 export function getExtension(pathOrName: string): string {
-  const idx = pathOrName.lastIndexOf('.');
-  return idx >= 0 ? pathOrName.slice(idx).toLowerCase() : '';
+  const file = getFileName(pathOrName);
+  const idx = file.lastIndexOf('.');
+  return idx >= 0 ? file.slice(idx).toLowerCase() : '';
 }
 
 export function getFileName(pathOrName: string): string {
@@ -104,10 +198,13 @@ export function assetToClip(asset: MediaAsset): Clip {
     extension: asset.extension,
     width: asset.width,
     height: asset.height,
+    codec: asset.codec,
+    hasAudio: asset.hasAudio,
     duration: asset.duration,
     durationSec: asset.durationSec,
     volume: asset.mediaType === 'video' ? 100 : 0,
     opacity: 100,
+    blendMode: 'normal',
     loop: asset.mediaType === 'video',
     mute: false,
     fav: Boolean(asset.fav),
@@ -128,14 +225,19 @@ export function probeAndThumbnail(
   durationSec: number;
   width?: number;
   height?: number;
+  error?: string;
 }> {
   if (mediaType === 'image') {
     return new Promise((resolve) => {
       const img = new Image();
-      img.crossOrigin = 'anonymous';
+      if (isCrossOriginHttpUrl(url)) {
+        img.crossOrigin = 'anonymous';
+      }
       const finish = (ok: boolean) => {
+        img.onload = null;
+        img.onerror = null;
         if (!ok || img.naturalWidth === 0) {
-          resolve({ thumbnail: url, duration: 'Still', durationSec: 0 });
+          resolve({ thumbnail: url, duration: 'Still', durationSec: 0, error: ok ? undefined : 'Image failed to load' });
           return;
         }
         try {
@@ -190,16 +292,26 @@ export function probeAndThumbnail(
     video.muted = true;
     video.playsInline = true;
     video.preload = 'metadata';
+    if (isCrossOriginHttpUrl(url)) {
+      video.crossOrigin = 'anonymous';
+    }
     video.src = url;
 
     let settled = false;
-    const finish = (thumbnail: string, durationSec: number, width?: number, height?: number) => {
+    const finish = (
+      thumbnail: string,
+      durationSec: number,
+      width?: number,
+      height?: number,
+      error?: string
+    ) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       video.onloadedmetadata = null;
       video.onseeked = null;
       video.onerror = null;
+      video.pause();
       video.removeAttribute('src');
       video.load();
       resolve({
@@ -208,14 +320,15 @@ export function probeAndThumbnail(
         duration: durationSec > 0 ? formatTimeSec(durationSec) : '',
         width,
         height,
+        error,
       });
     };
 
     const timer = window.setTimeout(() => {
-      finish('', Number.isFinite(video.duration) ? video.duration : 0);
+      finish('', Number.isFinite(video.duration) ? video.duration : 0, video.videoWidth || undefined, video.videoHeight || undefined);
     }, 6000);
 
-    video.onerror = () => finish('', 0);
+    video.onerror = () => finish('', 0, undefined, undefined, 'Unsupported codec or unreadable video file');
 
     const capture = (dur: number) => {
       try {
@@ -250,11 +363,15 @@ export function probeAndThumbnail(
 
     video.onloadedmetadata = () => {
       const dur = Number.isFinite(video.duration) ? video.duration : 0;
-      const seekTime = dur > 0 ? Math.min(dur * 0.1, dur) : 0;
-      if (seekTime === 0) {
+      const seekTime = dur > 0 ? Math.min(dur * 0.1, 1.0) : 0;
+      if (seekTime <= 0.01) {
         capture(dur);
       } else {
-        video.currentTime = seekTime;
+        try {
+          video.currentTime = seekTime;
+        } catch {
+          capture(dur);
+        }
       }
     };
 
@@ -265,15 +382,27 @@ export function probeAndThumbnail(
   });
 }
 
+export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): OutputSettings {
+  const s = input ?? {};
+  return {
+    width: Math.round(clamp(Number(s.width ?? DEFAULT_OUTPUT_SETTINGS.width), 320, 7680)),
+    height: Math.round(clamp(Number(s.height ?? DEFAULT_OUTPUT_SETTINGS.height), 180, 4320)),
+    fitMode: s.fitMode === 'cover' ? 'cover' : 'contain',
+    defaultTransitionMs: Math.round(clamp(Number(s.defaultTransitionMs ?? DEFAULT_OUTPUT_SETTINGS.defaultTransitionMs), 0, 10000)),
+    selectedMonitorId: typeof s.selectedMonitorId === 'string' && s.selectedMonitorId ? s.selectedMonitorId : 'primary',
+    maxLayers: Math.round(clamp(Number(s.maxLayers ?? DEFAULT_OUTPUT_SETTINGS.maxLayers), 1, 16)),
+    confirmDeletes: typeof s.confirmDeletes === 'boolean' ? s.confirmDeletes : true,
+    gridSize: normalizeGridSize(s.gridSize),
+    autosaveEnabled: typeof s.autosaveEnabled === 'boolean' ? s.autosaveEnabled : true,
+  };
+}
+
 export function loadLocalPreferences(): OutputSettings {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return { ...DEFAULT_OUTPUT_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<OutputSettings>;
-    return {
-      ...DEFAULT_OUTPUT_SETTINGS,
-      ...parsed,
-    };
+    return sanitizeOutputSettings(parsed);
   } catch {
     return { ...DEFAULT_OUTPUT_SETTINGS };
   }
@@ -281,9 +410,85 @@ export function loadLocalPreferences(): OutputSettings {
 
 export function saveLocalPreferences(settings: OutputSettings): void {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(settings));
+    localStorage.setItem(PREFS_KEY, JSON.stringify(sanitizeOutputSettings(settings)));
   } catch {
     // ignore quota errors
+  }
+}
+
+export function loadRecentProjects(): RecentProject[] {
+  try {
+    const raw = localStorage.getItem(RECENT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is RecentProject => Boolean(item && typeof item.name === 'string'))
+      .slice(0, MAX_RECENT_PROJECTS);
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentProject(entry: RecentProject): RecentProject[] {
+  const existing = loadRecentProjects();
+  const deduped = existing.filter((item) => {
+    if (entry.path && item.path) return item.path !== entry.path;
+    return item.name !== entry.name;
+  });
+  const next = [entry, ...deduped].slice(0, MAX_RECENT_PROJECTS);
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}
+
+export function removeRecentProject(target: { name: string; path?: string }): RecentProject[] {
+  const next = loadRecentProjects().filter((item) => {
+    if (target.path && item.path) return item.path !== target.path;
+    return item.name !== target.name;
+  });
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}
+
+export function saveAutosave(record: AutosaveRecord): void {
+  try {
+    localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(record));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadAutosave(): AutosaveRecord | null {
+  try {
+    const raw = localStorage.getItem(AUTOSAVE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AutosaveRecord>;
+    if (!parsed || !parsed.data || !parsed.projectName || !parsed.savedAt) return null;
+    const data = parseProjectJson(JSON.stringify(parsed.data));
+    return {
+      savedAt: parsed.savedAt,
+      projectName: parsed.projectName,
+      projectPath: typeof parsed.projectPath === 'string' ? parsed.projectPath : undefined,
+      data,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearAutosave(): void {
+  try {
+    localStorage.removeItem(AUTOSAVE_KEY);
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -294,17 +499,22 @@ export function serializeProject(
   layers: LayerState[],
   parallel: boolean,
   masterOpacity: number,
+  masterVolume: number,
   masterMute: boolean,
+  fadeMs: number,
   settings: OutputSettings
 ): ProjectData {
   return {
     version: 2,
+    appVersion: APP_VERSION,
     name,
     savedAt: new Date().toISOString(),
     parallel,
-    masterOpacity,
+    masterOpacity: clamp(masterOpacity, 0, 100),
+    masterVolume: clamp(masterVolume, 0, 100),
     masterMute,
-    settings,
+    fadeMs: Math.round(clamp(fadeMs, 0, 10000)),
+    settings: sanitizeOutputSettings(settings),
     media: media.map((m) => ({
       id: m.id,
       path: m.path,
@@ -314,6 +524,8 @@ export function serializeProject(
       extension: m.extension,
       width: m.width,
       height: m.height,
+      codec: m.codec,
+      hasAudio: m.hasAudio,
       duration: m.duration,
       durationSec: m.durationSec,
       fav: Boolean(m.fav),
@@ -331,10 +543,13 @@ export function serializeProject(
         extension: c.extension,
         width: c.width,
         height: c.height,
+        codec: c.codec,
+        hasAudio: c.hasAudio,
         duration: c.duration,
         durationSec: c.durationSec,
-        volume: c.volume,
-        opacity: c.opacity,
+        volume: clamp(c.volume, 0, 100),
+        opacity: clamp(c.opacity, 0, 100),
+        blendMode: normalizeBlendMode(c.blendMode),
         loop: c.loop,
         mute: c.mute,
         fav: Boolean(c.fav),
@@ -348,8 +563,9 @@ export function serializeProject(
       mediaType: l.mediaType,
       zIndex: l.zIndex,
       enabled: l.enabled,
-      volume: l.volume,
-      opacity: l.opacity,
+      volume: clamp(l.volume, 0, 100),
+      opacity: clamp(l.opacity, 0, 100),
+      blendMode: normalizeBlendMode(l.blendMode),
       loop: l.loop,
       mute: l.mute,
     })),
@@ -359,7 +575,14 @@ export function serializeProject(
 export function snapshotProjectState(
   media: MediaAsset[],
   decks: Deck[],
-  settings: OutputSettings
+  settings: OutputSettings,
+  mix?: {
+    parallel: boolean;
+    masterOpacity: number;
+    masterVolume: number;
+    masterMute: boolean;
+    fadeMs: number;
+  }
 ): string {
   return JSON.stringify({
     media: media.map((m) => ({ path: m.path, name: m.name, fav: Boolean(m.fav) })),
@@ -370,12 +593,22 @@ export function snapshotProjectState(
         name: c.name,
         volume: c.volume,
         opacity: c.opacity,
+        blendMode: normalizeBlendMode(c.blendMode),
         loop: c.loop,
         mute: c.mute,
         fav: Boolean(c.fav),
       })),
     })),
-    settings,
+    settings: sanitizeOutputSettings(settings),
+    mix: mix
+      ? {
+          parallel: mix.parallel,
+          masterOpacity: mix.masterOpacity,
+          masterVolume: mix.masterVolume,
+          masterMute: mix.masterMute,
+          fadeMs: mix.fadeMs,
+        }
+      : undefined,
   });
 }
 
@@ -403,14 +636,14 @@ export function parseProjectJson(text: string): ProjectData {
       clips?: Array<Record<string, unknown>>;
     }>;
   };
-  if (!raw || !Array.isArray(raw.decks) || raw.decks.length === 0) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.decks) || raw.decks.length === 0) {
     throw new Error('This file is not a valid VJexa project.');
   }
 
-  const decks: ProjectData['decks'] = raw.decks.map((d) => ({
+  const decks: ProjectData['decks'] = raw.decks.map((d, dIdx) => ({
     id: d.id || uid(),
-    name: d.name || 'Deck',
-    clips: (d.clips || []).map((c) => {
+    name: typeof d.name === 'string' && d.name.trim() ? d.name : `Deck ${dIdx + 1}`,
+    clips: (Array.isArray(d.clips) ? d.clips : []).map((c) => {
       const path = String(c.path || '');
       const inferredType: MediaType =
         c.mediaType === 'image' || detectMediaType(path) === 'image' ? 'image' : 'video';
@@ -418,16 +651,19 @@ export function parseProjectJson(text: string): ProjectData {
         id: String(c.id || uid()),
         assetId: String(c.assetId || uid()),
         path,
-        name: String(c.name || stripExtension(getFileName(path))),
+        name: String(c.name || stripExtension(getFileName(path)) || 'Untitled Clip'),
         folder: String(c.folder || getFolderName(path)),
         mediaType: inferredType,
         extension: String(c.extension || getExtension(path)),
-        width: typeof c.width === 'number' ? c.width : undefined,
-        height: typeof c.height === 'number' ? c.height : undefined,
+        width: typeof c.width === 'number' && c.width > 0 ? c.width : undefined,
+        height: typeof c.height === 'number' && c.height > 0 ? c.height : undefined,
+        codec: typeof c.codec === 'string' ? c.codec : undefined,
+        hasAudio: typeof c.hasAudio === 'boolean' ? c.hasAudio : undefined,
         duration: String(c.duration || (inferredType === 'image' ? 'Still' : '')),
-        durationSec: typeof c.durationSec === 'number' ? c.durationSec : 0,
-        volume: typeof c.volume === 'number' ? c.volume : inferredType === 'video' ? 100 : 0,
-        opacity: typeof c.opacity === 'number' ? c.opacity : 100,
+        durationSec: typeof c.durationSec === 'number' && c.durationSec >= 0 ? c.durationSec : 0,
+        volume: clamp(typeof c.volume === 'number' ? c.volume : inferredType === 'video' ? 100 : 0, 0, 100),
+        opacity: clamp(typeof c.opacity === 'number' ? c.opacity : 100, 0, 100),
+        blendMode: normalizeBlendMode(c.blendMode),
         loop: typeof c.loop === 'boolean' ? c.loop : inferredType === 'video',
         mute: Boolean(c.mute),
         fav: Boolean(c.fav),
@@ -436,7 +672,24 @@ export function parseProjectJson(text: string): ProjectData {
   }));
 
   const media: ProjectData['media'] = Array.isArray(raw.media)
-    ? raw.media
+    ? raw.media.map((m) => ({
+        id: String(m.id || uid()),
+        path: String(m.path || ''),
+        name: String(m.name || stripExtension(getFileName(String(m.path || '')))),
+        folder: String(m.folder || getFolderName(String(m.path || ''))),
+        mediaType:
+          m.mediaType === 'image' || detectMediaType(String(m.path || '')) === 'image'
+            ? 'image'
+            : 'video',
+        extension: String(m.extension || getExtension(String(m.path || ''))),
+        width: typeof m.width === 'number' && m.width > 0 ? m.width : undefined,
+        height: typeof m.height === 'number' && m.height > 0 ? m.height : undefined,
+        codec: typeof m.codec === 'string' ? m.codec : undefined,
+        hasAudio: typeof m.hasAudio === 'boolean' ? m.hasAudio : undefined,
+        duration: String(m.duration || ''),
+        durationSec: typeof m.durationSec === 'number' && m.durationSec >= 0 ? m.durationSec : 0,
+        fav: Boolean(m.fav),
+      }))
     : decks.flatMap((d) =>
         d.clips.map((c) => ({
           id: c.assetId,
@@ -447,33 +700,47 @@ export function parseProjectJson(text: string): ProjectData {
           extension: c.extension,
           width: c.width,
           height: c.height,
+          codec: c.codec,
+          hasAudio: c.hasAudio,
           duration: c.duration,
           durationSec: c.durationSec,
           fav: c.fav,
         }))
       );
 
-  // Deduplicate media by path
+  // Deduplicate media by path and drop empty paths
   const seen = new Set<string>();
   const dedupedMedia = media.filter((m) => {
-    if (seen.has(m.path)) return false;
+    if (!m.path || seen.has(m.path)) return false;
     seen.add(m.path);
     return true;
   });
 
+  const sanitizedSettings = sanitizeOutputSettings(raw.settings);
+
   return {
     version: 2,
-    name: raw.name || 'show.json',
-    savedAt: raw.savedAt || new Date().toISOString(),
-    parallel: Boolean(raw.parallel),
-    masterOpacity: typeof raw.masterOpacity === 'number' ? raw.masterOpacity : 100,
+    appVersion: typeof raw.appVersion === 'string' ? raw.appVersion : undefined,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : 'show.json',
+    savedAt: typeof raw.savedAt === 'string' ? raw.savedAt : new Date().toISOString(),
+    parallel: raw.parallel !== undefined ? Boolean(raw.parallel) : true,
+    masterOpacity: clamp(typeof raw.masterOpacity === 'number' ? raw.masterOpacity : 100, 0, 100),
+    masterVolume: clamp(typeof raw.masterVolume === 'number' ? raw.masterVolume : 100, 0, 100),
     masterMute: Boolean(raw.masterMute),
-    settings: {
-      ...DEFAULT_OUTPUT_SETTINGS,
-      ...(raw.settings || {}),
-    },
+    fadeMs:
+      typeof raw.fadeMs === 'number'
+        ? Math.round(clamp(raw.fadeMs, 0, 10000))
+        : sanitizedSettings.defaultTransitionMs,
+    settings: sanitizedSettings,
     media: dedupedMedia,
     decks,
-    layers: Array.isArray(raw.layers) ? raw.layers : [],
+    layers: Array.isArray(raw.layers)
+      ? raw.layers.map((l) => ({
+          ...l,
+          volume: clamp(typeof l.volume === 'number' ? l.volume : 100, 0, 100),
+          opacity: clamp(typeof l.opacity === 'number' ? l.opacity : 100, 0, 100),
+          blendMode: normalizeBlendMode(l.blendMode),
+        }))
+      : [],
   };
 }

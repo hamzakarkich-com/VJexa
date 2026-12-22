@@ -2,6 +2,10 @@ export type MediaType = 'video' | 'image';
 
 export type FitMode = 'contain' | 'cover';
 
+export type BlendMode = 'normal' | 'screen' | 'add' | 'multiply';
+
+export type GridSize = 'compact' | 'normal' | 'large';
+
 export type ShortcutActionName =
   | 'Play / pause layer'
   | 'Import media'
@@ -30,6 +34,8 @@ export interface MediaAsset {
   sizeBytes?: number;
   width?: number;
   height?: number;
+  codec?: string;
+  hasAudio?: boolean;
   duration: string;
   durationSec: number;
   thumbnail?: string;
@@ -50,10 +56,13 @@ export interface Clip {
   extension: string;
   width?: number;
   height?: number;
+  codec?: string;
+  hasAudio?: boolean;
   duration: string;
   durationSec: number;
   volume: number;
   opacity: number;
+  blendMode: BlendMode;
   loop: boolean;
   mute: boolean;
   fav?: boolean;
@@ -79,8 +88,11 @@ export interface LayerState {
   playing: boolean;
   volume: number;
   opacity: number;
+  blendMode: BlendMode;
   /** Transition fade envelope (0..1) */
   fadeFactor: number;
+  /** True while transitioning out to be stopped */
+  fadingOut?: boolean;
   loop: boolean;
   mute: boolean;
   positionMs: number;
@@ -96,6 +108,8 @@ export interface OutputSettings {
   selectedMonitorId: string;
   maxLayers: number;
   confirmDeletes: boolean;
+  gridSize: GridSize;
+  autosaveEnabled: boolean;
 }
 
 export interface MonitorInfo {
@@ -109,13 +123,53 @@ export interface MonitorInfo {
   isPrimary: boolean;
 }
 
+export interface EngineCapabilities {
+  runtime: 'tauri-desktop' | 'web-browser';
+  mediaEngine: 'webview2-html5' | 'browser-html5';
+  ffmpegAvailable: boolean;
+  ffmpegVersion: string | null;
+  ffprobeAvailable: boolean;
+  ffprobeVersion: string | null;
+  nativeHardwareAccelVerified: boolean;
+  notes: string[];
+}
+
+export interface EngineMetrics {
+  activeLayers: number;
+  playingVideos: number;
+  fadingLayers: number;
+  imageLayers: number;
+  totalErrors: number;
+  lastRenderMs: number;
+}
+
+export interface RecentProject {
+  name: string;
+  path?: string;
+  savedAt: string;
+  deckCount: number;
+  clipCount: number;
+}
+
+export interface ProjectTemplate {
+  id: string;
+  name: string;
+  description: string;
+  parallel: boolean;
+  defaultTransitionMs: number;
+  deckNames: string[];
+}
+
 export interface ProjectData {
   version: 2;
+  appVersion?: string;
   name: string;
   savedAt: string;
   parallel: boolean;
   masterOpacity: number;
+  masterVolume: number;
   masterMute: boolean;
+  fadeMs?: number;
   settings: OutputSettings;
   media: Array<{
     id: string;
@@ -126,6 +180,8 @@ export interface ProjectData {
     extension: string;
     width?: number;
     height?: number;
+    codec?: string;
+    hasAudio?: boolean;
     duration: string;
     durationSec: number;
     fav?: boolean;
@@ -143,10 +199,13 @@ export interface ProjectData {
       extension: string;
       width?: number;
       height?: number;
+      codec?: string;
+      hasAudio?: boolean;
       duration: string;
       durationSec: number;
       volume: number;
       opacity: number;
+      blendMode?: BlendMode;
       loop: boolean;
       mute: boolean;
       fav?: boolean;
@@ -162,13 +221,21 @@ export interface ProjectData {
     enabled: boolean;
     volume: number;
     opacity: number;
+    blendMode?: BlendMode;
     loop: boolean;
     mute: boolean;
   }>;
 }
 
+export interface AutosaveRecord {
+  savedAt: string;
+  projectName: string;
+  projectPath?: string;
+  data: ProjectData;
+}
+
 export interface SceneSyncMessage {
-  type: 'STATE_SNAPSHOT' | 'REQUEST_SNAPSHOT';
+  type: 'STATE_SNAPSHOT' | 'REQUEST_SNAPSHOT' | 'OUTPUT_CLOSED';
   layers?: Array<{
     id: string;
     name: string;
@@ -178,6 +245,7 @@ export interface SceneSyncMessage {
     enabled: boolean;
     playing: boolean;
     opacity: number;
+    blendMode: BlendMode;
     fadeFactor: number;
     loop: boolean;
     positionMs: number;
@@ -188,3 +256,88 @@ export interface SceneSyncMessage {
   outputHeight?: number;
   fitMode?: FitMode;
 }
+
+export type AnnouncementSeverity = 'info' | 'feature' | 'warning' | 'maintenance';
+
+export type ReleaseSeverity = 'optional' | 'recommended' | 'critical';
+
+export interface RemoteAnnouncement {
+  id: string;
+  title: string;
+  message: string;
+  date: string;
+  severity: AnnouncementSeverity;
+  active: boolean;
+  linkUrl?: string;
+  linkLabel?: string;
+  minVersion?: string;
+  maxVersion?: string;
+}
+
+export interface CriticalVersionRule {
+  version: string;
+  reason: string;
+  allowSkip: boolean;
+}
+
+export interface ReleaseNoteOverride {
+  title?: string;
+  notes: string;
+  severity?: ReleaseSeverity;
+}
+
+export interface RemoteUpdatePolicy {
+  recommendedVersion: string | null;
+  minimumSafeVersion: string | null;
+  disabledVersions: string[];
+  criticalVersions: CriticalVersionRule[];
+  releaseNotesOverrides: Record<string, ReleaseNoteOverride>;
+  updateManifestUrl?: string;
+}
+
+export interface RemoteConfig {
+  schemaVersion: 1;
+  updatedAt: string;
+  updatePolicy: RemoteUpdatePolicy;
+  announcements: RemoteAnnouncement[];
+}
+
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'installing'
+  | 'restarting'
+  | 'error'
+  | 'offline'
+  | 'disabled-by-policy'
+  | 'not-configured';
+
+export interface AvailableUpdateInfo {
+  version: string;
+  currentVersion: string;
+  date?: string;
+  notes: string;
+  severity: ReleaseSeverity;
+  allowSkip: boolean;
+  criticalReason?: string;
+  canInstallInApp: boolean;
+  releaseUrl?: string;
+}
+
+export interface UpdatePreferences {
+  autoCheckUpdates: boolean;
+  lastCheckedAt: string | null;
+  snoozedVersion: string | null;
+  snoozeUntil: string | null;
+}
+
+export interface UpdaterStatusInfo {
+  configured: boolean;
+  endpoint: string | null;
+  currentVersion: string;
+  reason: string | null;
+}
+

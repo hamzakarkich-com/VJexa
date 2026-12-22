@@ -1,5 +1,15 @@
 import { useEffect, useState } from 'react';
-import { Copy, Edit3, Layers, Star, Trash2, ChevronRight, FolderOutput } from 'lucide-react';
+import {
+  ChevronRight,
+  Copy,
+  Edit3,
+  FolderOutput,
+  Layers,
+  Link2,
+  Square,
+  Star,
+  Trash2,
+} from 'lucide-react';
 import type { Clip, Deck } from '../types';
 
 interface ContextMenuProps {
@@ -8,7 +18,11 @@ interface ContextMenuProps {
   clip: Clip;
   decks: Deck[];
   currentDeckId: string;
+  isActive: boolean;
+  isMissing: boolean;
   onPlayNewLayer: () => void;
+  onStopClip: () => void;
+  onRelink: () => void;
   onRename: () => void;
   onRemove: () => void;
   onToggleFav: () => void;
@@ -24,7 +38,11 @@ export function ContextMenu({
   clip,
   decks,
   currentDeckId,
+  isActive,
+  isMissing,
   onPlayNewLayer,
+  onStopClip,
+  onRelink,
   onRename,
   onRemove,
   onToggleFav,
@@ -38,26 +56,49 @@ export function ContextMenu({
 
   useEffect(() => {
     const close = () => onClose();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
     window.addEventListener('mousedown', close);
     window.addEventListener('resize', close);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('mousedown', close);
       window.removeEventListener('resize', close);
+      window.removeEventListener('keydown', onKeyDown);
     };
   }, [onClose]);
 
-  const left = Math.min(x, window.innerWidth - 220);
-  const top = Math.min(y, window.innerHeight - 280);
+  const left = Math.max(8, Math.min(x, window.innerWidth - 224));
+  const top = Math.max(8, Math.min(y, window.innerHeight - 320));
+  const openSubLeft = left + 208 + 160 > window.innerWidth;
 
   return (
     <div
+      role="menu"
+      aria-label={`Actions for ${clip.name}`}
       style={{ left, top }}
       onMouseDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
       className="fixed z-50 w-[208px] rounded-md border border-[#2d3345] bg-[#151821] py-1.5 shadow-2xl text-[12px]"
     >
+      {isMissing && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onRelink();
+            onClose();
+          }}
+          className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[#fbbf24] hover:bg-[#2c2512] cursor-pointer"
+        >
+          <Link2 className="h-3.5 w-3.5" />
+          Relink missing file
+        </button>
+      )}
       <button
         type="button"
+        role="menuitem"
         onClick={() => {
           onPlayNewLayer();
           onClose();
@@ -67,8 +108,23 @@ export function ContextMenu({
         <Layers className="h-3.5 w-3.5 text-[#8380ff]" />
         Play on new layer
       </button>
+      {isActive && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onStopClip();
+            onClose();
+          }}
+          className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[#e6e9f2] hover:bg-[#1c202c] cursor-pointer"
+        >
+          <Square className="h-3.5 w-3.5 text-[#939bb0]" />
+          Stop active layer
+        </button>
+      )}
       <button
         type="button"
+        role="menuitem"
         onClick={() => {
           onRename();
           onClose();
@@ -80,6 +136,7 @@ export function ContextMenu({
       </button>
       <button
         type="button"
+        role="menuitem"
         onClick={() => {
           onToggleFav();
           onClose();
@@ -93,6 +150,7 @@ export function ContextMenu({
       </button>
       <button
         type="button"
+        role="menuitem"
         onClick={() => {
           onDuplicate();
           onClose();
@@ -114,6 +172,8 @@ export function ContextMenu({
         >
           <button
             type="button"
+            role="menuitem"
+            aria-haspopup="menu"
             disabled={otherDecks.length === 0}
             className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#e6e9f2] hover:bg-[#1c202c] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
           >
@@ -125,11 +185,17 @@ export function ContextMenu({
           </button>
 
           {subMenu === verb && otherDecks.length > 0 && (
-            <div className="absolute left-full top-0 z-50 min-w-[152px] rounded-md border border-[#2d3345] bg-[#151821] py-1 shadow-2xl">
+            <div
+              role="menu"
+              className={`absolute top-0 z-50 min-w-[152px] rounded-md border border-[#2d3345] bg-[#151821] py-1 shadow-2xl ${
+                openSubLeft ? 'right-full' : 'left-full'
+              }`}
+            >
               {otherDecks.map((d) => (
                 <button
                   key={d.id}
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     if (verb === 'move') onMoveToDeck(d.id);
                     else onCopyToDeck(d.id);
@@ -149,6 +215,7 @@ export function ContextMenu({
 
       <button
         type="button"
+        role="menuitem"
         onClick={() => {
           onRemove();
           onClose();
