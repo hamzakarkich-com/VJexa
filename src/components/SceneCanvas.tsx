@@ -1,27 +1,24 @@
 import { useEffect, useRef } from 'react';
-import type { LayerState } from '../types';
-
-export interface LayerMediaRef {
-  video: HTMLVideoElement;
-}
+import type { PlaybackEngine } from '../engine/PlaybackEngine';
+import type { FitMode } from '../types';
 
 interface SceneCanvasProps {
-  layersRef: React.MutableRefObject<LayerState[]>;
-  videosRef: React.MutableRefObject<Map<string, HTMLVideoElement>>;
-  blackoutRef: React.MutableRefObject<boolean>;
-  masterOpacityRef: React.MutableRefObject<number>;
+  engine: PlaybackEngine;
+  width: number;
+  height: number;
+  fitMode: FitMode;
   className?: string;
 }
 
 /**
- * Draws the shared multi-layer scene onto a 16:9 canvas using the single active
- * HTMLVideoElement per layer — mirroring VJexa's shared QGraphicsScene.
+ * Shared real-time compositor viewport driven directly by PlaybackEngine
+ * via requestAnimationFrame.
  */
 export function SceneCanvas({
-  layersRef,
-  videosRef,
-  blackoutRef,
-  masterOpacityRef,
+  engine,
+  width,
+  height,
+  fitMode,
   className = '',
 }: SceneCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -31,47 +28,20 @@ export function SceneCanvas({
     const render = () => {
       const canvas = canvasRef.current;
       if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const cw = canvas.width;
-          const ch = canvas.height;
-          ctx.globalAlpha = 1;
-          ctx.fillStyle = '#000000';
-          ctx.fillRect(0, 0, cw, ch);
-
-          if (!blackoutRef.current) {
-            const ordered = [...layersRef.current].sort((a, b) => a.z - b.z);
-            const masterOp = masterOpacityRef.current / 100;
-            for (const layer of ordered) {
-              if (!layer.enabled) continue;
-              const video = videosRef.current.get(layer.id);
-              if (!video || video.readyState < 2 || video.videoWidth === 0) continue;
-
-              const alpha = (layer.opacity / 100) * masterOp * layer.fadeFactor;
-              if (alpha <= 0.001) continue;
-
-              ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-              const scale = Math.min(cw / video.videoWidth, ch / video.videoHeight);
-              const drawW = video.videoWidth * scale;
-              const drawH = video.videoHeight * scale;
-              ctx.drawImage(video, (cw - drawW) / 2, (ch - drawH) / 2, drawW, drawH);
-            }
-            ctx.globalAlpha = 1;
-          }
-        }
+        engine.renderToCanvas(canvas, { fitMode });
       }
       rafId = requestAnimationFrame(render);
     };
-
     rafId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(rafId);
-  }, [layersRef, videosRef, blackoutRef, masterOpacityRef]);
+  }, [engine, fitMode]);
 
+  // Keep internal backing canvas scaled sensibly (max 1920px wide for preview smoothness, full res on output)
   return (
     <canvas
       ref={canvasRef}
-      width={1280}
-      height={720}
+      width={Math.max(320, Math.min(3840, width))}
+      height={Math.max(180, Math.min(2160, height))}
       className={`bg-black object-contain ${className}`}
     />
   );

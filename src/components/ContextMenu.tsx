@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Copy, Edit3, Layers, Star, Trash2, ChevronRight, FolderOutput } from 'lucide-react';
 import type { Clip, Deck } from '../types';
 
 interface ContextMenuProps {
@@ -7,6 +8,7 @@ interface ContextMenuProps {
   clip: Clip;
   decks: Deck[];
   currentDeckId: string;
+  onPlayNewLayer: () => void;
   onRename: () => void;
   onRemove: () => void;
   onToggleFav: () => void;
@@ -22,6 +24,7 @@ export function ContextMenu({
   clip,
   decks,
   currentDeckId,
+  onPlayNewLayer,
   onRename,
   onRemove,
   onToggleFav,
@@ -43,37 +46,37 @@ export function ContextMenu({
     };
   }, [onClose]);
 
-  const left = Math.min(x, window.innerWidth - 210);
-  const top = Math.min(y, window.innerHeight - 250);
+  const left = Math.min(x, window.innerWidth - 220);
+  const top = Math.min(y, window.innerHeight - 280);
 
   return (
     <div
       style={{ left, top }}
       onMouseDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-50 w-[196px] border border-[#30343b] bg-[#1b1d21] py-1 shadow-2xl text-[12px]"
+      className="fixed z-50 w-[208px] rounded-md border border-[#2d3345] bg-[#151821] py-1.5 shadow-2xl text-[12px]"
     >
+      <button
+        type="button"
+        onClick={() => {
+          onPlayNewLayer();
+          onClose();
+        }}
+        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[#e6e9f2] hover:bg-[#222342] cursor-pointer"
+      >
+        <Layers className="h-3.5 w-3.5 text-[#8380ff]" />
+        Play on new layer
+      </button>
       <button
         type="button"
         onClick={() => {
           onRename();
           onClose();
         }}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[#dfe2e7] hover:bg-[#2a2d33] cursor-pointer"
+        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[#e6e9f2] hover:bg-[#1c202c] cursor-pointer"
       >
-        <img src="/assets/icons/edit.svg" alt="" className="h-3.5 w-3.5" />
+        <Edit3 className="h-3.5 w-3.5 text-[#939bb0]" />
         Rename clip
-      </button>
-      <button
-        type="button"
-        onClick={() => {
-          onRemove();
-          onClose();
-        }}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[#dfe2e7] hover:bg-[#2a2d33] cursor-pointer"
-      >
-        <img src="/assets/icons/trash.svg" alt="" className="h-3.5 w-3.5" />
-        Remove clip
       </button>
       <button
         type="button"
@@ -81,9 +84,11 @@ export function ContextMenu({
           onToggleFav();
           onClose();
         }}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[#dfe2e7] hover:bg-[#2a2d33] cursor-pointer"
+        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[#e6e9f2] hover:bg-[#1c202c] cursor-pointer"
       >
-        <img src="/assets/icons/star.svg" alt="" className="h-3.5 w-3.5" />
+        <Star
+          className={`h-3.5 w-3.5 ${clip.fav ? 'fill-[#eab308] text-[#eab308]' : 'text-[#939bb0]'}`}
+        />
         {clip.fav ? 'Remove favorite' : 'Add favorite'}
       </button>
       <button
@@ -92,13 +97,13 @@ export function ContextMenu({
           onDuplicate();
           onClose();
         }}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[#dfe2e7] hover:bg-[#2a2d33] cursor-pointer"
+        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[#e6e9f2] hover:bg-[#1c202c] cursor-pointer"
       >
-        <img src="/assets/icons/copy.svg" alt="" className="h-3.5 w-3.5" />
+        <Copy className="h-3.5 w-3.5 text-[#939bb0]" />
         Duplicate
       </button>
 
-      <div className="my-1 border-t border-[#30343b]" />
+      <div className="my-1 border-t border-[#262b38]" />
 
       {(['move', 'copy'] as const).map((verb) => (
         <div
@@ -110,17 +115,17 @@ export function ContextMenu({
           <button
             type="button"
             disabled={otherDecks.length === 0}
-            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#dfe2e7] hover:bg-[#2a2d33] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#e6e9f2] hover:bg-[#1c202c] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
           >
-            <span className="flex items-center gap-2">
-              <img src="/assets/icons/deck.svg" alt="" className="h-3.5 w-3.5" />
+            <span className="flex items-center gap-2.5">
+              <FolderOutput className="h-3.5 w-3.5 text-[#939bb0]" />
               {verb === 'move' ? 'Move to deck' : 'Copy to deck'}
             </span>
-            <span className="text-[10px] text-[#7d8592]">▸</span>
+            <ChevronRight className="h-3.5 w-3.5 text-[#7c8499]" />
           </button>
 
           {subMenu === verb && otherDecks.length > 0 && (
-            <div className="absolute left-full top-0 z-50 min-w-[140px] border border-[#30343b] bg-[#1b1d21] py-1 shadow-2xl">
+            <div className="absolute left-full top-0 z-50 min-w-[152px] rounded-md border border-[#2d3345] bg-[#151821] py-1 shadow-2xl">
               {otherDecks.map((d) => (
                 <button
                   key={d.id}
@@ -130,7 +135,7 @@ export function ContextMenu({
                     else onCopyToDeck(d.id);
                     onClose();
                   }}
-                  className="block w-full truncate px-3 py-1.5 text-left text-[#dfe2e7] hover:bg-[#2a2d33] cursor-pointer"
+                  className="block w-full truncate px-3 py-1.5 text-left text-[#e6e9f2] hover:bg-[#1c202c] cursor-pointer"
                 >
                   {d.name}
                 </button>
@@ -139,6 +144,20 @@ export function ContextMenu({
           )}
         </div>
       ))}
+
+      <div className="my-1 border-t border-[#262b38]" />
+
+      <button
+        type="button"
+        onClick={() => {
+          onRemove();
+          onClose();
+        }}
+        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[#f87171] hover:bg-[#3a1a1f] cursor-pointer"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+        Remove clip
+      </button>
     </div>
   );
 }

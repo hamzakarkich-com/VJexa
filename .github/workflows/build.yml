@@ -1,4 +1,4 @@
-name: Build VJexa Web
+name: Build VJexa (Web & Windows Tauri)
 
 on:
   push:
@@ -7,8 +7,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build:
+  web:
+    name: Web Check
     runs-on: ubuntu-latest
 
     steps:
@@ -26,12 +30,51 @@ jobs:
       - name: Type check
         run: npm run lint
 
-      - name: Build web app
+      - name: Build web frontend
         run: npm run build
 
-      - name: Upload dist artifact
+      - name: Upload web dist artifact
         uses: actions/upload-artifact@v4
         with:
           name: VJexa-Web
           path: dist
+          if-no-files-found: error
+
+  windows-tauri:
+    name: Windows Tauri Build
+    needs: web
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build Windows executable with Tauri v2
+        run: npx @tauri-apps/cli@2 build
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: VJexa-Windows-Tauri
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/vjexa.exe
           if-no-files-found: error

@@ -13,32 +13,34 @@ interface ConfirmDialogProps {
 export function ConfirmDialog({
   title,
   message,
-  confirmLabel = 'Yes',
-  cancelLabel = 'No',
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
   danger = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70">
-      <div className="w-[380px] max-w-[92vw] border border-[#30343b] bg-[#1b1d21] p-4 shadow-2xl">
-        <div className="mb-2 text-[14px] font-semibold text-[#dfe2e7]">{title}</div>
-        <div className="mb-4 whitespace-pre-wrap text-[12px] text-[#bfc6d0]">{message}</div>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+      <div className="w-[400px] max-w-full rounded-lg border border-[#2d3345] bg-[#151821] p-5 shadow-2xl">
+        <div className="mb-2 text-[15px] font-semibold text-[#e6e9f2]">{title}</div>
+        <div className="mb-5 whitespace-pre-wrap text-[12px] leading-relaxed text-[#a8b0c4]">
+          {message}
+        </div>
         <div className="flex justify-end gap-2">
           <button
             type="button"
             onClick={onCancel}
-            className="border border-[#3b4048] bg-[#2a2d33] px-3 py-1.5 text-[12px] text-[#dfe2e7] hover:border-[#2fc4d9] cursor-pointer"
+            className="rounded-md border border-[#2d3345] bg-[#1c202c] px-4 py-1.5 text-[12px] font-medium text-[#dfe3ee] hover:border-[#4b536b] cursor-pointer"
           >
             {cancelLabel}
           </button>
           <button
             type="button"
             onClick={onConfirm}
-            className={`border px-3 py-1.5 text-[12px] cursor-pointer ${
+            className={`rounded-md px-4 py-1.5 text-[12px] font-semibold text-white cursor-pointer ${
               danger
-                ? 'border-[#a62f36] bg-[#a62f36] text-white hover:bg-[#be373f]'
-                : 'border-[#2fc4d9] bg-[#2fc4d9] text-[#101214] font-medium hover:bg-[#49d0e3]'
+                ? 'bg-[#dc424f] hover:bg-[#e5535f]'
+                : 'bg-[#6e6bf5] hover:bg-[#8380ff]'
             }`}
           >
             {confirmLabel}
@@ -78,10 +80,10 @@ export function TextInputDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70">
-      <div className="w-[360px] max-w-[92vw] border border-[#30343b] bg-[#1b1d21] p-4 shadow-2xl">
-        <div className="mb-3 text-[14px] font-semibold text-[#dfe2e7]">{title}</div>
-        <label className="mb-1 block text-[12px] text-[#a7b0bd]">{label}</label>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+      <div className="w-[380px] max-w-full rounded-lg border border-[#2d3345] bg-[#151821] p-5 shadow-2xl">
+        <div className="mb-3 text-[15px] font-semibold text-[#e6e9f2]">{title}</div>
+        <label className="mb-1.5 block text-[12px] text-[#939bb0]">{label}</label>
         <input
           ref={inputRef}
           type="text"
@@ -91,22 +93,22 @@ export function TextInputDialog({
             if (e.key === 'Enter') submit();
             if (e.key === 'Escape') onCancel();
           }}
-          className="mb-4 w-full border border-[#30343b] bg-[#121316] px-2.5 py-1.5 text-[13px] text-[#dfe2e7] outline-none focus:border-[#2fc4d9]"
+          className="mb-5 w-full rounded-md border border-[#262b38] bg-[#0e1015] px-3 py-2 text-[13px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5]"
         />
         <div className="flex justify-end gap-2">
           <button
             type="button"
             onClick={onCancel}
-            className="border border-[#3b4048] bg-[#2a2d33] px-3 py-1.5 text-[12px] text-[#dfe2e7] hover:border-[#2fc4d9] cursor-pointer"
+            className="rounded-md border border-[#2d3345] bg-[#1c202c] px-4 py-1.5 text-[12px] font-medium text-[#dfe3ee] hover:border-[#4b536b] cursor-pointer"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={submit}
-            className="border border-[#2fc4d9] bg-[#2fc4d9] px-3 py-1.5 text-[12px] font-medium text-[#101214] hover:bg-[#49d0e3] cursor-pointer"
+            className="rounded-md bg-[#6e6bf5] px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-[#8380ff] cursor-pointer"
           >
-            OK
+            Save
           </button>
         </div>
       </div>

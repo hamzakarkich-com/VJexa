@@ -2,27 +2,25 @@ import type { ShortcutActionName } from '../types';
 
 export const DEFAULT_SHORTCUTS: Record<ShortcutActionName, string> = {
   'Play / pause layer': 'Space',
-  'Close output': 'Esc',
+  'Import media': 'Ctrl+I',
+  'Save project': 'Ctrl+S',
+  'Save project as': 'Ctrl+Shift+S',
+  'Open project': 'Ctrl+O',
+  'New project': 'Ctrl+N',
+  'Remove clip': 'Del',
+  'Exit fullscreen output': 'Esc',
   'Toggle fullscreen output': 'F11',
-  Blackout: 'F1',
-  'Resume from blackout': 'F2',
-  'Stop all': 'F3',
+  'Blackout output': 'B',
+  'New deck': 'Ctrl+D',
+  'Stop all layers': 'F3',
   'Pause all': 'F4',
   'Resume all': 'F5',
   'Master mute': 'F6',
-  'Show / hide output': 'F7',
-  'Remove clip': 'Del',
-  Save: 'Ctrl+S',
-  Open: 'Ctrl+O',
-  New: 'Ctrl+N',
-  'Save as': 'Ctrl+Shift+S',
-  'Import videos': 'Ctrl+I',
-  'New deck': 'Ctrl+D',
 };
 
 export const SHORTCUT_NAMES = Object.keys(DEFAULT_SHORTCUTS) as ShortcutActionName[];
 export const RESERVED_KEYS = new Set(['1', '2', '3', '4', '5', '6', '7', '8', '9']);
-const STORAGE_KEY = 'vjexa_shortcuts';
+const STORAGE_KEY = 'vjexa_shortcuts_v2';
 
 export function loadShortcuts(): Record<ShortcutActionName, string> {
   const result = { ...DEFAULT_SHORTCUTS };
@@ -56,12 +54,7 @@ export function normalizeKeyString(str: string): string {
 
 export function eventToKeyString(e: KeyboardEvent): string {
   const key = e.key;
-  if (
-    key === 'Control' ||
-    key === 'Shift' ||
-    key === 'Alt' ||
-    key === 'Meta'
-  ) {
+  if (key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta') {
     return '';
   }
 
