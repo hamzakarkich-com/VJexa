@@ -14,9 +14,9 @@ import {
   Volume2,
 } from 'lucide-react';
 import { APP_VERSION } from '../lib/media';
-import heroStageImg from '../assets/images/vjexa_hero_stage_1797975064207.jpg';
-import multilayerDeskImg from '../assets/images/vjexa_multilayer_visual_1797975064520.jpg';
-import projectionOutputImg from '../assets/images/vjexa_projection_output_1797975065453.jpg';
+import heroStageImg from '../assets/images/vjexa_hero_stage_1797975064207.webp';
+import multilayerDeskImg from '../assets/images/vjexa_multilayer_visual_1797975064520.webp';
+import projectionOutputImg from '../assets/images/vjexa_projection_output_1797975065453.webp';
 
 const RELEASES_URL = 'https://github.com/hamzakarkich-com/VJexa/releases';
 const NIGHTLY_RELEASE_URL = 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly';
