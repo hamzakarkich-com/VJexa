@@ -16,6 +16,8 @@ import {
   Monitor,
   MonitorOff,
   OctagonX,
+  PanelLeft,
+  PanelRight,
   Pause,
   Play,
   Plus,
@@ -243,6 +245,12 @@ function VJexaStudio() {
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [seekDraftMs, setSeekDraftMs] = useState<number | null>(null);
+  const [showLibrary, setShowLibrary] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 768
+  );
+  const [showInspector, setShowInspector] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 768
+  );
 
   // Update & remote announcement state
   const [updatePrefs, setUpdatePrefs] = useState<UpdatePreferences>(() => loadUpdatePreferences());
@@ -1712,18 +1720,32 @@ function VJexaStudio() {
       )}
 
       {/* Top Toolbar */}
-      <header className="relative flex h-[50px] shrink-0 items-center justify-between gap-4 border-b border-vj-border bg-vj-surface-dim px-4">
+      <header className="relative flex h-[50px] shrink-0 items-center justify-between gap-2 border-b border-vj-border bg-vj-surface-dim px-2.5 sm:gap-4 sm:px-4">
         <div className="vj-brand-line pointer-events-none absolute inset-x-0 top-0 h-[2px] opacity-90" />
 
         {/* Brand + Project Name */}
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="flex shrink-0 items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <button
+            type="button"
+            onClick={() => setShowLibrary((v) => !v)}
+            aria-pressed={showLibrary}
+            aria-label={showLibrary ? 'Hide media library' : 'Show media library'}
+            title={showLibrary ? 'Hide media library' : 'Show media library'}
+            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors cursor-pointer ${
+              showLibrary
+                ? 'border-vj-border-strong bg-vj-surface-elevated text-vj-text-secondary hover:text-vj-text'
+                : 'border-transparent text-vj-text-muted hover:bg-vj-surface-elevated hover:text-vj-text'
+            }`}
+          >
+            <PanelLeft className="h-3.5 w-3.5" />
+          </button>
+          <div className="flex shrink-0 items-center gap-2">
             <img src="/assets/logo.png" alt="VJexa" className="h-7 w-7 rounded-md object-contain" />
             <span className="text-[15px] font-bold tracking-tight text-vj-text whitespace-nowrap">
               VJexa
             </span>
           </div>
-          <span className="text-vj-border-strong" aria-hidden="true">
+          <span className="hidden text-vj-border-strong sm:inline" aria-hidden="true">
             /
           </span>
           <button
@@ -1737,7 +1759,7 @@ function VJexaStudio() {
                 onConfirm: (v) => setProjectName(v.endsWith('.json') ? v : `${v}.json`),
               })
             }
-            className="truncate text-[13px] font-medium text-vj-text-secondary transition-colors hover:text-vj-text cursor-pointer"
+            className="hidden min-w-0 max-w-[140px] truncate text-[13px] font-medium text-vj-text-secondary transition-colors hover:text-vj-text sm:inline lg:max-w-[260px] cursor-pointer"
             title="Click to rename project"
           >
             {projectName}
@@ -1746,7 +1768,7 @@ function VJexaStudio() {
         </div>
 
         {/* Center Actions */}
-        <nav aria-label="Project controls" className="flex shrink-0 items-center gap-1">
+        <nav aria-label="Project controls" className="flex shrink-0 items-center gap-0.5 sm:gap-1">
           {[
             { label: 'New', icon: FilePlus2, onClick: newProject, title: 'New project / templates / recent (Ctrl+N)' },
             { label: 'Open', icon: FolderOpen, onClick: openProject, title: 'Open project (Ctrl+O)' },
@@ -1759,40 +1781,58 @@ function VJexaStudio() {
                 key={btn.label}
                 type="button"
                 title={btn.title}
+                aria-label={btn.label}
                 onClick={btn.onClick}
-                className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] font-medium text-vj-text-secondary whitespace-nowrap shrink-0 transition-colors hover:bg-vj-surface-elevated hover:text-vj-text cursor-pointer"
+                className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[12px] font-medium text-vj-text-secondary whitespace-nowrap shrink-0 transition-colors hover:bg-vj-surface-elevated hover:text-vj-text sm:px-2.5 cursor-pointer"
               >
                 <Icon className="h-3.5 w-3.5" />
-                {btn.label}
+                <span className="hidden md:inline">{btn.label}</span>
               </button>
             );
           })}
         </nav>
 
         {/* Right Primary Output Control */}
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             aria-pressed={outputOpen}
             onClick={toggleOutput}
-            className={`flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-[12px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+            title={outputOpen ? 'Close Output' : 'Open Output'}
+            className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] font-semibold whitespace-nowrap shrink-0 transition-colors sm:px-3.5 cursor-pointer ${
               outputOpen
                 ? 'border border-vj-primary bg-vj-primary-soft text-vj-primary-text hover:bg-vj-primary-border/40'
                 : 'bg-vj-primary text-vj-on-brand hover:bg-vj-primary-hover'
             }`}
           >
             {outputOpen ? <MonitorOff className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
-            {outputOpen ? 'Close Output' : 'Open Output'}
+            <span className="hidden sm:inline">{outputOpen ? 'Close Output' : 'Open Output'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowInspector((v) => !v)}
+            aria-pressed={showInspector}
+            aria-label={showInspector ? 'Hide preview and layers' : 'Show preview and layers'}
+            title={showInspector ? 'Hide preview and layers' : 'Show preview and layers'}
+            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors cursor-pointer ${
+              showInspector
+                ? 'border-vj-border-strong bg-vj-surface-elevated text-vj-text-secondary hover:text-vj-text'
+                : 'border-transparent text-vj-text-muted hover:bg-vj-surface-elevated hover:text-vj-text'
+            }`}
+          >
+            <PanelRight className="h-3.5 w-3.5" />
           </button>
         </div>
       </header>
 
       {/* Main 3-Pane Studio Workspace */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar: Media Library */}
         <aside
           aria-label="Media library"
-          className="flex w-[268px] shrink-0 flex-col border-r border-vj-border bg-vj-surface"
+          className={`${
+            showLibrary ? 'flex' : 'hidden'
+          } w-[216px] shrink-0 flex-col border-r border-vj-border bg-vj-surface lg:w-[240px] xl:w-[268px] max-md:fixed max-md:top-[50px] max-md:bottom-[26px] max-md:left-0 max-md:z-30 max-md:w-[min(280px,86vw)] max-md:shadow-2xl`}
         >
           <div className="flex items-center gap-2 border-b border-vj-border p-3">
             <button
@@ -1976,8 +2016,8 @@ function VJexaStudio() {
         {/* Central Workspace: Deck Tabs + Clip Grid + Transport */}
         <main className="flex min-w-0 flex-1 flex-col bg-vj-canvas">
           {/* Deck Tab Bar */}
-          <div className="flex h-[42px] shrink-0 items-center justify-between gap-2 border-b border-vj-border bg-vj-surface-dim px-3">
-            <div role="tablist" aria-label="Decks" className="flex min-w-0 items-center gap-1 overflow-x-auto">
+          <div className="flex h-[42px] shrink-0 items-center justify-between gap-2 border-b border-vj-border bg-vj-surface-dim px-2 sm:px-3">
+            <div role="tablist" aria-label="Decks" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
               {decks.map((d) => {
                 const active = d.id === activeDeck.id;
                 return (
@@ -2000,7 +2040,7 @@ function VJexaStudio() {
                       })
                     }
                     title="Double-click to rename"
-                    className={`flex shrink-0 items-center gap-2 rounded-md border px-3 py-1 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] font-medium whitespace-nowrap transition-colors sm:gap-2 sm:px-3 cursor-pointer ${
                       active
                         ? 'border-vj-primary-border bg-vj-primary-soft text-vj-text'
                         : 'border-transparent text-vj-text-muted hover:bg-vj-surface-elevated hover:text-vj-text'
@@ -2027,16 +2067,17 @@ function VJexaStudio() {
                 className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] capitalize text-vj-text-muted transition-colors hover:bg-vj-surface-elevated hover:text-vj-text whitespace-nowrap cursor-pointer"
               >
                 <LayoutGrid className="h-3.5 w-3.5" />
-                {settings.gridSize}
+                <span className="hidden sm:inline">{settings.gridSize}</span>
               </button>
               <button
                 type="button"
                 onClick={() => addDeck()}
                 title="New deck (Ctrl+D)"
-                className="flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-medium text-vj-text-secondary transition-colors hover:bg-vj-surface-elevated hover:text-vj-primary-text whitespace-nowrap cursor-pointer"
+                aria-label="New deck"
+                className="flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-vj-text-secondary transition-colors hover:bg-vj-surface-elevated hover:text-vj-primary-text whitespace-nowrap sm:px-2.5 cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" />
-                Deck
+                <span className="hidden sm:inline">Deck</span>
               </button>
               <button
                 type="button"
@@ -2245,8 +2286,8 @@ function VJexaStudio() {
           </div>
 
           {/* Transport & Seek Bar */}
-          <div className="shrink-0 border-t border-vj-border bg-vj-surface-dim px-4 py-2.5">
-            <div className="mb-2 flex items-center gap-3">
+          <div className="shrink-0 border-t border-vj-border bg-vj-surface-dim px-2.5 py-2 sm:px-4 sm:py-2.5">
+            <div className="mb-2 flex items-center gap-2 sm:gap-3">
               <input
                 type="range"
                 aria-label="Seek active layer position"
@@ -2263,27 +2304,27 @@ function VJexaStudio() {
                 }}
                 onMouseUp={() => setSeekDraftMs(null)}
                 onTouchEnd={() => setSeekDraftMs(null)}
-                className="vj-slider flex-1"
+                className="vj-slider min-w-0 flex-1"
               />
-              <span className="w-[92px] shrink-0 text-right font-mono text-[11px] tabular-nums text-vj-text-secondary">
+              <span className="min-w-[78px] shrink-0 whitespace-nowrap text-right font-mono text-[11px] tabular-nums text-vj-text-secondary sm:min-w-[92px]">
                 {selectedLayer?.mediaType === 'image'
                   ? 'Still image'
                   : `${formatTimeMs(seekDisplayMs)} / ${formatTimeMs(seekMaxMs)}`}
               </span>
             </div>
 
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   disabled={!selectedLayer || selectedLayer.mediaType !== 'video'}
                   onClick={() => selectedLayerId && engine.togglePlayPause(selectedLayerId)}
-                  className="flex items-center gap-1.5 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-3 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:border-vj-primary hover:bg-vj-primary-soft disabled:opacity-40 cursor-pointer"
+                  className="flex shrink-0 items-center gap-1.5 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] font-medium text-vj-text whitespace-nowrap transition-colors hover:border-vj-primary hover:bg-vj-primary-soft disabled:opacity-40 sm:px-3 cursor-pointer"
                 >
                   {selectedLayer?.playing ? (
-                    <Pause className="h-3.5 w-3.5 text-vj-secondary" />
+                    <Pause className="h-3.5 w-3.5 shrink-0 text-vj-secondary" />
                   ) : (
-                    <Play className="h-3.5 w-3.5 text-vj-primary" />
+                    <Play className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
                   )}
                   {selectedLayer?.playing ? 'Pause' : 'Play'}
                 </button>
@@ -2291,32 +2332,32 @@ function VJexaStudio() {
                   type="button"
                   disabled={!selectedLayer}
                   onClick={() => selectedLayerId && engine.stopLayer(selectedLayerId)}
-                  className="flex items-center gap-1.5 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-3 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:border-vj-primary hover:bg-vj-surface-hover disabled:opacity-40 cursor-pointer"
+                  className="flex shrink-0 items-center gap-1.5 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] font-medium text-vj-text whitespace-nowrap transition-colors hover:border-vj-primary hover:bg-vj-surface-hover disabled:opacity-40 sm:px-3 cursor-pointer"
                 >
-                  <Square className="h-3.5 w-3.5" />
+                  <Square className="h-3.5 w-3.5 shrink-0" />
                   Stop layer
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => engine.pauseAll()}
-                  className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary transition-colors hover:border-vj-secondary hover:text-vj-text cursor-pointer"
+                  className="shrink-0 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary whitespace-nowrap transition-colors hover:border-vj-secondary hover:text-vj-text cursor-pointer"
                 >
                   Pause all
                 </button>
                 <button
                   type="button"
                   onClick={() => engine.resumeAll()}
-                  className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary transition-colors hover:border-vj-primary hover:text-vj-text cursor-pointer"
+                  className="shrink-0 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary whitespace-nowrap transition-colors hover:border-vj-primary hover:text-vj-text cursor-pointer"
                 >
                   Resume all
                 </button>
                 <button
                   type="button"
                   onClick={() => engine.stopAll()}
-                  className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary transition-colors hover:border-vj-danger hover:text-vj-danger-text cursor-pointer"
+                  className="shrink-0 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary whitespace-nowrap transition-colors hover:border-vj-danger hover:text-vj-danger-text cursor-pointer"
                 >
                   Stop all
                 </button>
@@ -2326,9 +2367,9 @@ function VJexaStudio() {
                     engine.emergencyStop();
                     showStatus('Emergency stop — blackout active', 0);
                   }}
-                  className="flex items-center gap-1.5 rounded-md bg-vj-danger px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-vj-danger-hover cursor-pointer"
+                  className="flex shrink-0 items-center gap-1.5 rounded-md bg-vj-danger px-2.5 py-1.5 text-[12px] font-semibold text-white whitespace-nowrap transition-colors hover:bg-vj-danger-hover sm:px-3 cursor-pointer"
                 >
-                  <OctagonX className="h-3.5 w-3.5" />
+                  <OctagonX className="h-3.5 w-3.5 shrink-0" />
                   Stop &amp; Blackout
                 </button>
               </div>
@@ -2339,7 +2380,9 @@ function VJexaStudio() {
         {/* Right Panel: Preview Monitor + Output Controls + Layer Management */}
         <aside
           aria-label="Preview and layer controls"
-          className="flex w-[352px] shrink-0 flex-col border-l border-vj-border bg-vj-surface overflow-y-auto"
+          className={`${
+            showInspector ? 'flex' : 'hidden'
+          } w-[272px] shrink-0 flex-col border-l border-vj-border bg-vj-surface overflow-y-auto lg:w-[312px] xl:w-[352px] max-md:fixed max-md:top-[50px] max-md:bottom-[26px] max-md:right-0 max-md:z-30 max-md:w-[min(320px,88vw)] max-md:shadow-2xl`}
         >
           {/* Preview Monitor Section */}
           <div className="border-b border-vj-border p-3.5">
@@ -2784,16 +2827,32 @@ function VJexaStudio() {
       </div>
 
       {/* Bottom Status Bar */}
-      <footer className="flex h-[26px] shrink-0 items-center justify-between border-t border-vj-border bg-vj-surface-dim px-4 text-[11px] text-vj-text-muted">
-        <span className="truncate">
+      <footer className="flex min-h-[26px] shrink-0 items-center justify-between gap-2 border-t border-vj-border bg-vj-surface-dim px-2.5 py-1 text-[11px] text-vj-text-muted sm:gap-4 sm:px-4">
+        <span className="min-w-0 truncate">
           {pendingImports > 0 ? `Processing ${pendingImports} media item(s)...` : statusMsg}
         </span>
         <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
-          <span>{layers.length} layer{layers.length === 1 ? '' : 's'}</span>
-          <span className="text-vj-border-strong" aria-hidden="true">·</span>
-          <span>{settings.width}×{settings.height}</span>
-          <span className="text-vj-border-strong" aria-hidden="true">·</span>
-          <span className="text-vj-text-secondary">{isTauriRuntime() ? 'Tauri Desktop' : 'Web Preview'}</span>
+          <span className="hidden whitespace-nowrap sm:inline">
+            {layers.length} layer{layers.length === 1 ? '' : 's'}
+          </span>
+          <span className="hidden text-vj-border-strong lg:inline" aria-hidden="true">·</span>
+          <span className="hidden whitespace-nowrap lg:inline">
+            {settings.width}×{settings.height}
+          </span>
+          <span className="hidden text-vj-border-strong md:inline" aria-hidden="true">·</span>
+          <span className="hidden whitespace-nowrap text-vj-text-secondary md:inline">
+            {isTauriRuntime() ? 'Tauri Desktop' : 'Web Preview'}
+          </span>
+          <span className="hidden text-vj-border-strong sm:inline" aria-hidden="true">·</span>
+          <a
+            href="https://hamzakarkich.com"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="https://hamzakarkich.com"
+            className="whitespace-nowrap font-sans text-vj-text-muted transition-colors hover:text-vj-primary-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-vj-primary rounded-sm"
+          >
+            VJexa powered by <span className="font-medium text-vj-text-secondary">Hamza.</span>
+          </a>
         </div>
       </footer>
 

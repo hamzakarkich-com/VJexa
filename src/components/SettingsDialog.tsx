@@ -571,21 +571,32 @@ export function SettingsDialog({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-vj-border bg-vj-surface-dim px-5 py-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-4 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:bg-vj-surface-hover cursor-pointer"
+        <div className="flex items-center justify-between gap-3 border-t border-vj-border bg-vj-surface-dim px-5 py-3">
+          <a
+            href="https://hamzakarkich.com"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="https://hamzakarkich.com"
+            className="text-[11px] text-vj-text-muted transition-colors hover:text-vj-primary-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-vj-primary rounded-sm"
           >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={handleSave}
-            className="rounded-md bg-vj-primary px-4 py-1.5 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover cursor-pointer"
-          >
-            Save changes
-          </button>
+            VJexa powered by <span className="font-medium text-vj-text-secondary">Hamza.</span>
+          </a>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-4 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:bg-vj-surface-hover cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              className="rounded-md bg-vj-primary px-4 py-1.5 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover cursor-pointer"
+            >
+              Save changes
+            </button>
+          </div>
         </div>
       </div>
     </div>

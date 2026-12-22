@@ -274,14 +274,23 @@ jobs:
           git push origin nightly --force
 
           $releaseJson = gh release view nightly --repo "${{ github.repository }}" --json assets 2>$null
-          if ($LASTEXITCODE -eq 0 -and $releaseJson) {
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $global:LASTEXITCODE = 0
+
+          if ($releaseExists -and $releaseJson) {
             $parsed = $releaseJson | ConvertFrom-Json
             foreach ($asset in $parsed.assets) {
               if ($asset.name) {
                 Write-Host "Removing previous nightly asset: $($asset.name)"
                 gh release delete-asset nightly "$($asset.name)" --repo "${{ github.repository }}" --yes
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Warning "Could not remove previous asset $($asset.name) (exit code $LASTEXITCODE)."
+                  $global:LASTEXITCODE = 0
+                }
               }
             }
+          } else {
+            Write-Host "No existing nightly release found yet — it will be created in the next step."
           }
 
           $shortSha = "${{ github.sha }}".Substring(0, 7)
@@ -293,6 +302,7 @@ jobs:
           - Stable/tagged releases remain clean under their own version tags (e.g. ``v0.2.1``, ``v1.0.0``).
           "@
           Set-Content -Path "nightly-notes.md" -Value $body -Encoding UTF8
+          $global:LASTEXITCODE = 0
 
       - name: Publish rolling Nightly pre-release on main push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
