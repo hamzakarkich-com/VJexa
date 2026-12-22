@@ -1,15 +1,33 @@
-import { StrictMode, useEffect, useState } from 'react';
+import { lazy, StrictMode, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
-import App from './App.tsx';
-import { LandingPage } from './components/LandingPage';
 import { isTauriRuntime } from './lib/tauriBridge';
+
+const App = lazy(() => import('./App.tsx'));
+const LandingPage = lazy(() =>
+  import('./components/LandingPage').then((module) => ({ default: module.LandingPage }))
+);
 
 function shouldOpenStudio(): boolean {
   if (isTauriRuntime()) return true;
   if (typeof window === 'undefined') return false;
   const params = new URLSearchParams(window.location.search);
   return params.get('window') === 'output' || params.get('app') === '1';
+}
+
+function ViewFallback() {
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-[#15171b] text-[#e6eaf0]">
+      <div className="flex items-center gap-3 text-sm font-medium tracking-wide text-[#9aa4b2]">
+        <img
+          src="/assets/logo.png"
+          alt="VJexa"
+          className="h-7 w-7 rounded-md opacity-90"
+        />
+        <span>Loading VJexa…</span>
+      </div>
+    </div>
+  );
 }
 
 function Root() {
@@ -33,11 +51,11 @@ function Root() {
     setStudioMode(true);
   };
 
-  if (studioMode) {
-    return <App />;
-  }
-
-  return <LandingPage onLaunchStudio={launchStudio} />;
+  return (
+    <Suspense fallback={<ViewFallback />}>
+      {studioMode ? <App /> : <LandingPage onLaunchStudio={launchStudio} />}
+    </Suspense>
+  );
 }
 
 createRoot(document.getElementById('root')!).render(
