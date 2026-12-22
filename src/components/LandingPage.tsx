@@ -747,12 +747,6 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
             >
               GitHub
             </a>
-            <a
-              href="/llms.txt"
-              className="font-mono text-[12px] text-vj-text-muted transition-colors hover:text-vj-text"
-            >
-              llms.txt
-            </a>
           </div>
         </div>
       </footer>
