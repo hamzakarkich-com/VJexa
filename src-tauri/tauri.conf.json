@@ -25,10 +25,10 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' asset: https://asset.localhost; img-src 'self' asset: https://asset.localhost blob: data:; media-src 'self' asset: https://asset.localhost blob: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost https://raw.githubusercontent.com https://github.com https://api.github.com",
+      "csp": "default-src 'self' asset: http://asset.localhost https://asset.localhost; img-src 'self' asset: http://asset.localhost https://asset.localhost blob: data:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob: data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost asset: http://asset.localhost https://asset.localhost https://raw.githubusercontent.com https://github.com https://api.github.com",
       "assetProtocol": {
         "enable": true,
-        "scope": ["**"]
+        "scope": ["**/*", "**"]
       }
     }
   },

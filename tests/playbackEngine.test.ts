@@ -134,4 +134,35 @@ describe('PlaybackEngine', () => {
     engine.dispose();
     host.remove();
   });
+
+  it('emits repaint notifications on image load and video frame-ready events without CORS on asset.localhost', () => {
+    let calls = 0;
+    const unsub = engine.subscribe(() => {
+      calls += 1;
+    });
+
+    engine.triggerClip(makeClip('img1', 'image'), 'http://asset.localhost/C%3A%5Cposter.png');
+    const imgEl = host.querySelector('img');
+    expect(imgEl).not.toBeNull();
+    expect(imgEl?.getAttribute('crossorigin')).toBeNull();
+    const beforeImgLoad = calls;
+    imgEl?.dispatchEvent(new Event('load'));
+    expect(calls).toBeGreaterThan(beforeImgLoad);
+
+    engine.triggerClip(makeClip('vid1', 'video'), 'http://asset.localhost/C%3A%5Cloop.mp4');
+    const videoEl = host.querySelector('video');
+    expect(videoEl).not.toBeNull();
+    expect(videoEl?.getAttribute('crossorigin')).toBeNull();
+    const beforeLoadedData = calls;
+    videoEl?.dispatchEvent(new Event('loadeddata'));
+    expect(calls).toBeGreaterThan(beforeLoadedData);
+
+    const beforeSeeked = calls;
+    videoEl?.dispatchEvent(new Event('seeked'));
+    expect(calls).toBeGreaterThan(beforeSeeked);
+
+    unsub();
+    engine.dispose();
+    host.remove();
+  });
 });

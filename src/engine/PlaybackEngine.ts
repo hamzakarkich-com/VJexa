@@ -412,6 +412,18 @@ export class PlaybackEngine {
         );
 
         video.addEventListener(
+          'playing',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur) {
+              cur.playing = true;
+              this.emit(false);
+            }
+          },
+          { signal }
+        );
+
+        video.addEventListener(
           'pause',
           () => {
             const cur = this.layers.find((l) => l.id === layerId);
@@ -446,13 +458,32 @@ export class PlaybackEngine {
           { signal }
         );
 
+        // Repaint as soon as a decoded video frame is ready or seeked (even while paused)
+        const emitFrameReady = () => {
+          if (this.elements.has(layerId)) {
+            this.emit(false);
+          }
+        };
+        video.addEventListener('loadeddata', emitFrameReady, { signal });
+        video.addEventListener('canplay', emitFrameReady, { signal });
+        video.addEventListener('seeked', emitFrameReady, { signal });
+
         video.addEventListener(
           'error',
           () => {
             if (!this.elements.has(layerId)) return;
             this.totalErrors += 1;
+            const code = video.error?.code;
+            const reason =
+              code === 1
+                ? 'loading aborted'
+                : code === 2
+                  ? 'network or local file access blocked'
+                  : code === 3
+                    ? 'video decode error (corrupted or unsupported codec)'
+                    : 'unsupported format, codec, or blocked file URL';
             this.stopLayer(layerId);
-            this.onErrorCb?.(`Cannot play "${clip.name}": unsupported format or corrupted file.`);
+            this.onErrorCb?.(`Cannot play "${clip.name}": ${reason}.`);
           },
           { signal }
         );
@@ -463,8 +494,14 @@ export class PlaybackEngine {
         if (!this.blackout && typeof video.play === 'function') {
           const playPromise = video.play();
           if (playPromise && typeof playPromise.catch === 'function') {
-            playPromise.catch(() => {
-              // Browser autoplay policy may pause audio-bearing video until user gesture
+            playPromise.catch((err: unknown) => {
+              if (!this.elements.has(layerId)) return;
+              const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+              if (name === 'NotAllowedError' && !video.muted) {
+                video.muted = true;
+                video.play?.().catch(() => {});
+                this.onErrorCb?.(`Playing "${clip.name}" muted — click anywhere in the window to enable audio.`);
+              }
             });
           }
         }
@@ -475,12 +512,21 @@ export class PlaybackEngine {
         }
         img.alt = clip.name;
         img.addEventListener(
+          'load',
+          () => {
+            if (this.elements.has(layerId)) {
+              this.emit(false);
+            }
+          },
+          { signal }
+        );
+        img.addEventListener(
           'error',
           () => {
             if (!this.elements.has(layerId)) return;
             this.totalErrors += 1;
             this.stopLayer(layerId);
-            this.onErrorCb?.(`Cannot load image "${clip.name}".`);
+            this.onErrorCb?.(`Cannot load image "${clip.name}" — check file path or format.`);
           },
           { signal }
         );

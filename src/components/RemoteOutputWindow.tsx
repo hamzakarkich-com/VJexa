@@ -94,16 +94,20 @@ export function RemoteOutputWindow() {
               v.crossOrigin = 'anonymous';
             }
             const targetSec = Math.max(0, l.positionMs / 1000);
-            v.addEventListener(
-              'loadedmetadata',
-              () => {
-                if (targetSec > 0 && Number.isFinite(v.duration)) {
+            const startPlayback = () => {
+              if (targetSec > 0 && Number.isFinite(v.duration)) {
+                try {
                   v.currentTime = Math.min(targetSec, v.duration);
+                } catch {
+                  // ignore seek race before ready
                 }
-                if (l.playing) v.play().catch(() => {});
-              },
-              { once: true, signal: controller.signal }
-            );
+              }
+              if (l.playing) v.play().catch(() => {});
+            };
+            v.addEventListener('loadedmetadata', startPlayback, { once: true, signal: controller.signal });
+            v.addEventListener('loadeddata', () => {
+              if (l.playing && v.paused) v.play().catch(() => {});
+            }, { once: true, signal: controller.signal });
             v.src = l.sourceUrl;
             hostRef.current?.appendChild(v);
             el = v;

@@ -119,9 +119,18 @@ export function blendModeToCompositeOp(mode: BlendMode): GlobalCompositeOperatio
 
 export function isCrossOriginHttpUrl(url: string): boolean {
   if (!url || !/^https?:\/\//i.test(url)) return false;
-  if (typeof window === 'undefined' || !window.location?.origin) return false;
   try {
-    const parsed = new URL(url, window.location.href);
+    const base = typeof window !== 'undefined' ? window.location?.href : 'http://tauri.localhost';
+    const parsed = new URL(url, base);
+    // Never set crossOrigin="anonymous" on Tauri's local asset protocol hosts
+    if (
+      parsed.hostname === 'asset.localhost' ||
+      parsed.hostname === 'tauri.localhost' ||
+      parsed.hostname.endsWith('.asset.localhost')
+    ) {
+      return false;
+    }
+    if (typeof window === 'undefined' || !window.location?.origin) return false;
     return parsed.origin !== window.location.origin;
   } catch {
     return false;

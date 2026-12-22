@@ -12,6 +12,7 @@ import {
   getExtension,
   getFileName,
   getFolderName,
+  isCrossOriginHttpUrl,
   loadAutosave,
   loadLocalPreferences,
   loadRecentProjects,
@@ -227,5 +228,14 @@ describe('media helpers', () => {
     for (const tpl of PROJECT_TEMPLATES) {
       expect(tpl.deckNames.length).toBeGreaterThan(0);
     }
+  });
+
+  it('never marks Tauri asset.localhost or local blob/data URLs as cross-origin', () => {
+    expect(isCrossOriginHttpUrl('http://asset.localhost/C%3A%5Cvideo.mp4')).toBe(false);
+    expect(isCrossOriginHttpUrl('https://asset.localhost/C%3A%5Cimage.png')).toBe(false);
+    expect(isCrossOriginHttpUrl('http://tauri.localhost/index.html')).toBe(false);
+    expect(isCrossOriginHttpUrl('blob:http://localhost:3000/1234')).toBe(false);
+    expect(isCrossOriginHttpUrl('data:image/png;base64,AA==')).toBe(false);
+    expect(isCrossOriginHttpUrl('https://cdn.example.com/clip.mp4')).toBe(true);
   });
 });
