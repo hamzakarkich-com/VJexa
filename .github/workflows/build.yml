@@ -12,6 +12,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
 jobs:
   verify-web:
     name: Verify Version, Lint, Tests & Web Build
@@ -136,11 +140,20 @@ jobs:
             npx @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc
           }
 
-      - name: Stage installers, portable executable, updater manifest & checksums
+      - name: Stage clean VJexa packages, updater manifest & checksums
         shell: pwsh
         run: |
-          $out = "release-artifacts"
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $rootOut    = "release-output"
+          $setupDir   = Join-Path $rootOut "VJexa-Setup"
+          $msiDir     = Join-Path $rootOut "VJexa-MSI"
+          $portDir    = Join-Path $rootOut "VJexa-Portable"
+          $updaterDir = Join-Path $rootOut "VJexa-Updater"
+          $publishDir = "release-publish"
+
+          foreach ($dir in @($setupDir, $msiDir, $portDir, $updaterDir, $publishDir)) {
+            if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          }
 
           $nsis = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           $msi  = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -152,67 +165,152 @@ jobs:
           }
 
           $ver = (node -p "require('./package.json').version").Trim()
-          Copy-Item $nsis.FullName -Destination $out
-          Copy-Item $msi.FullName  -Destination $out
-          Copy-Item $bin.FullName  -Destination (Join-Path $out "VJexa_${ver}_x64_portable.exe")
+          $isTagRelease = "${{ github.ref }}".StartsWith("refs/tags/v")
+          $buildVer = if ($isTagRelease) { $ver } else { "$ver-build.${{ github.run_number }}" }
+          "BUILD_LABEL_VER=$buildVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+
+          $setupName    = "VJexa-$buildVer-Setup.exe"
+          $msiName      = "VJexa-$buildVer.msi"
+          $portableName = "VJexa-$buildVer-Portable.exe"
+
+          Copy-Item $nsis.FullName -Destination (Join-Path $setupDir $setupName)
+          Copy-Item $msi.FullName  -Destination (Join-Path $msiDir $msiName)
+          Copy-Item $bin.FullName  -Destination (Join-Path $portDir $portableName)
+
+          Copy-Item $nsis.FullName -Destination (Join-Path $publishDir $setupName)
+          Copy-Item $msi.FullName  -Destination (Join-Path $publishDir $msiName)
+          Copy-Item $bin.FullName  -Destination (Join-Path $publishDir $portableName)
+
+          # Generate SHA256SUMS.txt for the 3 user-facing release packages
+          $checksumLines = Get-ChildItem $publishDir -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          Set-Content -Path (Join-Path $updaterDir "SHA256SUMS.txt") -Value $checksumLines -Encoding UTF8
+          Set-Content -Path (Join-Path $publishDir "SHA256SUMS.txt") -Value $checksumLines -Encoding UTF8
 
           if ($env:UPDATER_SIGNED -eq "true") {
             $nsisSig = Get-Item "$($nsis.FullName).sig" -ErrorAction SilentlyContinue
             $msiSig  = Get-Item "$($msi.FullName).sig" -ErrorAction SilentlyContinue
-            if ($nsisSig) { Copy-Item $nsisSig.FullName -Destination $out }
-            if ($msiSig)  { Copy-Item $msiSig.FullName  -Destination $out }
+            if ($nsisSig) { Copy-Item $nsisSig.FullName -Destination (Join-Path $updaterDir "$setupName.sig") }
+            if ($msiSig)  { Copy-Item $msiSig.FullName  -Destination (Join-Path $updaterDir "$msiName.sig") }
 
-            $preferredInstaller = if ($nsisSig) { $nsis } elseif ($msiSig) { $msi } else { $null }
-            $preferredSig       = if ($nsisSig) { $nsisSig } elseif ($msiSig) { $msiSig } else { $null }
+            if ($isTagRelease) {
+              $preferredName = if ($nsisSig) { $setupName } elseif ($msiSig) { $msiName } else { $null }
+              $preferredSig  = if ($nsisSig) { $nsisSig } elseif ($msiSig) { $msiSig } else { $null }
 
-            if (-not $preferredInstaller -or -not $preferredSig) {
-              Write-Error "Signed build expected .sig updater artifact next to installer, but none was generated."
-              exit 1
-            }
-
-            $sigContent = (Get-Content -Path $preferredSig.FullName -Raw).Trim()
-            $assetName = $preferredInstaller.Name
-            $encodedAssetName = [uri]::EscapeDataString($assetName)
-            $tagName = if ("${{ github.ref }}".StartsWith("refs/tags/")) { "${{ github.ref_name }}" } else { "v$ver" }
-            $downloadUrl = "https://github.com/${{ github.repository }}/releases/download/$tagName/$encodedAssetName"
-            $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            $notes = "VJexa $ver release. See CHANGELOG.md for full details."
-
-            $manifest = [ordered]@{
-              version   = $ver
-              notes     = $notes
-              pub_date  = $pubDate
-              platforms = [ordered]@{
-                "windows-x86_64" = [ordered]@{
-                  signature = $sigContent
-                  url       = $downloadUrl
-                }
+              if (-not $preferredName -or -not $preferredSig) {
+                Write-Error "Signed build expected .sig updater artifact next to installer, but none was generated."
+                exit 1
               }
-            } | ConvertTo-Json -Depth 5
 
-            Set-Content -Path (Join-Path $out "latest.json") -Value $manifest -Encoding UTF8
-            Write-Host "Generated signed updater manifest: latest.json (target: $assetName)"
+              $sigContent = (Get-Content -Path $preferredSig.FullName -Raw).Trim()
+              $encodedAssetName = [uri]::EscapeDataString($preferredName)
+              $tagName = "${{ github.ref_name }}"
+              $downloadUrl = "https://github.com/${{ github.repository }}/releases/download/$tagName/$encodedAssetName"
+              $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              $notes = "VJexa $ver release. See CHANGELOG.md for full details."
+
+              $manifest = [ordered]@{
+                version   = $ver
+                notes     = $notes
+                pub_date  = $pubDate
+                platforms = [ordered]@{
+                  "windows-x86_64" = [ordered]@{
+                    signature = $sigContent
+                    url       = $downloadUrl
+                  }
+                }
+              } | ConvertTo-Json -Depth 5
+
+              Set-Content -Path (Join-Path $updaterDir "latest.json") -Value $manifest -Encoding UTF8
+              Set-Content -Path (Join-Path $publishDir "latest.json") -Value $manifest -Encoding UTF8
+              Write-Host "Generated signed updater manifest: latest.json (target: $preferredName)"
+            } else {
+              Write-Host "Auto build ($buildVer): skipping latest.json so stable/tagged auto-updates remain unaffected."
+            }
           }
 
-          Get-ChildItem $out -File | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)"
-          } | Set-Content (Join-Path $out "SHA256SUMS.txt")
+          Write-Host "=== Actions Artifacts ==="
+          Get-ChildItem $rootOut -Recurse -File | Sort-Object FullName | Select-Object FullName, Length
+          Write-Host "=== GitHub Release Assets ==="
+          Get-ChildItem $publishDir -File | Sort-Object Name | Select-Object Name, Length
 
-          Get-ChildItem $out -File | Select-Object Name, Length
-
-      - name: Upload Windows artifacts
+      - name: Upload VJexa Setup installer (.exe)
         uses: actions/upload-artifact@v4
         with:
-          name: VJexa-Windows-x64
-          path: release-artifacts/*
+          name: VJexa-Setup
+          path: release-output/VJexa-Setup/*
           if-no-files-found: error
+
+      - name: Upload VJexa MSI installer (.msi)
+        uses: actions/upload-artifact@v4
+        with:
+          name: VJexa-MSI
+          path: release-output/VJexa-MSI/*
+          if-no-files-found: error
+
+      - name: Upload VJexa Portable executable (.exe)
+        uses: actions/upload-artifact@v4
+        with:
+          name: VJexa-Portable
+          path: release-output/VJexa-Portable/*
+          if-no-files-found: error
+
+      - name: Upload VJexa Updater metadata (latest.json, .sig, SHA256SUMS)
+        uses: actions/upload-artifact@v4
+        with:
+          name: VJexa-Updater
+          path: release-output/VJexa-Updater/*
+          if-no-files-found: error
+
+      - name: Update nightly tag & remove outdated assets
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git tag -f nightly
+          git push origin nightly --force
+
+          $releaseJson = gh release view nightly --repo "${{ github.repository }}" --json assets 2>$null
+          if ($LASTEXITCODE -eq 0 -and $releaseJson) {
+            $parsed = $releaseJson | ConvertFrom-Json
+            foreach ($asset in $parsed.assets) {
+              if ($asset.name) {
+                Write-Host "Removing previous nightly asset: $($asset.name)"
+                gh release delete-asset nightly "$($asset.name)" --repo "${{ github.repository }}" --yes
+              }
+            }
+          }
+
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
+          $body = @"
+          Automatic Windows build from ``main`` (Run **#${{ github.run_number }}**, commit ``$shortSha``).
+
+          - Version label: ``$env:BUILD_LABEL_VER``
+          - Channel: **Nightly Pre-release** (automatically replaced on every push to ``main``)
+          - Stable/tagged releases remain clean under their own version tags (e.g. ``v0.2.1``, ``v1.0.0``).
+          "@
+          Set-Content -Path "nightly-notes.md" -Value $body -Encoding UTF8
+
+      - name: Publish rolling Nightly pre-release on main push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: VJexa ${{ env.BUILD_LABEL_VER }} (Auto Build #${{ github.run_number }})
+          body_path: nightly-notes.md
+          files: release-publish/*
+          prerelease: true
+          make_latest: "false"
 
       - name: Create GitHub Release on version tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release-artifacts/*
+          name: VJexa ${{ github.ref_name }}
+          files: release-publish/*
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') || startsWith(github.ref_name, 'v0.') }}
           body_path: CHANGELOG.md

@@ -67,4 +67,4 @@ Complete every item on a real Windows 10/11 x64 PC before promoting a release be
 ### Stability & Packaging
 - [ ] Run continuous looping playback across 2–4 layers for 60+ minutes; monitor Task Manager RAM/CPU for leaks.
 - [ ] Install and launch from both NSIS (`.exe`) and MSI (`.msi`) installers on a clean Windows user account.
-- [ ] Launch portable `VJexa_<version>_x64_portable.exe` from a standalone folder.
+- [ ] Launch portable `VJexa-<version>-Portable.exe` from a standalone folder.

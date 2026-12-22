@@ -28,8 +28,16 @@ VJexa uses [Semantic Versioning](https://semver.org/):
    - Verify tag matches `package.json` version.
    - Run `npm run lint`, `npm test`, `npm run build`.
    - Run `cargo test` on `windows-latest`.
-   - Build Windows x64 NSIS installer, MSI installer, portable `vjexa.exe`, and `SHA256SUMS.txt`.
-   - Publish a GitHub Release with all artifacts attached (marked prerelease for `0.x`, `-alpha`, `-beta`, `-rc`).
+   - Build and stage clean Windows x64 packages in separate Actions artifacts:
+     - `VJexa-Setup` (`VJexa-<version>-Setup.exe`)
+     - `VJexa-MSI` (`VJexa-<version>.msi`)
+     - `VJexa-Portable` (`VJexa-<version>-Portable.exe`)
+     - `VJexa-Updater` (`latest.json` and `.sig` when signed, plus `SHA256SUMS.txt`)
+   - Publish a GitHub Release with `VJexa-<version>-Setup.exe`, `VJexa-<version>.msi`, `VJexa-<version>-Portable.exe`, `SHA256SUMS.txt`, and `latest.json` when signed (marked prerelease for `0.x`, `-alpha`, `-beta`, `-rc`).
+
+## Automatic Nightly Builds (`main`)
+
+Every push to `main` automatically runs tests, builds Windows x64 packages labeled with the base version and run number (e.g. `VJexa-0.2.0-build.6-Setup.exe`), and updates a single rolling **`nightly`** GitHub Pre-release (replacing the previous build's files so Releases stay clean). Nightly builds do not include `latest.json`, so tagged/stable auto-updates remain unaffected.
 
 ## Runtime Dependency Notes
 

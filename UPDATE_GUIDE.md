@@ -73,8 +73,8 @@ In GitHub → **Settings → Secrets and variables → Actions → New repositor
    ```
 6. **GitHub Actions runs automatically**:
    - Validates version alignment, tag match, remote config schema, types, unit tests, Rust `cargo test`, and frontend build.
-   - Builds Windows x64 **NSIS installer**, **MSI installer**, and **portable `vjexa.exe`**.
-   - When signing secrets exist: signs installers (`.sig`), generates `latest.json` using the official Tauri v2 format (`windows-x86_64`), and publishes all assets + `SHA256SUMS.txt` to the GitHub Release.
+   - Builds Windows x64 **`VJexa-<version>-Setup.exe`** (NSIS), **`VJexa-<version>.msi`** (MSI), and **`VJexa-<version>-Portable.exe`** (portable), uploaded in separate Actions artifacts (`VJexa-Setup`, `VJexa-MSI`, `VJexa-Portable`, and `VJexa-Updater`).
+   - When signing secrets exist: signs installers (`.sig` stored in `VJexa-Updater`), generates `latest.json` pointing to `VJexa-<version>-Setup.exe` with the embedded signature, and publishes the clean installers + `latest.json` + `SHA256SUMS.txt` to the GitHub Release.
    - Pre-1.0 (`v0.*`) and `-alpha`/`-beta`/`-rc` tags are automatically flagged as prereleases.
 
 > **Important:** Verify your GitHub Release `latest` pointer points to the release containing `latest.json` (GitHub's `/releases/latest/download/latest.json` endpoint ignores prereleases, so promote a stable `v1.0.0+` release or test against a non-prerelease tag when validating end-to-end auto-update).

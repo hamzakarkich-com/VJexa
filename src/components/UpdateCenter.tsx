@@ -4,9 +4,9 @@ import {
   Download,
   ExternalLink,
   Info,
+  Megaphone,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
   Wrench,
   X,
 } from 'lucide-react';
@@ -28,26 +28,26 @@ const SEVERITY_META: Record<
 > = {
   info: {
     icon: Info,
-    wrap: 'border-[#2b3d63] bg-[#141c2e] text-[#c8d8f8]',
-    iconColor: 'text-[#60a5fa]',
+    wrap: 'border-vj-primary-border bg-vj-primary-soft text-vj-text',
+    iconColor: 'text-vj-primary',
     label: 'Info',
   },
   feature: {
-    icon: Sparkles,
-    wrap: 'border-[#3a3673] bg-[#1a1833] text-[#dcd9ff]',
-    iconColor: 'text-[#a5a3ff]',
+    icon: Megaphone,
+    wrap: 'border-vj-secondary-border bg-vj-secondary-soft text-vj-text',
+    iconColor: 'text-vj-secondary',
     label: 'New',
   },
   warning: {
     icon: AlertTriangle,
-    wrap: 'border-[#614b1c] bg-[#241d10] text-[#f4dfb0]',
-    iconColor: 'text-[#fbbf24]',
+    wrap: 'border-vj-warning-border bg-vj-warning-soft text-[#f6d9a6]',
+    iconColor: 'text-vj-warning',
     label: 'Warning',
   },
   maintenance: {
     icon: Wrench,
-    wrap: 'border-[#6b2a31] bg-[#291418] text-[#fcc6cc]',
-    iconColor: 'text-[#f87171]',
+    wrap: 'border-vj-danger-border bg-vj-danger-soft text-[#f9c6cb]',
+    iconColor: 'text-vj-danger-text',
     label: 'Maintenance',
   },
 };
@@ -72,19 +72,20 @@ export function AnnouncementBar({ announcements, onDismiss }: AnnouncementBarPro
       <div className="flex min-w-0 items-center gap-2">
         <Icon className={`h-3.5 w-3.5 shrink-0 ${meta.iconColor}`} />
         <span className="truncate">
-          <strong className="font-semibold">{top.title}:</strong> {top.message}
+          <strong className="font-semibold">{top.title}:</strong>{' '}
+          <span className="opacity-90">{top.message}</span>
         </span>
-        <span className="hidden shrink-0 font-mono text-[10px] opacity-70 sm:inline">
-          ({top.date})
+        <span className="hidden shrink-0 font-mono text-[10px] tabular-nums opacity-65 sm:inline">
+          · {top.date}
         </span>
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2.5">
         {safeLink && (
           <a
             href={safeLink}
             target="_blank"
             rel="noopener noreferrer"
-            className="flex items-center gap-1 whitespace-nowrap font-medium underline underline-offset-2 hover:opacity-80"
+            className="flex items-center gap-1 whitespace-nowrap font-medium text-vj-primary-text underline underline-offset-2 transition-opacity hover:opacity-80"
           >
             {top.linkLabel || 'Learn more'}
             <ExternalLink className="h-3 w-3" />
@@ -95,7 +96,7 @@ export function AnnouncementBar({ announcements, onDismiss }: AnnouncementBarPro
             type="button"
             onClick={() => onDismiss(top.id)}
             aria-label={`Dismiss announcement ${top.title}`}
-            className="rounded p-0.5 opacity-75 hover:opacity-100 cursor-pointer"
+            className="rounded p-0.5 opacity-70 transition-opacity hover:opacity-100 cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -136,22 +137,24 @@ export function UpdateNotificationBanner({
       role="alert"
       className={`shrink-0 border-b px-4 py-2 text-[12px] ${
         isCritical
-          ? 'border-[#7a2a33] bg-[#2a1418] text-[#fdd4d8]'
-          : 'border-[#3d3a78] bg-[#191a32] text-[#e6e9f2]'
+          ? 'border-vj-danger-border bg-vj-danger-soft text-[#fbd2d6]'
+          : 'border-vj-primary-border bg-vj-primary-soft text-vj-text'
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           {isCritical ? (
-            <ShieldAlert className="h-4 w-4 shrink-0 text-[#f87171]" />
+            <ShieldAlert className="h-4 w-4 shrink-0 text-vj-danger-text" />
           ) : (
-            <Download className="h-4 w-4 shrink-0 text-[#8380ff]" />
+            <Download className="h-4 w-4 shrink-0 text-vj-primary" />
           )}
           <span className="truncate">
-            <strong>
+            <strong className="font-semibold">
               {isCritical ? 'Critical Update' : 'Update Available'}:
             </strong>{' '}
-            v{updateInfo.currentVersion} → <strong>v{updateInfo.version}</strong>
+            <span className="font-mono tabular-nums">
+              v{updateInfo.currentVersion} → <strong>v{updateInfo.version}</strong>
+            </span>
             {updateInfo.criticalReason ? ` — ${updateInfo.criticalReason}` : ''}
           </span>
         </div>
@@ -160,7 +163,7 @@ export function UpdateNotificationBanner({
           <button
             type="button"
             onClick={onOpenUpdateCenter}
-            className="text-[11px] font-medium underline underline-offset-2 opacity-90 hover:opacity-100 cursor-pointer"
+            className="text-[11px] font-medium text-vj-primary-text underline underline-offset-2 transition-opacity hover:opacity-80 cursor-pointer"
           >
             What&apos;s New
           </button>
@@ -169,10 +172,10 @@ export function UpdateNotificationBanner({
             <button
               type="button"
               onClick={onUpdateNow}
-              className={`rounded px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer ${
+              className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                 isCritical
-                  ? 'bg-[#dc424f] hover:bg-[#e8505d]'
-                  : 'bg-[#6e6bf5] hover:bg-[#8380ff]'
+                  ? 'bg-vj-danger text-white hover:bg-vj-danger-hover'
+                  : 'bg-vj-primary text-vj-on-brand hover:bg-vj-primary-hover'
               }`}
             >
               Update Now
@@ -184,7 +187,7 @@ export function UpdateNotificationBanner({
               href={safeReleaseUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center gap-1 rounded bg-[#6e6bf5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#8380ff]"
+              className="flex items-center gap-1 rounded bg-vj-primary px-2.5 py-1 text-[11px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover"
             >
               Download
               <ExternalLink className="h-3 w-3" />
@@ -195,7 +198,7 @@ export function UpdateNotificationBanner({
             <button
               type="button"
               onClick={onRemindLater}
-              className="rounded border border-white/20 px-2.5 py-1 text-[11px] hover:bg-white/10 cursor-pointer"
+              className="rounded border border-vj-border-strong bg-vj-surface/60 px-2.5 py-1 text-[11px] text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
             >
               Remind Me Later
             </button>
@@ -205,7 +208,7 @@ export function UpdateNotificationBanner({
 
       {isBusy && progress && (
         <div className="mt-2">
-          <div className="mb-1 flex items-center justify-between font-mono text-[10px] opacity-85">
+          <div className="mb-1 flex items-center justify-between font-mono text-[10px] tabular-nums opacity-85">
             <span>
               {progress.stage === 'downloading'
                 ? 'Downloading signed update...'
@@ -219,9 +222,9 @@ export function UpdateNotificationBanner({
               {progress.percent !== null ? ` (${progress.percent}%)` : ''}
             </span>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/40">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/45">
             <div
-              className="h-full rounded-full bg-[#8380ff] transition-all duration-150"
+              className="vj-brand-line h-full rounded-full transition-all duration-150"
               style={{ width: `${progress.percent ?? 35}%` }}
             />
           </div>
@@ -229,7 +232,7 @@ export function UpdateNotificationBanner({
       )}
 
       {status === 'error' && errorMessage && (
-        <div className="mt-1.5 font-mono text-[11px] text-[#fca5a5]">{errorMessage}</div>
+        <div className="mt-1.5 font-mono text-[11px] text-vj-danger-text">{errorMessage}</div>
       )}
     </div>
   );
@@ -276,39 +279,44 @@ export function UpdateCenterTab({
   return (
     <div className="space-y-4">
       {/* Version & Action Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#262b38] bg-[#0e1015] p-3.5">
-        <div>
-          <div className="text-[11px] uppercase tracking-wider text-[#7c8499]">
-            Installed Version
-          </div>
-          <div className="mt-0.5 flex items-center gap-2">
-            <span className="font-mono text-[16px] font-semibold text-[#e6e9f2]">
-              v{updaterStatus?.currentVersion || APP_VERSION}
-            </span>
-            {status === 'up-to-date' && (
-              <span className="flex items-center gap-1 rounded bg-[#14291d] px-2 py-0.5 text-[11px] text-[#4ade80]">
-                <CheckCircle2 className="h-3 w-3" />
-                Up to date
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-vj-border bg-vj-canvas p-4">
+        <div className="flex items-center gap-3">
+          <img
+            src="/assets/logo.png"
+            alt="VJexa"
+            className="h-10 w-10 shrink-0 rounded-md border border-vj-border object-contain"
+          />
+          <div>
+            <div className="text-[11px] font-medium text-vj-text-muted">Installed version</div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[16px] font-semibold tabular-nums text-vj-text">
+                v{updaterStatus?.currentVersion || APP_VERSION}
               </span>
-            )}
-            {status === 'available' && availableUpdate && (
-              <span className="rounded bg-[#222342] px-2 py-0.5 text-[11px] font-medium text-[#a5a3ff]">
-                v{availableUpdate.version} available
-              </span>
-            )}
-            {status === 'disabled-by-policy' && (
-              <span className="rounded bg-[#3a1a1f] px-2 py-0.5 text-[11px] text-[#f87171]">
-                Paused by maintainer
-              </span>
-            )}
-            {status === 'offline' && (
-              <span className="rounded bg-[#2c2512] px-2 py-0.5 text-[11px] text-[#fbbf24]">
-                Offline
-              </span>
-            )}
-          </div>
-          <div className="mt-1 font-mono text-[11px] text-[#7c8499]">
-            Last checked: {lastCheckedText}
+              {status === 'up-to-date' && (
+                <span className="flex items-center gap-1 text-[11px] font-medium text-vj-success-text">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Up to date
+                </span>
+              )}
+              {status === 'available' && availableUpdate && (
+                <span className="font-mono text-[11px] font-medium tabular-nums text-vj-primary-text">
+                  · v{availableUpdate.version} available
+                </span>
+              )}
+              {status === 'disabled-by-policy' && (
+                <span className="text-[11px] font-medium text-vj-danger-text">
+                  · Paused by maintainer
+                </span>
+              )}
+              {status === 'offline' && (
+                <span className="text-[11px] font-medium text-vj-warning-text">
+                  · Offline
+                </span>
+              )}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] tabular-nums text-vj-text-muted">
+              Last checked: {lastCheckedText}
+            </div>
           </div>
         </div>
 
@@ -316,7 +324,7 @@ export function UpdateCenterTab({
           type="button"
           disabled={isChecking || isBusy}
           onClick={onCheckNow}
-          className="flex items-center gap-1.5 rounded-md bg-[#6e6bf5] px-3.5 py-2 text-[12px] font-semibold text-white hover:bg-[#8380ff] disabled:opacity-50 cursor-pointer"
+          className="flex items-center gap-1.5 rounded-md bg-vj-primary px-3.5 py-2 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover disabled:opacity-50 whitespace-nowrap cursor-pointer"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${isChecking ? 'animate-spin' : ''}`} />
           {isChecking ? 'Checking...' : 'Check for Updates'}
@@ -324,13 +332,13 @@ export function UpdateCenterTab({
       </div>
 
       {/* Status & Progress */}
-      <div className="rounded-md border border-[#262b38] bg-[#0e1015] p-3">
-        <div className="text-[12px] text-[#cbd1df]">
+      <div className="rounded-md border border-vj-border bg-vj-canvas p-3">
+        <div className="text-[12px] text-vj-text-secondary">
           {statusMessage || 'Ready to check for updates.'}
         </div>
         {isBusy && progress && (
           <div className="mt-2.5">
-            <div className="mb-1 flex items-center justify-between font-mono text-[11px] text-[#939bb0]">
+            <div className="mb-1 flex items-center justify-between font-mono text-[11px] tabular-nums text-vj-text-muted">
               <span>
                 {progress.stage === 'downloading'
                   ? 'Downloading update package...'
@@ -344,9 +352,9 @@ export function UpdateCenterTab({
                 {progress.percent !== null ? ` (${progress.percent}%)` : ''}
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-[#1c202c]">
+            <div className="h-2 w-full overflow-hidden rounded-full bg-vj-surface-elevated">
               <div
-                className="h-full rounded-full bg-[#6e6bf5] transition-all duration-150"
+                className="vj-brand-line h-full rounded-full transition-all duration-150"
                 style={{ width: `${progress.percent ?? 35}%` }}
               />
             </div>
@@ -359,28 +367,28 @@ export function UpdateCenterTab({
         <div
           className={`rounded-md border p-3.5 ${
             availableUpdate.severity === 'critical'
-              ? 'border-[#7a2a33] bg-[#241418]'
-              : 'border-[#3d3a78] bg-[#17192c]'
+              ? 'border-vj-danger-border bg-vj-danger-soft'
+              : 'border-vj-primary-border bg-vj-primary-soft'
           }`}
         >
           <div className="mb-2 flex items-center justify-between gap-2">
             <div>
-              <div className="text-[13px] font-semibold text-[#e6e9f2]">
+              <div className="text-[13px] font-semibold text-vj-text">
                 What&apos;s New in v{availableUpdate.version}
               </div>
               {availableUpdate.date && (
-                <div className="font-mono text-[10px] text-[#939bb0]">
+                <div className="font-mono text-[10px] tabular-nums text-vj-text-muted">
                   Published {new Date(availableUpdate.date).toLocaleDateString()}
                 </div>
               )}
             </div>
             <span
-              className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+              className={`font-mono text-[11px] font-semibold capitalize ${
                 availableUpdate.severity === 'critical'
-                  ? 'bg-[#dc424f] text-white'
+                  ? 'text-vj-danger-text'
                   : availableUpdate.severity === 'recommended'
-                  ? 'bg-[#6e6bf5] text-white'
-                  : 'bg-[#262b38] text-[#cbd1df]'
+                  ? 'text-vj-primary-text'
+                  : 'text-vj-text-secondary'
               }`}
             >
               {availableUpdate.severity}
@@ -388,12 +396,12 @@ export function UpdateCenterTab({
           </div>
 
           {availableUpdate.criticalReason && (
-            <div className="mb-2 rounded border border-[#dc424f]/40 bg-[#3a1a1f] px-2.5 py-1.5 text-[11px] text-[#fca5a5]">
+            <div className="mb-2 rounded border border-vj-danger-border bg-black/25 px-2.5 py-1.5 text-[11px] text-vj-danger-text">
               {availableUpdate.criticalReason}
             </div>
           )}
 
-          <div className="max-h-[140px] overflow-y-auto whitespace-pre-wrap rounded bg-black/30 p-2.5 text-[12px] leading-relaxed text-[#d7dce8]">
+          <div className="max-h-[140px] overflow-y-auto whitespace-pre-wrap rounded border border-vj-border bg-black/30 p-2.5 text-[12px] leading-relaxed text-vj-text-secondary">
             {availableUpdate.notes}
           </div>
 
@@ -403,10 +411,10 @@ export function UpdateCenterTab({
                 type="button"
                 disabled={isBusy}
                 onClick={onUpdateNow}
-                className={`rounded-md px-3.5 py-1.5 text-[12px] font-semibold text-white disabled:opacity-50 cursor-pointer ${
+                className={`rounded-md px-3.5 py-1.5 text-[12px] font-semibold transition-colors disabled:opacity-50 cursor-pointer ${
                   availableUpdate.severity === 'critical'
-                    ? 'bg-[#dc424f] hover:bg-[#e8505d]'
-                    : 'bg-[#6e6bf5] hover:bg-[#8380ff]'
+                    ? 'bg-vj-danger text-white hover:bg-vj-danger-hover'
+                    : 'bg-vj-primary text-vj-on-brand hover:bg-vj-primary-hover'
                 }`}
               >
                 Update Now
@@ -417,7 +425,7 @@ export function UpdateCenterTab({
                 href={safeReleaseUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex items-center gap-1.5 rounded-md bg-[#6e6bf5] px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-[#8380ff]"
+                className="flex items-center gap-1.5 rounded-md bg-vj-primary px-3.5 py-1.5 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover"
               >
                 Download from GitHub
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -427,7 +435,7 @@ export function UpdateCenterTab({
               <button
                 type="button"
                 onClick={onRemindLater}
-                className="rounded-md border border-[#2d3345] bg-[#1c202c] px-3 py-1.5 text-[12px] text-[#cbd1df] hover:border-[#4b536b] cursor-pointer"
+                className="rounded-md border border-vj-border-strong bg-vj-surface px-3 py-1.5 text-[12px] text-vj-text-secondary transition-colors hover:bg-vj-surface-elevated hover:text-vj-text cursor-pointer"
               >
                 Remind Me Later
               </button>
@@ -437,7 +445,7 @@ export function UpdateCenterTab({
       )}
 
       {/* Automatic Updates Toggle */}
-      <label className="flex items-start gap-2.5 rounded-md border border-[#262b38] bg-[#0e1015] p-3 cursor-pointer">
+      <label className="flex items-start gap-2.5 rounded-md border border-vj-border bg-vj-canvas p-3 transition-colors hover:border-vj-border-strong cursor-pointer">
         <input
           type="checkbox"
           checked={updatePrefs.autoCheckUpdates}
@@ -445,10 +453,10 @@ export function UpdateCenterTab({
           className="vj-check mt-0.5"
         />
         <div>
-          <div className="text-[12px] font-medium text-[#e6e9f2]">
+          <div className="text-[12px] font-medium text-vj-text">
             Automatic update checks
           </div>
-          <div className="text-[11px] text-[#7c8499]">
+          <div className="text-[11px] text-vj-text-muted">
             Checks HTTPS GitHub Releases on startup and every 6 hours. Updates are never installed without your confirmation.
           </div>
         </div>
@@ -457,7 +465,7 @@ export function UpdateCenterTab({
       {/* Active Remote Announcements */}
       {announcements.length > 0 && (
         <div className="space-y-2">
-          <div className="text-[12px] font-medium text-[#cbd1df]">Announcements</div>
+          <div className="text-[12px] font-medium text-vj-text-secondary">Announcements</div>
           {announcements.map((a) => {
             const meta = SEVERITY_META[a.severity] ?? SEVERITY_META.info;
             const Icon = meta.icon;
@@ -472,7 +480,7 @@ export function UpdateCenterTab({
                     <Icon className={`h-3.5 w-3.5 ${meta.iconColor}`} />
                     {a.title}
                   </span>
-                  <span className="font-mono text-[10px] opacity-75">{a.date}</span>
+                  <span className="font-mono text-[10px] tabular-nums opacity-70">{a.date}</span>
                 </div>
                 <p className="text-[11px] leading-relaxed opacity-90">{a.message}</p>
                 {safeLink && (
@@ -480,7 +488,7 @@ export function UpdateCenterTab({
                     href={safeLink}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium underline underline-offset-2"
+                    className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-vj-primary-text underline underline-offset-2 hover:opacity-80"
                   >
                     {a.linkLabel || 'Learn more'}
                     <ExternalLink className="h-3 w-3" />
@@ -493,13 +501,13 @@ export function UpdateCenterTab({
       )}
 
       {/* Security & Data Preservation Notice */}
-      <div className="rounded-md border border-[#262b38] bg-[#0e1015] p-3 text-[11px] leading-relaxed text-[#8e97ad]">
-        <div className="mb-1 font-medium text-[#cbd1df]">Security &amp; data preservation</div>
+      <div className="rounded-md border border-vj-border bg-vj-canvas p-3 text-[11px] leading-relaxed text-vj-text-muted">
+        <div className="mb-1 font-medium text-vj-text-secondary">Security &amp; data preservation</div>
         <p>
           Desktop updates are cryptographically verified against the embedded Tauri minisign public key before installation and downloaded strictly over HTTPS. Your projects, media paths, shortcuts, and preferences remain untouched outside the application binary directory.
         </p>
         {updaterStatus && !updaterStatus.configured && (
-          <p className="mt-1.5 text-[#fbbf24]">
+          <p className="mt-1.5 text-vj-warning-text">
             Status: {updaterStatus.reason}
           </p>
         )}

@@ -102,7 +102,7 @@ export function SettingsDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/78 backdrop-blur-[2px] p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -111,31 +111,39 @@ export function SettingsDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-dialog-title"
-        className="flex max-h-[88vh] w-[620px] max-w-full flex-col rounded-lg border border-[#2d3345] bg-[#151821] shadow-2xl"
+        className="vj-panel-in flex max-h-[88vh] w-[640px] max-w-full flex-col overflow-hidden rounded-lg border border-vj-border-strong bg-vj-surface shadow-2xl"
       >
+        <div className="vj-brand-line h-[2px] w-full shrink-0" />
+
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#262b38] px-5 py-3.5">
-          <div className="flex items-baseline gap-2">
+        <div className="flex items-center justify-between border-b border-vj-border bg-vj-surface-dim px-5 py-3.5">
+          <div className="flex items-center gap-2.5">
+            <img src="/assets/logo.png" alt="VJexa" className="h-5 w-5 rounded-sm object-contain" />
             <h2
               id="settings-dialog-title"
-              className="text-[15px] font-semibold tracking-tight text-[#e6e9f2]"
+              className="text-[15px] font-semibold tracking-tight text-vj-text"
             >
               Settings
             </h2>
-            <span className="font-mono text-[11px] text-[#7c8499]">v{APP_VERSION}</span>
+            <span className="font-mono text-[11px] tabular-nums text-vj-text-muted">
+              · v{APP_VERSION}
+            </span>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close settings"
-            className="rounded-md p-1.5 text-[#939bb0] hover:bg-[#1c202c] hover:text-[#e6e9f2] cursor-pointer"
+            className="rounded-md p-1.5 text-vj-text-muted transition-colors hover:bg-vj-surface-elevated hover:text-vj-text cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Tabs */}
-        <div role="tablist" className="flex gap-1 overflow-x-auto border-b border-[#262b38] bg-[#12141c] px-5 pt-2">
+        <div
+          role="tablist"
+          className="flex gap-1 overflow-x-auto border-b border-vj-border bg-vj-surface-dim px-5 pt-1"
+        >
           {[
             { id: 'output' as const, label: 'Output', icon: Monitor },
             { id: 'shortcuts' as const, label: 'Shortcuts', icon: Keyboard },
@@ -155,13 +163,13 @@ export function SettingsDialog({
                   setTab(item.id);
                   setError(null);
                 }}
-                className={`flex items-center gap-2 border-b-2 px-3.5 py-2 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                className={`flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                   active
-                    ? 'border-[#6e6bf5] text-[#e6e9f2]'
-                    : 'border-transparent text-[#939bb0] hover:text-[#e6e9f2]'
+                    ? 'border-vj-primary text-vj-text'
+                    : 'border-transparent text-vj-text-muted hover:text-vj-text'
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className={`h-3.5 w-3.5 ${active ? 'text-vj-primary' : ''}`} />
                 {item.label}
               </button>
             );
@@ -173,7 +181,7 @@ export function SettingsDialog({
           {tab === 'output' && (
             <div className="space-y-5">
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-[#cbd1df]">
+                <label className="mb-2 block text-[12px] font-medium text-vj-text-secondary">
                   Output resolution preset
                 </label>
                 <div className="grid grid-cols-2 gap-2">
@@ -192,10 +200,10 @@ export function SettingsDialog({
                             height: preset.height,
                           }))
                         }
-                        className={`rounded-md border px-3 py-2 text-left text-[12px] transition-colors cursor-pointer ${
+                        className={`rounded-md border px-3 py-2 text-left text-[12px] tabular-nums transition-colors cursor-pointer ${
                           selected
-                            ? 'border-[#6e6bf5] bg-[#222342] text-[#e6e9f2]'
-                            : 'border-[#262b38] bg-[#1c202c] text-[#cbd1df] hover:border-[#3c4358]'
+                            ? 'border-vj-primary bg-vj-primary-soft text-vj-text font-medium'
+                            : 'border-vj-border bg-vj-canvas text-vj-text-secondary hover:border-vj-border-strong hover:text-vj-text'
                         }`}
                       >
                         {preset.label}
@@ -207,7 +215,7 @@ export function SettingsDialog({
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="settings-width" className="mb-1.5 block text-[12px] text-[#939bb0]">
+                  <label htmlFor="settings-width" className="mb-1.5 block text-[12px] text-vj-text-muted">
                     Custom width (px)
                   </label>
                   <input
@@ -219,11 +227,11 @@ export function SettingsDialog({
                     onChange={(e) =>
                       setDraftSettings((s) => ({ ...s, width: Number(e.target.value) || 1920 }))
                     }
-                    className="w-full rounded-md border border-[#262b38] bg-[#0e1015] px-3 py-1.5 font-mono text-[12px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5]"
+                    className="w-full rounded-md border border-vj-border bg-vj-canvas px-3 py-1.5 font-mono text-[12px] tabular-nums text-vj-text outline-none transition-colors focus:border-vj-primary"
                   />
                 </div>
                 <div>
-                  <label htmlFor="settings-height" className="mb-1.5 block text-[12px] text-[#939bb0]">
+                  <label htmlFor="settings-height" className="mb-1.5 block text-[12px] text-vj-text-muted">
                     Custom height (px)
                   </label>
                   <input
@@ -235,14 +243,14 @@ export function SettingsDialog({
                     onChange={(e) =>
                       setDraftSettings((s) => ({ ...s, height: Number(e.target.value) || 1080 }))
                     }
-                    className="w-full rounded-md border border-[#262b38] bg-[#0e1015] px-3 py-1.5 font-mono text-[12px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5]"
+                    className="w-full rounded-md border border-vj-border bg-vj-canvas px-3 py-1.5 font-mono text-[12px] tabular-nums text-vj-text outline-none transition-colors focus:border-vj-primary"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="settings-fit" className="mb-1.5 block text-[12px] text-[#939bb0]">
+                  <label htmlFor="settings-fit" className="mb-1.5 block text-[12px] text-vj-text-muted">
                     Scaling mode
                   </label>
                   <select
@@ -254,7 +262,7 @@ export function SettingsDialog({
                         fitMode: e.target.value === 'cover' ? 'cover' : 'contain',
                       }))
                     }
-                    className="w-full rounded-md border border-[#262b38] bg-[#0e1015] px-3 py-1.5 text-[12px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5] cursor-pointer"
+                    className="w-full rounded-md border border-vj-border bg-vj-canvas px-3 py-1.5 text-[12px] text-vj-text outline-none transition-colors focus:border-vj-primary cursor-pointer"
                   >
                     <option value="contain">Fit (preserve aspect ratio)</option>
                     <option value="cover">Fill (crop to edge)</option>
@@ -262,7 +270,7 @@ export function SettingsDialog({
                 </div>
 
                 <div>
-                  <label htmlFor="settings-fade" className="mb-1.5 block text-[12px] text-[#939bb0]">
+                  <label htmlFor="settings-fade" className="mb-1.5 block text-[12px] text-vj-text-muted">
                     Default transition
                   </label>
                   <select
@@ -274,7 +282,7 @@ export function SettingsDialog({
                         defaultTransitionMs: Number(e.target.value),
                       }))
                     }
-                    className="w-full rounded-md border border-[#262b38] bg-[#0e1015] px-3 py-1.5 text-[12px] text-[#e6e9f2] outline-none focus:border-[#6e6bf5] cursor-pointer"
+                    className="w-full rounded-md border border-vj-border bg-vj-canvas px-3 py-1.5 text-[12px] text-vj-text outline-none transition-colors focus:border-vj-primary cursor-pointer"
                   >
                     <option value={0}>Cut (0 ms)</option>
                     <option value={250}>Fade 0.25 s</option>
@@ -290,28 +298,28 @@ export function SettingsDialog({
 
           {tab === 'shortcuts' && (
             <div>
-              <p className="mb-3 text-[12px] text-[#939bb0]">
+              <p className="mb-3 text-[12px] text-vj-text-muted">
                 Keys 1–9 are reserved for triggering clips in the active deck. Select any action and press a new key combination.
               </p>
 
               {error && (
                 <div
                   role="alert"
-                  className="mb-3 rounded-md border border-[#dc424f]/60 bg-[#3a1a1f] px-3 py-2 text-[12px] text-[#fca5a5]"
+                  className="mb-3 rounded-md border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[12px] text-vj-danger-text"
                 >
                   {error}
                 </div>
               )}
 
-              <div className="divide-y divide-[#202532] rounded-md border border-[#262b38] bg-[#0e1015]">
+              <div className="divide-y divide-vj-border rounded-md border border-vj-border bg-vj-canvas">
                 {SHORTCUT_NAMES.map((name) => {
                   const isRecording = recording === name;
                   return (
                     <div
                       key={name}
-                      className="flex items-center justify-between gap-3 px-3 py-2"
+                      className="flex items-center justify-between gap-3 px-3 py-2 transition-colors hover:bg-vj-surface/70"
                     >
-                      <span className="text-[12px] text-[#dfe3ee]">{name}</span>
+                      <span className="text-[12px] text-vj-text-secondary">{name}</span>
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
@@ -333,10 +341,10 @@ export function SettingsDialog({
                           onBlur={() => {
                             if (isRecording) setRecording(null);
                           }}
-                          className={`min-w-[126px] rounded border px-2.5 py-1 text-center font-mono text-[11px] cursor-pointer ${
+                          className={`min-w-[126px] rounded border px-2.5 py-1 text-center font-mono text-[11px] transition-colors cursor-pointer ${
                             isRecording
-                              ? 'border-[#6e6bf5] bg-[#222342] text-[#a5a3ff]'
-                              : 'border-[#2d3345] bg-[#151821] text-[#e6e9f2] hover:border-[#4b536b]'
+                              ? 'border-vj-primary bg-vj-primary-soft text-vj-primary-text'
+                              : 'border-vj-border-strong bg-vj-surface text-vj-text hover:border-vj-primary-border'
                           }`}
                         >
                           {isRecording ? 'Press key...' : draftShortcuts[name] || 'Unassigned'}
@@ -348,7 +356,7 @@ export function SettingsDialog({
                               setDraftShortcuts((prev) => ({ ...prev, [name]: '' }))
                             }
                             aria-label={`Clear shortcut for ${name}`}
-                            className="rounded border border-[#262b38] bg-[#151821] px-2 py-1 text-[11px] text-[#939bb0] hover:border-[#4b536b] hover:text-[#e6e9f2] cursor-pointer"
+                            className="rounded border border-vj-border bg-vj-surface px-2 py-1 text-[11px] text-vj-text-muted transition-colors hover:border-vj-border-strong hover:text-vj-text cursor-pointer"
                           >
                             ×
                           </button>
@@ -366,7 +374,7 @@ export function SettingsDialog({
                     setDraftShortcuts({ ...DEFAULT_SHORTCUTS });
                     setError(null);
                   }}
-                  className="rounded-md border border-[#2d3345] bg-[#1c202c] px-3 py-1.5 text-[12px] text-[#cbd1df] hover:border-[#6e6bf5] cursor-pointer"
+                  className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-3 py-1.5 text-[12px] text-vj-text-secondary transition-colors hover:border-vj-primary hover:text-vj-text cursor-pointer"
                 >
                   Restore defaults
                 </button>
@@ -378,10 +386,12 @@ export function SettingsDialog({
             <div className="space-y-4">
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-[12px]">
-                  <label htmlFor="settings-max-layers" className="font-medium text-[#cbd1df]">
+                  <label htmlFor="settings-max-layers" className="font-medium text-vj-text-secondary">
                     Maximum active layers
                   </label>
-                  <span className="font-mono text-[#a5a3ff]">{draftSettings.maxLayers}</span>
+                  <span className="font-mono font-semibold tabular-nums text-vj-primary-text">
+                    {draftSettings.maxLayers}
+                  </span>
                 </div>
                 <input
                   id="settings-max-layers"
@@ -394,13 +404,13 @@ export function SettingsDialog({
                   }
                   className="vj-slider"
                 />
-                <p className="mt-1 text-[11px] text-[#7c8499]">
+                <p className="mt-1 text-[11px] text-vj-text-muted">
                   Lower caps help maintain smooth frame pacing when compositing multiple high-resolution videos simultaneously.
                 </p>
               </div>
 
               <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-[#cbd1df]">
+                <label className="mb-1.5 block text-[12px] font-medium text-vj-text-secondary">
                   Clip grid size
                 </label>
                 <div className="grid grid-cols-3 gap-2">
@@ -409,10 +419,10 @@ export function SettingsDialog({
                       key={size}
                       type="button"
                       onClick={() => setDraftSettings((s) => ({ ...s, gridSize: size }))}
-                      className={`rounded-md border px-3 py-1.5 text-[12px] capitalize cursor-pointer ${
+                      className={`rounded-md border px-3 py-1.5 text-[12px] capitalize transition-colors cursor-pointer ${
                         draftSettings.gridSize === size
-                          ? 'border-[#6e6bf5] bg-[#222342] text-[#e6e9f2]'
-                          : 'border-[#262b38] bg-[#0e1015] text-[#cbd1df] hover:border-[#3c4358]'
+                          ? 'border-vj-primary bg-vj-primary-soft text-vj-text font-medium'
+                          : 'border-vj-border bg-vj-canvas text-vj-text-secondary hover:border-vj-border-strong'
                       }`}
                     >
                       {size}
@@ -421,7 +431,7 @@ export function SettingsDialog({
                 </div>
               </div>
 
-              <label className="flex items-start gap-2.5 rounded-md border border-[#262b38] bg-[#0e1015] p-3 cursor-pointer">
+              <label className="flex items-start gap-2.5 rounded-md border border-vj-border bg-vj-canvas p-3 transition-colors hover:border-vj-border-strong cursor-pointer">
                 <input
                   type="checkbox"
                   checked={draftSettings.confirmDeletes}
@@ -431,16 +441,16 @@ export function SettingsDialog({
                   className="vj-check mt-0.5"
                 />
                 <div>
-                  <div className="text-[12px] font-medium text-[#e6e9f2]">
+                  <div className="text-[12px] font-medium text-vj-text">
                     Confirm before deleting clips or decks
                   </div>
-                  <div className="text-[11px] text-[#7c8499]">
+                  <div className="text-[11px] text-vj-text-muted">
                     Helps prevent accidental removal during live performances.
                   </div>
                 </div>
               </label>
 
-              <label className="flex items-start gap-2.5 rounded-md border border-[#262b38] bg-[#0e1015] p-3 cursor-pointer">
+              <label className="flex items-start gap-2.5 rounded-md border border-vj-border bg-vj-canvas p-3 transition-colors hover:border-vj-border-strong cursor-pointer">
                 <input
                   type="checkbox"
                   checked={draftSettings.autosaveEnabled}
@@ -450,10 +460,10 @@ export function SettingsDialog({
                   className="vj-check mt-0.5"
                 />
                 <div>
-                  <div className="text-[12px] font-medium text-[#e6e9f2]">
+                  <div className="text-[12px] font-medium text-vj-text">
                     Enable autosave &amp; crash recovery
                   </div>
-                  <div className="text-[11px] text-[#7c8499]">
+                  <div className="text-[11px] text-vj-text-muted">
                     Periodically saves show structure locally so unsaved edits can be recovered after an unexpected close.
                   </div>
                 </div>
@@ -492,38 +502,48 @@ export function SettingsDialog({
                 ].map((row) => (
                   <div
                     key={row.label}
-                    className="rounded-md border border-[#262b38] bg-[#0e1015] px-3 py-2"
+                    className="rounded-md border border-vj-border bg-vj-canvas px-3 py-2.5"
                   >
-                    <div className="text-[10px] uppercase tracking-wider text-[#7c8499]">
-                      {row.label}
-                    </div>
-                    <div className="mt-0.5 truncate font-mono text-[11px] text-[#e6e9f2]">
+                    <div className="text-[11px] text-vj-text-muted">{row.label}</div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-vj-text">
                       {row.value}
                     </div>
                   </div>
                 ))}
               </div>
 
-              <div className="rounded-md border border-[#262b38] bg-[#0e1015] p-3">
-                <div className="mb-1.5 text-[12px] font-medium text-[#cbd1df]">
+              <div className="rounded-md border border-vj-border bg-vj-canvas p-3">
+                <div className="mb-1.5 text-[12px] font-medium text-vj-text-secondary">
                   Live render diagnostics
                 </div>
-                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] text-[#a8b0c4]">
-                  <div>Fading: {engineMetrics.fadingLayers}</div>
-                  <div>Last draw: {engineMetrics.lastRenderMs.toFixed(2)} ms</div>
-                  <div>Media errors: {engineMetrics.totalErrors}</div>
+                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums text-vj-text-muted">
+                  <div>
+                    Fading: <span className="text-vj-text">{engineMetrics.fadingLayers}</span>
+                  </div>
+                  <div>
+                    Last draw:{' '}
+                    <span className="text-vj-primary-text">
+                      {engineMetrics.lastRenderMs.toFixed(2)} ms
+                    </span>
+                  </div>
+                  <div>
+                    Media errors:{' '}
+                    <span className={engineMetrics.totalErrors > 0 ? 'text-vj-danger-text' : 'text-vj-text'}>
+                      {engineMetrics.totalErrors}
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              <div className="rounded-md border border-[#3a2f18] bg-[#1e1910] p-3 text-[11px] leading-relaxed text-[#e6cf99]">
-                <div className="mb-1 font-semibold text-[#fbbf24]">
+              <div className="rounded-md border border-vj-secondary-border bg-vj-secondary-soft p-3 text-[11px] leading-relaxed text-[#efd4a6]">
+                <div className="mb-1 font-semibold text-vj-secondary-text">
                   Media Engine Transparency Note
                 </div>
                 <p>
                   VJexa v{APP_VERSION} currently composites video and image layers with the HTML5/WebView2 2D Canvas engine. While it supports multi-layer playback, blend modes, crossfades, and secondary-monitor output, it is not equivalent to a dedicated native libmpv or FFmpeg GPU shader engine for high-bitrate ProRes/HAP/4K live sets.
                 </p>
                 {capabilities && capabilities.notes.length > 0 && (
-                  <ul className="mt-2 list-disc space-y-1 pl-4 text-[#d8c49a]">
+                  <ul className="mt-2 list-disc space-y-1 pl-4 text-[#e0c392]">
                     {capabilities.notes.map((n) => (
                       <li key={n}>{n}</li>
                     ))}
@@ -551,18 +571,18 @@ export function SettingsDialog({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-[#262b38] bg-[#12141c] px-5 py-3">
+        <div className="flex items-center justify-end gap-2 border-t border-vj-border bg-vj-surface-dim px-5 py-3">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md border border-[#2d3345] bg-[#1c202c] px-4 py-1.5 text-[12px] font-medium text-[#dfe3ee] hover:border-[#4b536b] cursor-pointer"
+            className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-4 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:bg-vj-surface-hover cursor-pointer"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={handleSave}
-            className="rounded-md bg-[#6e6bf5] px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-[#8380ff] cursor-pointer"
+            className="rounded-md bg-vj-primary px-4 py-1.5 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover cursor-pointer"
           >
             Save changes
           </button>
