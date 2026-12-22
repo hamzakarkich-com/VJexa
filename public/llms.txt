@@ -1,0 +1,56 @@
+# VJexa
+
+> Free, open-source multi-layer live VJ video and image performance software for Windows, built with Tauri v2, React, and TypeScript.
+
+- Official Website: https://vjexa.pages.dev/
+- Interactive Web Preview: https://vjexa.pages.dev/?app=1
+- Downloads (GitHub Releases): https://github.com/hamzakarkich-com/VJexa/releases
+- Latest Automated Nightly Build: https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly
+- Source Code: https://github.com/hamzakarkich-com/VJexa
+- Creator: Hamza Karkich (https://hamzakarkich.com)
+- Current Version: 0.2.0 (Pre-1.0 development release)
+- Price: Free ($0)
+
+## What is VJexa?
+
+VJexa is a lightweight Windows desktop application for VJs, visual artists, DJs, event crews, and stage performers who need to trigger videos and still images live, layer multiple clips together, mix audio levels, and send clean fullscreen visuals to a secondary monitor or projector.
+
+## Core Features
+
+- **Multi-Layer Live Compositing**: Play up to 8–16 simultaneous video and image layers with independent opacity, visibility, z-order stacking, and blend modes (`Normal`, `Screen`, `Add`, `Multiply`).
+- **Deck-Based Clip Triggering**: Organize visuals into custom decks and folders with search, favorites, grid size presets (`compact`, `normal`, `large`), drag-and-drop ordering, and keyboard triggers (`1`–`9`).
+- **Smooth Transitions & Live Safety**: Configure cut or timed crossfade transitions (`0.5s`, `1s`, `2s`), global master opacity, instant Blackout (`B`), Emergency Stop, Pause All, Resume All, and Stop All.
+- **Per-Layer & Master Audio Mixing**: Control volume and mute per video layer alongside master volume and master mute (`F6`). Secondary output windows stay muted to prevent echo or double audio.
+- **Dual-Monitor Fullscreen Output**: Route borderless fullscreen output to any connected display or projector while keeping the main control interface on the operator screen.
+- **Project Save, Relink & Crash Recovery**: Save and reopen `.json` projects (v2 format with legacy v1 import), keep recent project history, start from built-in show templates, relink moved media files, and restore unsaved sessions via autosave recovery.
+- **Signed Auto-Updates & Announcements**: Integrates Tauri v2's minisign-verified updater with configurable remote notices and release-note overrides without collecting personal data.
+
+## Supported Media Formats
+
+- **Video**: `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.wmv`, `.m4v` (recommended: H.264/AAC MP4 or VP8/VP9 WebM depending on host WebView2 codec support)
+- **Images**: `.jpg`, `.jpeg`, `.png` (alpha transparency supported), `.webp`, `.bmp`, `.gif`
+
+## System Requirements
+
+- **OS**: Windows 10 or Windows 11 (x64)
+- **Runtime**: Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and updated Windows 10)
+- **Optional**: FFmpeg and ffprobe on system `PATH` for faster native thumbnail generation and codec/duration probing
+
+## Download Packages (Windows x64)
+
+- **NSIS Installer (Recommended)**: `VJexa-<version>-Setup.exe`
+- **MSI Installer**: `VJexa-<version>.msi`
+- **Portable Executable**: `VJexa-<version>-Portable.exe`
+
+Download from: https://github.com/hamzakarkich-com/VJexa/releases
+
+## Technical Notes & Transparency
+
+VJexa 0.2.0 is a pre-1.0 development release using WebView2 HTML5 Canvas2D multi-layer compositing with optional FFmpeg/ffprobe metadata helpers. Dedicated native FFmpeg/libmpv GPU decoding is planned for a future release.
+
+## Frequently Asked Questions
+
+- **Is VJexa free to use?** Yes. VJexa is completely free and open source under its GitHub repository.
+- **Which platforms does VJexa support?** The desktop installer targets Windows 10 and Windows 11 (64-bit). A browser-based preview mode is also available at https://vjexa.pages.dev/?app=1.
+- **Does VJexa require FFmpeg?** No. FFmpeg and ffprobe are optional; without them, VJexa automatically falls back to WebView2 metadata probing and thumbnails.
+- **Can I output visuals to a projector or second monitor?** Yes. Open Output Controls, pick your secondary display, and launch borderless fullscreen output while monitoring the preview locally.

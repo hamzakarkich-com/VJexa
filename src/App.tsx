@@ -1579,7 +1579,7 @@ function VJexaStudio() {
 
   return (
     <div
-      className="flex h-screen w-screen flex-col bg-vj-canvas text-vj-text overflow-hidden"
+      className="flex h-screen w-screen flex-col bg-vj-canvas text-vj-text overflow-hidden select-none"
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault();

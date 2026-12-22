@@ -93,10 +93,20 @@
     --vj-brand-gradient: linear-gradient(90deg, #2fc4d9 0%, #f0a43a 100%);
   }
 
+  html {
+    scroll-behavior: smooth;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
   html,
   body,
   #root {
-    height: 100%;
+    min-height: 100%;
     width: 100%;
     margin: 0;
     padding: 0;
@@ -105,7 +115,7 @@
     font-family: var(--font-sans);
     font-size: 13px;
     letter-spacing: 0.005em;
-    overflow: hidden;
+    overflow-x: hidden;
   }
 
   * {

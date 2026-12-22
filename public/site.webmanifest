@@ -1,0 +1,16 @@
+{
+  "name": "VJexa",
+  "short_name": "VJexa",
+  "description": "Free multi-layer live VJ video and image performance software for Windows.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d0f12",
+  "theme_color": "#15171b",
+  "icons": [
+    {
+      "src": "/assets/logo.png",
+      "sizes": "256x256",
+      "type": "image/png"
+    }
+  ]
+}
