@@ -166,13 +166,17 @@ fn get_updater_status(app: AppHandle) -> UpdaterStatusResult {
 }
 
 fn hidden_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         // Prevent console window flicker over live VJ output on Windows
+        let mut cmd = Command::new(program);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
 }
 
 fn classify_extension(path: &Path) -> Option<(&'static str, String)> {
@@ -683,7 +687,7 @@ fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
         {
             if target.exists() {
                 let backup = target.with_file_name(format!(".{}.{}.{}.bak", file_name, pid, seq));
-                replace_with_backup(&tmp, target, &backup, fs::rename)?;
+                replace_with_backup(&tmp, target, &backup, |from, to| fs::rename(from, to))?;
             } else if let Err(retry_err) = fs::rename(&tmp, target) {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("Atomic rename failed: {}", retry_err));
@@ -925,7 +929,8 @@ mod tests {
         fs::write(&target, "old").unwrap();
         fs::write(&tmp, "new").unwrap();
 
-        replace_with_backup(&tmp, &target, &backup, fs::rename).expect("swap should succeed");
+        replace_with_backup(&tmp, &target, &backup, |from, to| fs::rename(from, to))
+            .expect("swap should succeed");
         assert_eq!(fs::read_to_string(&target).unwrap(), "new");
         assert!(!tmp.exists());
         assert!(!backup.exists());
