@@ -298,4 +298,87 @@ describe('PlaybackEngine', () => {
       vi.useRealTimers();
     }
   });
+
+  it('increments seekSeq on explicit seek and caches canvas context without setting ctx.filter when neutral', () => {
+    const layer = engine.triggerClip(makeClip('perf-1', 'video'), 'http://asset.localhost/C%3A%5Cperf.mp4');
+    const initialSeq = engine.getSnapshot().layers?.[0]?.seekSeq ?? 0;
+    engine.seek(layer.id, 3000);
+    expect(engine.getSnapshot().layers?.[0]?.seekSeq).toBe(initialSeq + 1);
+
+    const filterWrites: string[] = [];
+    const fakeCtx = {
+      globalCompositeOperation: 'source-over',
+      globalAlpha: 1,
+      fillStyle: '#000000',
+      get filter() {
+        return 'none';
+      },
+      set filter(v: string) {
+        filterWrites.push(v);
+      },
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+
+    const fakeCanvas = {
+      width: 1920,
+      height: 1080,
+      getContext: vi.fn(() => fakeCtx),
+    } as unknown as HTMLCanvasElement;
+
+    const videoEl = host.querySelector('video')!;
+    Object.defineProperty(videoEl, 'readyState', { configurable: true, get: () => 4 });
+    Object.defineProperty(videoEl, 'videoWidth', { configurable: true, get: () => 1920 });
+    Object.defineProperty(videoEl, 'videoHeight', { configurable: true, get: () => 1080 });
+
+    engine.renderToCanvas(fakeCanvas);
+    engine.renderToCanvas(fakeCanvas);
+    expect(fakeCanvas.getContext).toHaveBeenCalledTimes(1);
+    expect(filterWrites).toHaveLength(0);
+    expect(fakeCtx.drawImage).toHaveBeenCalledTimes(2);
+
+    engine.dispose();
+    host.remove();
+  });
+
+  it('throttles routine position-only clock emits while keeping playback active', () => {
+    vi.useFakeTimers();
+    try {
+      engine.triggerClip(makeClip('clock-1', 'video'), 'http://asset.localhost/C%3A%5Cclock.mp4');
+      const videoEl = host.querySelector('video')!;
+      let currentTime = 0;
+      Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => false });
+      Object.defineProperty(videoEl, 'ended', { configurable: true, get: () => false });
+      Object.defineProperty(videoEl, 'readyState', { configurable: true, get: () => 4 });
+      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => 60 });
+      Object.defineProperty(videoEl, 'currentTime', {
+        configurable: true,
+        get: () => currentTime,
+      });
+
+      let emits = 0;
+      const unsub = engine.subscribe(() => {
+        emits += 1;
+      });
+      engine.startClock();
+
+      // Advance 2 seconds in 250ms ticks while video plays smoothly
+      for (let i = 0; i < 8; i += 1) {
+        currentTime += 0.25;
+        vi.advanceTimersByTime(250);
+      }
+
+      // Expect ~4 throttled UI emits (500ms cadence) instead of 8+ per-tick emits
+      expect(emits).toBeGreaterThanOrEqual(2);
+      expect(emits).toBeLessThanOrEqual(5);
+
+      unsub();
+    } finally {
+      engine.dispose();
+      host.remove();
+      vi.useRealTimers();
+    }
+  });
 });

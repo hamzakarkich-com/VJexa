@@ -10,11 +10,17 @@ interface SceneCanvasProps {
   className?: string;
 }
 
+type VideoWithRVFC = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: () => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
 /**
  * Shared real-time compositor viewport driven by PlaybackEngine.
- * Draws immediately on state changes and runs requestAnimationFrame only
- * while video layers are playing or transitions are actively fading,
- * reducing idle CPU/GPU usage during live standby.
+ * Uses requestVideoFrameCallback when video decoding is the sole motion source
+ * to avoid redrawing identical frames on high-refresh Windows displays, falling
+ * back to requestAnimationFrame during transitions, effects, camera input, or
+ * browsers without rVFC support.
  */
 export function SceneCanvas({
   engine,
@@ -27,7 +33,50 @@ export function SceneCanvas({
 
   useEffect(() => {
     let rafId = 0;
+    let rvfcEntries: Array<{ video: VideoWithRVFC; handle: number }> = [];
     let active = true;
+
+    const cancelPending = () => {
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (rvfcEntries.length > 0) {
+        for (const entry of rvfcEntries) {
+          entry.video.cancelVideoFrameCallback?.(entry.handle);
+        }
+        rvfcEntries = [];
+      }
+    };
+
+    const scheduleNext = () => {
+      if (!active || rafId !== 0 || rvfcEntries.length > 0) return;
+      if (!engine.hasActiveMotion()) return;
+
+      const targets = engine.getVideoFrameSyncTargets();
+      if (
+        targets &&
+        targets.every((v) => typeof (v as VideoWithRVFC).requestVideoFrameCallback === 'function')
+      ) {
+        const nextEntries: Array<{ video: VideoWithRVFC; handle: number }> = [];
+        for (const raw of targets) {
+          const video = raw as VideoWithRVFC;
+          const handle = video.requestVideoFrameCallback!(() => {
+            if (!active) return;
+            cancelPending();
+            renderFrame();
+          });
+          nextEntries.push({ video, handle });
+        }
+        rvfcEntries = nextEntries;
+        return;
+      }
+
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        renderFrame();
+      });
+    };
 
     const renderFrame = () => {
       if (!active) return;
@@ -35,30 +84,28 @@ export function SceneCanvas({
       if (canvas) {
         engine.renderToCanvas(canvas, { fitMode });
       }
-      if (engine.hasActiveMotion()) {
-        rafId = requestAnimationFrame(renderFrame);
-      } else {
-        rafId = 0;
-      }
+      scheduleNext();
     };
 
-    const schedule = () => {
+    const onEngineUpdate = () => {
       if (!active) return;
+      cancelPending();
       if (rafId === 0) {
-        rafId = requestAnimationFrame(renderFrame);
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          renderFrame();
+        });
       }
     };
 
     // Initial paint + subscribe for state changes
     renderFrame();
-    const unsub = engine.subscribe(schedule);
+    const unsub = engine.subscribe(onEngineUpdate);
 
     return () => {
       active = false;
       unsub();
-      if (rafId !== 0) {
-        cancelAnimationFrame(rafId);
-      }
+      cancelPending();
     };
   }, [engine, fitMode, width, height]);
 

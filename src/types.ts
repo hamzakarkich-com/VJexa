@@ -310,6 +310,7 @@ export interface SceneSyncMessage {
     effects?: LayerEffects;
     textConfig?: TextLayerConfig;
     positionMs: number;
+    seekSeq?: number;
   }>;
   blackout?: boolean;
   flashActive?: boolean;

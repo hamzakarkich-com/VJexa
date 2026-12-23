@@ -5,6 +5,7 @@ import {
   buildCanvasFilter,
   clamp,
   drawTextOverlay,
+  hasActiveEffects,
   isCrossOriginHttpUrl,
   normalizeSpeed,
 } from '../lib/media';
@@ -14,16 +15,55 @@ import {
   subscribeSceneSync,
 } from '../lib/tauriBridge';
 
+type VideoWithRVFC = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: () => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
+const DRIFT_SEEK_THRESHOLD_SEC = 1.5;
+const DRIFT_SEEK_COOLDOWN_MS = 3000;
+
+function getDirectVideoLayerId(snapshot: SceneSyncMessage): string | null {
+  if (snapshot.blackout || snapshot.flashActive || (snapshot.audioPulse ?? 0) > 0.01) {
+    return null;
+  }
+  if ((snapshot.masterOpacity ?? 100) < 99.9) {
+    return null;
+  }
+  const visible = (snapshot.layers || []).filter(
+    (l) => l.enabled && l.opacity > 0.001 && l.fadeFactor > 0.001
+  );
+  if (visible.length !== 1) return null;
+  const only = visible[0];
+  if (
+    only.mediaType !== 'video' ||
+    only.fadingOut ||
+    only.fadeFactor < 0.999 ||
+    only.opacity < 99.9 ||
+    only.blendMode !== 'normal' ||
+    hasActiveEffects(only.effects)
+  ) {
+    return null;
+  }
+  return only.id;
+}
+
 /**
  * Independent fullscreen output surface used by Tauri's secondary-monitor
  * native window (?window=output). Receives live layer state from the main
- * VJexa control window and composites all layers edge-to-edge on pure black.
+ * VJexa control window and presents either a zero-copy GPU <video> surface
+ * (single clean video layer) or the full Canvas2D multi-layer compositor.
  */
 export function RemoteOutputWindow() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const elementsRef = useRef<Map<string, HTMLVideoElement | HTMLImageElement>>(new Map());
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const lastSeekSeqRef = useRef<Map<string, number>>(new Map());
+  const lastDriftSeekAtRef = useRef<Map<string, number>>(new Map());
+  const scheduleRenderRef = useRef<() => void>(() => {});
+  const directVideoIdRef = useRef<string | null>(null);
   const stateRef = useRef<SceneSyncMessage>({
     type: 'STATE_SNAPSHOT',
     layers: [],
@@ -37,6 +77,7 @@ export function RemoteOutputWindow() {
     fitMode: 'contain',
   });
   const [dims, setDims] = useState({ w: 1920, h: 1080 });
+  const [directVideoId, setDirectVideoId] = useState<string | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -58,6 +99,8 @@ export function RemoteOutputWindow() {
         controller.abort();
         abortControllersRef.current.delete(id);
       }
+      lastSeekSeqRef.current.delete(id);
+      lastDriftSeekAtRef.current.delete(id);
       const el = elementsRef.current.get(id);
       if (el) {
         elementsRef.current.delete(id);
@@ -67,6 +110,27 @@ export function RemoteOutputWindow() {
           el.load();
         }
         el.remove();
+      }
+    };
+
+    const updateDirectVideoStyles = (nextDirectId: string | null, fitMode?: 'contain' | 'cover') => {
+      const objectFit = fitMode === 'cover' ? 'cover' : 'contain';
+      for (const [id, el] of elementsRef.current.entries()) {
+        if (nextDirectId) {
+          if (id === nextDirectId) {
+            el.style.display = 'block';
+            el.style.width = '100%';
+            el.style.height = '100%';
+            el.style.objectFit = objectFit;
+          } else {
+            el.style.display = 'none';
+          }
+        } else {
+          el.style.display = 'block';
+          el.style.width = '100%';
+          el.style.height = '100%';
+          el.style.objectFit = 'contain';
+        }
       }
     };
 
@@ -87,6 +151,8 @@ export function RemoteOutputWindow() {
         }
       }
 
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
       // Create or update active layers (always muted in secondary window to prevent double audio).
       // Note: 'text' layers are drawn directly on canvas. 'camera' layers are intentionally
       // skipped in the secondary native WebView2 window because MediaStream objects cannot be
@@ -98,6 +164,7 @@ export function RemoteOutputWindow() {
         if (!el) {
           const controller = new AbortController();
           abortControllersRef.current.set(l.id, controller);
+          lastSeekSeqRef.current.set(l.id, l.seekSeq ?? 0);
 
           if (l.mediaType === 'video') {
             const v = document.createElement('video');
@@ -111,7 +178,7 @@ export function RemoteOutputWindow() {
             }
             v.style.width = '100%';
             v.style.height = '100%';
-            v.style.objectFit = 'contain';
+            v.style.objectFit = snapshot.fitMode === 'cover' ? 'cover' : 'contain';
             if (isCrossOriginHttpUrl(l.sourceUrl)) {
               v.crossOrigin = 'anonymous';
             }
@@ -131,16 +198,19 @@ export function RemoteOutputWindow() {
                 }
               }
               if (latest.playing && !latest.ended) v.play().catch(() => {});
+              scheduleRenderRef.current();
             };
             const resumeIfNeeded = () => {
               const latest = (stateRef.current.layers || []).find((x) => x.id === layerId);
               if (latest && latest.playing && !latest.ended && v.paused) {
                 v.play().catch(() => {});
               }
+              scheduleRenderRef.current();
             };
             v.addEventListener('loadedmetadata', startPlayback, { once: true, signal: controller.signal });
             v.addEventListener('loadeddata', resumeIfNeeded, { once: true, signal: controller.signal });
             v.addEventListener('canplay', resumeIfNeeded, { signal: controller.signal });
+            v.addEventListener('seeked', () => scheduleRenderRef.current(), { signal: controller.signal });
             v.src = l.sourceUrl;
             hostRef.current?.appendChild(v);
             el = v;
@@ -150,6 +220,7 @@ export function RemoteOutputWindow() {
               img.crossOrigin = 'anonymous';
             }
             img.alt = l.name;
+            img.addEventListener('load', () => scheduleRenderRef.current(), { signal: controller.signal });
             img.src = l.sourceUrl;
             hostRef.current?.appendChild(img);
             el = img;
@@ -157,7 +228,10 @@ export function RemoteOutputWindow() {
           elementsRef.current.set(l.id, el);
         } else if (el instanceof HTMLVideoElement) {
           el.loop = l.loop;
-          el.playbackRate = normalizeSpeed(l.speed);
+          const nextSpeed = normalizeSpeed(l.speed);
+          if (Math.abs(el.playbackRate - nextSpeed) > 0.001) {
+            el.playbackRate = nextSpeed;
+          }
           if (l.ended && !l.loop) {
             if (!el.paused) el.pause();
             if (el.readyState >= 1 && Number.isFinite(el.duration) && el.duration > 0) {
@@ -172,11 +246,29 @@ export function RemoteOutputWindow() {
             }
             continue;
           }
+          const incomingSeekSeq = l.seekSeq ?? 0;
+          const prevSeekSeq = lastSeekSeqRef.current.get(l.id) ?? 0;
+          const isExplicitSeek = incomingSeekSeq !== prevSeekSeq;
+          if (isExplicitSeek) {
+            lastSeekSeqRef.current.set(l.id, incomingSeekSeq);
+          }
+
           if (el.readyState >= 1) {
-            const drift = Math.abs(el.currentTime - l.positionMs / 1000);
-            if (drift > 0.6) {
+            const targetSec = Math.max(0, l.positionMs / 1000);
+            const drift = Math.abs(el.currentTime - targetSec);
+            const lastDriftSeekAt = lastDriftSeekAtRef.current.get(l.id) ?? 0;
+            // Apply manual user seeks immediately; only correct automatic heartbeat drift
+            // when severely out of sync (>1.5s) and outside the cooldown window so WebView2
+            // never enters a keyframe seek-stutter loop.
+            if (
+              isExplicitSeek ||
+              (drift > DRIFT_SEEK_THRESHOLD_SEC && nowMs - lastDriftSeekAt >= DRIFT_SEEK_COOLDOWN_MS)
+            ) {
               try {
-                el.currentTime = Math.max(0, l.positionMs / 1000);
+                el.currentTime = Number.isFinite(el.duration) && el.duration > 0
+                  ? Math.min(targetSec, Math.max(0, el.duration - 0.05))
+                  : targetSec;
+                lastDriftSeekAtRef.current.set(l.id, nowMs);
               } catch {
                 // ignore seek race
               }
@@ -186,6 +278,12 @@ export function RemoteOutputWindow() {
           if (!l.playing && !el.paused) el.pause();
         }
       }
+
+      const nextDirectId = getDirectVideoLayerId(snapshot);
+      directVideoIdRef.current = nextDirectId;
+      updateDirectVideoStyles(nextDirectId, snapshot.fitMode);
+      setDirectVideoId((prev) => (prev === nextDirectId ? prev : nextDirectId));
+      scheduleRenderRef.current();
     };
 
     const unsub = subscribeSceneSync((msg) => {
@@ -203,22 +301,86 @@ export function RemoteOutputWindow() {
     };
   }, []);
 
+  // Reset cached 2D context only if canvas dimensions change
+  useEffect(() => {
+    ctxRef.current = canvasRef.current?.getContext('2d', { alpha: false }) ?? null;
+    scheduleRenderRef.current();
+  }, [dims.w, dims.h]);
+
   useEffect(() => {
     let rafId = 0;
+    let rvfcEntries: Array<{ video: VideoWithRVFC; handle: number }> = [];
+    let active = true;
+
+    const cancelPending = () => {
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (rvfcEntries.length > 0) {
+        for (const entry of rvfcEntries) {
+          entry.video.cancelVideoFrameCallback?.(entry.handle);
+        }
+        rvfcEntries = [];
+      }
+    };
+
+    const getCanvasMotionState = (snap: SceneSyncMessage) => {
+      if (directVideoIdRef.current || snap.blackout) {
+        return { shouldLoop: false, rvfcTargets: null as HTMLVideoElement[] | null };
+      }
+      if (snap.flashActive || (snap.audioPulse ?? 0) > 0.01) {
+        return { shouldLoop: true, rvfcTargets: null };
+      }
+      const layers = snap.layers || [];
+      let hasPlayingVideo = false;
+      let hasFade = false;
+      const targets: HTMLVideoElement[] = [];
+      for (const l of layers) {
+        if (!l.enabled) continue;
+        if (l.fadingOut || l.fadeFactor < 0.999) {
+          hasFade = true;
+        }
+        if (l.mediaType === 'video' && l.playing && !l.ended) {
+          hasPlayingVideo = true;
+          const el = elementsRef.current.get(l.id);
+          if (el instanceof HTMLVideoElement) {
+            targets.push(el);
+          }
+        }
+      }
+      if (hasFade) return { shouldLoop: true, rvfcTargets: null };
+      if (hasPlayingVideo && targets.length > 0) {
+        return { shouldLoop: true, rvfcTargets: targets };
+      }
+      return { shouldLoop: false, rvfcTargets: null };
+    };
+
     const render = () => {
-      const canvas = canvasRef.current;
-      const ctx = canvas?.getContext('2d', { alpha: false });
+      if (!active) return;
       const snap = stateRef.current;
+
+      // Zero-copy direct <video> fast-path active: skip Canvas2D drawImage copies completely
+      if (directVideoIdRef.current) {
+        return;
+      }
+
+      const canvas = canvasRef.current;
+      let ctx = ctxRef.current;
+      if (canvas && !ctx) {
+        ctx = canvas.getContext('2d', { alpha: false });
+        ctxRef.current = ctx;
+      }
       if (canvas && ctx) {
         const cw = canvas.width;
         const ch = canvas.height;
+        const supportsFilter = 'filter' in ctx;
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
-        if ('filter' in ctx) ctx.filter = 'none';
         ctx.fillStyle = '#000000';
         ctx.fillRect(0, 0, cw, ch);
 
-        if (!snap.blackout) {
+        if (!snap.blackout && (snap.layers?.length ?? 0) > 0) {
           const ordered = [...(snap.layers || [])].sort((a, b) => a.zIndex - b.zIndex);
           const masterOp = clamp(snap.masterOpacity ?? 100, 0, 100) / 100;
           const pulse = clamp(snap.audioPulse ?? 0, 0, 1);
@@ -260,20 +422,17 @@ export function RemoteOutputWindow() {
               mh = el.naturalHeight;
             }
 
-            ctx.save();
-            if (transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut) {
-              ctx.beginPath();
-              ctx.rect(0, 0, cw * rawFade, ch);
-              ctx.clip();
-            }
-            ctx.globalCompositeOperation =
+            const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
+            const compositeOp =
               transitionType === 'additive' && rawFade < 0.999
                 ? 'lighter'
                 : blendModeToCompositeOp(l.blendMode);
-            ctx.globalAlpha = clamp(alpha, 0, 1);
-            if ('filter' in ctx) {
-              ctx.filter = buildCanvasFilter(l.effects, pulse);
-            }
+            const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(l.effects));
+            const filterStr = needsFilter ? buildCanvasFilter(l.effects, pulse) : 'none';
+            const applyFilter = supportsFilter && filterStr !== 'none';
+            const mirror = Boolean(l.effects?.mirror);
+            const clampedAlpha = clamp(alpha, 0, 1);
+
             const baseScale =
               snap.fitMode === 'cover'
                 ? Math.max(cw / mw, ch / mh)
@@ -281,12 +440,38 @@ export function RemoteOutputWindow() {
             const scale = baseScale * (pulse > 0.01 ? 1 + pulse * 0.045 : 1);
             const dw = mw * scale;
             const dh = mh * scale;
-            if (l.effects?.mirror) {
-              ctx.translate(cw, 0);
-              ctx.scale(-1, 1);
+            const dx = (cw - dw) / 2;
+            const dy = (ch - dh) / 2;
+
+            const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999 || applyFilter || mirror;
+            if (needsState) {
+              ctx.save();
+              if (needsWipeClip) {
+                ctx.beginPath();
+                ctx.rect(0, 0, cw * rawFade, ch);
+                ctx.clip();
+              }
+              if (compositeOp !== 'source-over') {
+                ctx.globalCompositeOperation = compositeOp;
+              }
+              if (clampedAlpha < 0.999) {
+                ctx.globalAlpha = clampedAlpha;
+              }
+              if (applyFilter) {
+                ctx.filter = filterStr;
+              }
+              if (mirror) {
+                ctx.translate(cw, 0);
+                ctx.scale(-1, 1);
+              }
+              ctx.drawImage(el, dx, dy, dw, dh);
+              if (applyFilter) {
+                ctx.filter = 'none';
+              }
+              ctx.restore();
+            } else {
+              ctx.drawImage(el, dx, dy, dw, dh);
             }
-            ctx.drawImage(el, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
-            ctx.restore();
           }
 
           if (snap.flashActive) {
@@ -298,28 +483,73 @@ export function RemoteOutputWindow() {
 
           ctx.globalCompositeOperation = 'source-over';
           ctx.globalAlpha = 1;
-          if ('filter' in ctx) ctx.filter = 'none';
         }
       }
-      rafId = requestAnimationFrame(render);
+
+      const { shouldLoop, rvfcTargets } = getCanvasMotionState(snap);
+      if (!shouldLoop) return;
+      if (
+        rvfcTargets &&
+        rvfcTargets.every((v) => typeof (v as VideoWithRVFC).requestVideoFrameCallback === 'function')
+      ) {
+        const nextEntries: Array<{ video: VideoWithRVFC; handle: number }> = [];
+        for (const raw of rvfcTargets) {
+          const video = raw as VideoWithRVFC;
+          const handle = video.requestVideoFrameCallback!(() => {
+            if (!active) return;
+            cancelPending();
+            render();
+          });
+          nextEntries.push({ video, handle });
+        }
+        rvfcEntries = nextEntries;
+        return;
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        render();
+      });
     };
-    rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
+
+    const scheduleRender = () => {
+      if (!active) return;
+      cancelPending();
+      if (directVideoIdRef.current) return;
+      if (rafId === 0) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          render();
+        });
+      }
+    };
+
+    scheduleRenderRef.current = scheduleRender;
+    scheduleRender();
+
+    return () => {
+      active = false;
+      scheduleRenderRef.current = () => {};
+      cancelPending();
+    };
   }, []);
 
   return (
     <div className="group fixed inset-0 flex items-center justify-center bg-black cursor-none overflow-hidden">
       <div
         ref={hostRef}
-        aria-hidden="true"
-        className="pointer-events-none fixed bottom-0 right-0 h-16 w-28 opacity-[0.01] overflow-hidden [transform:translate3d(0,0,0)]"
+        aria-hidden={directVideoId ? undefined : 'true'}
+        className={
+          directVideoId
+            ? 'pointer-events-none fixed inset-0 z-[1] h-full w-full bg-black overflow-hidden [transform:translate3d(0,0,0)]'
+            : 'pointer-events-none fixed bottom-0 right-0 h-16 w-28 opacity-[0.01] overflow-hidden [transform:translate3d(0,0,0)]'
+        }
       />
       <canvas
         ref={canvasRef}
         width={dims.w}
         height={dims.h}
         aria-label="VJexa live fullscreen output"
-        className="h-full w-full bg-black object-contain"
+        className={`h-full w-full bg-black object-contain ${directVideoId ? 'opacity-0' : 'opacity-100'}`}
       />
       <button
         type="button"
@@ -329,7 +559,7 @@ export function RemoteOutputWindow() {
             window.close();
           });
         }}
-        className="fixed right-4 top-4 rounded-md border border-vj-border-strong bg-vj-surface/90 px-3 py-1.5 text-[12px] font-medium text-vj-text opacity-0 transition-opacity group-hover:opacity-100 hover:border-vj-primary hover:text-vj-primary-text cursor-pointer"
+        className="fixed right-4 top-4 z-10 rounded-md border border-vj-border-strong bg-vj-surface/90 px-3 py-1.5 text-[12px] font-medium text-vj-text opacity-0 transition-opacity group-hover:opacity-100 hover:border-vj-primary hover:text-vj-primary-text cursor-pointer"
       >
         Exit Output (Esc)
       </button>

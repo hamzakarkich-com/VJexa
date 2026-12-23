@@ -16,6 +16,7 @@ import {
   captureLiveThumbnail,
   clamp,
   drawTextOverlay,
+  hasActiveEffects,
   isCrossOriginHttpUrl,
   normalizeBlendMode,
   normalizeLayerEffects,
@@ -75,8 +76,12 @@ export class PlaybackEngine {
   private capturedThumbPaths = new Set<string>();
   private tickTimer: number | null = null;
   private lastSyncBroadcastAt = 0;
+  private lastClockEmitAt = 0;
+  private lastClockBroadcastAt = 0;
   private totalErrors = 0;
   private lastRenderMs = 0;
+  private canvasCtxCache = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
+  private layerSeekSeq = new Map<string, number>();
   private videoProgress = new Map<
     string,
     { lastTime: number; lastAdvanceAt: number; recoveryAttempts: number; reportedStall: boolean }
@@ -118,6 +123,31 @@ export class PlaybackEngine {
     );
   }
 
+  /**
+   * Returns active, playing HTMLVideoElement instances when video decoding is the only
+   * source of frame updates (no active fades, flash, audio pulse, or live camera).
+   * Allows SceneCanvas to pace repaints with requestVideoFrameCallback instead of
+   * redrawing duplicate frames on high-refresh (120Hz/144Hz) Windows displays.
+   */
+  public getVideoFrameSyncTargets(): HTMLVideoElement[] | null {
+    if (this.blackout || this.flashActive || this.audioPulse > 0.01 || this.fadeRafs.size > 0) {
+      return null;
+    }
+    if (typeof HTMLVideoElement === 'undefined') return null;
+    const targets: HTMLVideoElement[] = [];
+    for (const layer of this.layers) {
+      if (!layer.enabled) continue;
+      if (layer.mediaType === 'camera') return null;
+      if (layer.mediaType === 'video' && layer.playing) {
+        const el = this.elements.get(layer.id);
+        if (el instanceof HTMLVideoElement) {
+          targets.push(el);
+        }
+      }
+    }
+    return targets.length > 0 ? targets : null;
+  }
+
   public getMetrics(): EngineMetrics {
     let playingVideos = 0;
     let imageLayers = 0;
@@ -140,6 +170,8 @@ export class PlaybackEngine {
     this.tickTimer = window.setInterval(() => {
       if (this.layers.length === 0) return;
       let changed = false;
+      let stateChanged = false;
+      const tickNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       for (const layer of this.layers) {
         if (layer.mediaType !== 'video') continue;
         const el = this.elements.get(layer.id);
@@ -170,6 +202,7 @@ export class PlaybackEngine {
             layer.ended = true;
             layer.positionMs = Math.floor(rawOut * 1000);
             changed = true;
+            stateChanged = true;
             continue;
           }
         }
@@ -267,23 +300,36 @@ export class PlaybackEngine {
         } else {
           this.videoProgress.delete(layer.id);
         }
-        if (
-          Math.abs(posMs - layer.positionMs) > 60 ||
+        const posChanged = Math.abs(posMs - layer.positionMs) > 120;
+        const metaChanged =
           durMs !== layer.durationMs ||
           playing !== layer.playing ||
-          ended !== Boolean(layer.ended)
-        ) {
+          ended !== Boolean(layer.ended);
+        if (posChanged || metaChanged) {
           layer.positionMs = posMs;
           layer.durationMs = durMs;
           layer.playing = playing;
           layer.ended = ended;
           changed = true;
+          if (metaChanged) {
+            stateChanged = true;
+          }
         }
       }
       if (changed) {
-        this.emit();
+        const shouldEmit = stateChanged || tickNowMs - this.lastClockEmitAt >= 500;
+        if (shouldEmit) {
+          this.lastClockEmitAt = tickNowMs;
+          // Broadcast full IPC snapshots immediately on discrete state changes and at a low
+          // heartbeat (~1.5s) for pure timecode progression to avoid flooding Tauri IPC.
+          const shouldBroadcast = stateChanged || tickNowMs - this.lastClockBroadcastAt >= 1500;
+          if (shouldBroadcast) {
+            this.lastClockBroadcastAt = tickNowMs;
+          }
+          this.emit(shouldBroadcast);
+        }
       }
-    }, 180);
+    }, 250);
   }
 
   public stopClock(): void {
@@ -329,6 +375,7 @@ export class PlaybackEngine {
         effects: l.effects ? normalizeLayerEffects(l.effects) : undefined,
         textConfig: l.textConfig ? normalizeTextConfig(l.textConfig) : undefined,
         positionMs: l.positionMs,
+        seekSeq: this.layerSeekSeq.get(l.id) ?? 0,
       })),
     };
   }
@@ -1017,6 +1064,7 @@ export class PlaybackEngine {
       }
     }
     layer.positionMs = clampedMs;
+    this.layerSeekSeq.set(layerId, (this.layerSeekSeq.get(layerId) ?? 0) + 1);
     if (layer.durationMs <= 0 || clampedMs < layer.durationMs - 50) {
       layer.ended = false;
     }
@@ -1085,6 +1133,7 @@ export class PlaybackEngine {
     }
     this.videoProgress.delete(layerId);
     this.reloadingLayerIds.delete(layerId);
+    this.layerSeekSeq.delete(layerId);
     this.layers = this.layers.filter((l) => l.id !== layerId);
   }
 
@@ -1119,7 +1168,11 @@ export class PlaybackEngine {
    * (shared between Preview Monitor and Fullscreen Output canvas).
    */
   public renderToCanvas(canvas: HTMLCanvasElement, options?: Partial<CompositorOptions>): void {
-    const ctx = canvas.getContext('2d', { alpha: false });
+    let ctx = this.canvasCtxCache.get(canvas);
+    if (ctx === undefined) {
+      ctx = canvas.getContext('2d', { alpha: false });
+      this.canvasCtxCache.set(canvas, ctx);
+    }
     if (!ctx) return;
 
     const start = typeof performance !== 'undefined' ? performance.now() : 0;
@@ -1132,7 +1185,7 @@ export class PlaybackEngine {
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, cw, ch);
 
-    if (this.blackout) {
+    if (this.blackout || this.layers.length === 0) {
       this.lastRenderMs = typeof performance !== 'undefined' ? performance.now() - start : 0;
       return;
     }
@@ -1140,6 +1193,7 @@ export class PlaybackEngine {
     const ordered = this.getOrderedLayers();
     const masterOp = clamp(this.masterOpacity, 0, 100) / 100;
     const pulse = this.audioPulse;
+    const supportsFilter = 'filter' in ctx;
 
     for (const layer of ordered) {
       if (!layer.enabled) continue;
@@ -1179,20 +1233,16 @@ export class PlaybackEngine {
         continue;
       }
 
-      ctx.save();
-      if (this.transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut) {
-        ctx.beginPath();
-        ctx.rect(0, 0, cw * rawFade, ch);
-        ctx.clip();
-      }
-      ctx.globalCompositeOperation =
+      const needsWipeClip = this.transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut;
+      const compositeOp =
         this.transitionType === 'additive' && rawFade < 0.999
           ? 'lighter'
           : blendModeToCompositeOp(layer.blendMode);
-      ctx.globalAlpha = clamp(alpha, 0, 1);
-      if ('filter' in ctx) {
-        ctx.filter = buildCanvasFilter(layer.effects, pulse);
-      }
+      const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(layer.effects));
+      const filterStr = needsFilter ? buildCanvasFilter(layer.effects, pulse) : 'none';
+      const applyFilter = supportsFilter && filterStr !== 'none';
+      const mirror = Boolean(layer.effects?.mirror);
+      const clampedAlpha = clamp(alpha, 0, 1);
 
       const baseScale =
         fit === 'cover'
@@ -1201,13 +1251,38 @@ export class PlaybackEngine {
       const scale = baseScale * (pulse > 0.01 ? 1 + pulse * 0.045 : 1);
       const drawW = mediaW * scale;
       const drawH = mediaH * scale;
+      const dx = (cw - drawW) / 2;
+      const dy = (ch - drawH) / 2;
 
-      if (layer.effects?.mirror) {
-        ctx.translate(cw, 0);
-        ctx.scale(-1, 1);
+      const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999 || applyFilter || mirror;
+      if (needsState) {
+        ctx.save();
+        if (needsWipeClip) {
+          ctx.beginPath();
+          ctx.rect(0, 0, cw * rawFade, ch);
+          ctx.clip();
+        }
+        if (compositeOp !== 'source-over') {
+          ctx.globalCompositeOperation = compositeOp;
+        }
+        if (clampedAlpha < 0.999) {
+          ctx.globalAlpha = clampedAlpha;
+        }
+        if (applyFilter) {
+          ctx.filter = filterStr;
+        }
+        if (mirror) {
+          ctx.translate(cw, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(el, dx, dy, drawW, drawH);
+        if (applyFilter) {
+          ctx.filter = 'none';
+        }
+        ctx.restore();
+      } else {
+        ctx.drawImage(el, dx, dy, drawW, drawH);
       }
-      ctx.drawImage(el, (cw - drawW) / 2, (ch - drawH) / 2, drawW, drawH);
-      ctx.restore();
     }
 
     if (this.flashActive) {
@@ -1219,9 +1294,6 @@ export class PlaybackEngine {
 
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
-    if ('filter' in ctx) {
-      ctx.filter = 'none';
-    }
     this.lastRenderMs = typeof performance !== 'undefined' ? performance.now() - start : 0;
   }
 
