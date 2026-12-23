@@ -279,7 +279,7 @@ fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
 }
 
 #[tauri::command]
-fn open_output_window(
+async fn open_output_window(
     app: AppHandle,
     monitor_id: String,
     width: u32,
@@ -299,6 +299,7 @@ fn open_output_window(
 
     // Reuse existing output window cleanly instead of racing destroy/create in WebView2
     if let Some(existing) = app.get_webview_window("output") {
+        let _ = existing.unminimize();
         let _ = existing.set_fullscreen(false);
         if let Some(mon) = target {
             let pos = mon.position();
@@ -308,18 +309,21 @@ fn open_output_window(
         } else {
             let _ = existing.set_size(PhysicalSize::new(width.max(320), height.max(180)));
         }
-        let _ = existing.show();
+        existing
+            .show()
+            .map_err(|e| format!("Failed to show output window: {}", e))?;
         let _ = existing.set_focus();
         if fullscreen {
             let _ = existing.set_fullscreen(true);
         }
+        let _ = existing.set_always_on_top(true);
         return Ok(());
     }
 
     // Use plain "index.html" (no "?window=output" query string, which breaks embedded
     // asset resolution on Windows Tauri v2 and causes a blank white WebView2 window).
-    // Also set pure black native background and show before set_fullscreen so Windows
-    // never renders a blank white or mis-sized hidden window (single or multi-monitor).
+    // Running inside an `async fn` command keeps WebviewWindowBuilder::build() off the
+    // main UI thread, preventing the documented Windows WebView2 deadlock.
     let mut builder = WebviewWindowBuilder::new(
         &app,
         "output",
@@ -349,22 +353,26 @@ fn open_output_window(
 
         let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
         let _ = win.set_size(PhysicalSize::new(size.width, size.height));
-        let _ = win.show();
+        win.show()
+            .map_err(|e| format!("Failed to show output window: {}", e))?;
         let _ = win.set_focus();
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
+        let _ = win.set_always_on_top(true);
         win
     } else {
         let win = builder
             .inner_size(width.max(320) as f64, height.max(180) as f64)
             .build()
             .map_err(|e| format!("Failed to create output window: {}", e))?;
-        let _ = win.show();
+        win.show()
+            .map_err(|e| format!("Failed to show output window: {}", e))?;
         let _ = win.set_focus();
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
+        let _ = win.set_always_on_top(true);
         win
     };
 

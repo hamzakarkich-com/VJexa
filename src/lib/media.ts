@@ -553,6 +553,7 @@ export function probeAndThumbnail(
       video.pause();
       video.removeAttribute('src');
       video.load();
+      video.remove();
       resolve({
         thumbnail,
         durationSec: Number.isFinite(durationSec) ? durationSec : 0,

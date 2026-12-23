@@ -79,8 +79,9 @@ export class PlaybackEngine {
   private lastRenderMs = 0;
   private videoProgress = new Map<
     string,
-    { lastTime: number; lastAdvanceAt: number; recoveryAttempts: number }
+    { lastTime: number; lastAdvanceAt: number; recoveryAttempts: number; reportedStall: boolean }
   >();
+  private reloadingLayerIds = new Set<string>();
 
   public setHostContainer(el: HTMLElement | null): void {
     this.hostContainer = el;
@@ -145,6 +146,9 @@ export class PlaybackEngine {
         if (!el || typeof HTMLVideoElement === 'undefined' || !(el instanceof HTMLVideoElement)) {
           continue;
         }
+        if (this.reloadingLayerIds.has(layer.id)) {
+          continue;
+        }
         // Enforce custom in/out loop points when configured
         const inSec = typeof layer.inPointSec === 'number' && layer.inPointSec >= 0 ? layer.inPointSec : 0;
         const rawOut =
@@ -177,23 +181,88 @@ export class PlaybackEngine {
         const playing = !el.paused && !el.ended;
         const ended = !layer.loop && el.ended;
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        if (playing && el.readyState >= 2 && !this.blackout) {
+        if (playing && (el.readyState >= 2 || el.currentTime > 0.05) && !this.blackout) {
           const tracker = this.videoProgress.get(layer.id);
           if (!tracker) {
             this.videoProgress.set(layer.id, {
               lastTime: el.currentTime,
               lastAdvanceAt: nowMs,
               recoveryAttempts: 0,
+              reportedStall: false,
             });
           } else if (Math.abs(el.currentTime - tracker.lastTime) > 0.02) {
             tracker.lastTime = el.currentTime;
             tracker.lastAdvanceAt = nowMs;
             tracker.recoveryAttempts = 0;
-          } else if (nowMs - tracker.lastAdvanceAt > 1600 && tracker.recoveryAttempts < 3) {
+            tracker.reportedStall = false;
+          } else if (nowMs - tracker.lastAdvanceAt > 1500 && tracker.recoveryAttempts < 3) {
             tracker.lastAdvanceAt = nowMs;
             tracker.recoveryAttempts += 1;
-            el.play?.()?.catch?.(() => {});
+            const resumeAt = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+            const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+            if (tracker.recoveryAttempts === 1) {
+              // Attempt 1: soft resume when paused
+              if (el.paused) {
+                el.play?.()?.catch?.(() => {});
+              }
+            } else if (tracker.recoveryAttempts === 2) {
+              // Attempt 2: micro-seek nudge to break stuck WebView2 Range/MediaFoundation buffers
+              if (el.readyState >= 2) {
+                const nudged = dur > 0 ? Math.min(dur - 0.05, resumeAt + 0.05) : resumeAt;
+                try {
+                  if (nudged > 0) {
+                    el.currentTime = nudged;
+                    tracker.lastTime = nudged;
+                  }
+                } catch {
+                  // ignore seek race
+                }
+              }
+              el.play?.()?.catch?.(() => {});
+            } else if (tracker.recoveryAttempts === 3 && layer.sourceUrl) {
+              // Attempt 3: reload stream and restore exact playback position
+              const targetLayerId = layer.id;
+              const shouldResume = layer.playing && !layer.ended && !this.blackout;
+              this.reloadingLayerIds.add(targetLayerId);
+              const onReady = () => {
+                this.reloadingLayerIds.delete(targetLayerId);
+                const cur = this.layers.find((l) => l.id === targetLayerId);
+                if (!cur) return;
+                try {
+                  if (resumeAt > 0 && Number.isFinite(el.duration) && el.duration > 0) {
+                    el.currentTime = Math.min(resumeAt, Math.max(0, el.duration - 0.05));
+                  }
+                } catch {
+                  // ignore seek race
+                }
+                if (shouldResume && !this.blackout && !cur.ended) {
+                  cur.playing = true;
+                  el.play?.()?.catch?.(() => {});
+                  this.emit();
+                }
+              };
+              const controller = this.abortControllers.get(layer.id);
+              el.addEventListener(
+                'loadedmetadata',
+                onReady,
+                controller ? { once: true, signal: controller.signal } : { once: true }
+              );
+              el.src = layer.sourceUrl;
+              el.load();
+            }
             changed = true;
+          } else if (
+            nowMs - tracker.lastAdvanceAt > 4000 &&
+            tracker.recoveryAttempts >= 3 &&
+            !tracker.reportedStall
+          ) {
+            tracker.reportedStall = true;
+            const sec = Math.floor(Math.max(0, el.currentTime || 0));
+            const mm = Math.floor(sec / 60);
+            const ss = String(sec % 60).padStart(2, '0');
+            this.onErrorCb?.(
+              `Playback stalled at ${mm}:${ss} on "${layer.name}". Try scrubbing forward or converting to H.264 MP4.`
+            );
           }
         } else {
           this.videoProgress.delete(layer.id);
@@ -516,6 +585,10 @@ export class PlaybackEngine {
       durationMs: clip.durationSec > 0 ? Math.floor(clip.durationSec * 1000) : 0,
     };
 
+    // Register layer before attaching media elements or calling play() so synchronous
+    // media events (play, loadedmetadata, error, waiting) always observe the layer state.
+    this.layers.push(layer);
+
     if (typeof document !== 'undefined') {
       const controller = new AbortController();
       this.abortControllers.set(layerId, controller);
@@ -525,6 +598,9 @@ export class PlaybackEngine {
         const video = document.createElement('video');
         video.playsInline = true;
         video.preload = 'auto';
+        if ('disableRemotePlayback' in video) {
+          video.disableRemotePlayback = true;
+        }
         video.style.width = '100%';
         video.style.height = '100%';
         video.style.objectFit = 'contain';
@@ -564,6 +640,7 @@ export class PlaybackEngine {
         video.addEventListener(
           'pause',
           () => {
+            if (this.reloadingLayerIds.has(layerId)) return;
             const cur = this.layers.find((l) => l.id === layerId);
             if (cur) {
               cur.playing = false;
@@ -624,9 +701,26 @@ export class PlaybackEngine {
         );
         video.addEventListener('seeked', emitFrameReady, { signal });
 
+        // Track buffering/stalling events so recovery kicks in promptly on WebView2 asset.localhost
+        const onBuffering = () => {
+          const cur = this.layers.find((l) => l.id === layerId);
+          if (!cur || !cur.playing || cur.ended || this.blackout) return;
+          if (!this.videoProgress.has(layerId)) {
+            this.videoProgress.set(layerId, {
+              lastTime: video.currentTime,
+              lastAdvanceAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+              recoveryAttempts: 0,
+              reportedStall: false,
+            });
+          }
+        };
+        video.addEventListener('waiting', onBuffering, { signal });
+        video.addEventListener('stalled', onBuffering, { signal });
+
         video.addEventListener(
           'error',
           () => {
+            this.reloadingLayerIds.delete(layerId);
             if (!this.elements.has(layerId)) return;
             this.totalErrors += 1;
             const code = video.error?.code;
@@ -698,8 +792,6 @@ export class PlaybackEngine {
         this.elements.set(layerId, img);
       }
     }
-
-    this.layers.push(layer);
 
     if (useFade) {
       const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -992,6 +1084,7 @@ export class PlaybackEngine {
       el.remove();
     }
     this.videoProgress.delete(layerId);
+    this.reloadingLayerIds.delete(layerId);
     this.layers = this.layers.filter((l) => l.id !== layerId);
   }
 

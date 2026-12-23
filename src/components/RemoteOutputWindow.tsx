@@ -106,6 +106,9 @@ export function RemoteOutputWindow() {
             v.loop = l.loop;
             v.playbackRate = normalizeSpeed(l.speed);
             v.preload = 'auto';
+            if ('disableRemotePlayback' in v) {
+              v.disableRemotePlayback = true;
+            }
             v.style.width = '100%';
             v.style.height = '100%';
             v.style.objectFit = 'contain';
@@ -309,7 +312,7 @@ export function RemoteOutputWindow() {
       <div
         ref={hostRef}
         aria-hidden="true"
-        className="pointer-events-none fixed bottom-0 right-0 h-16 w-28 opacity-[0.002] overflow-hidden [transform:translateZ(0)]"
+        className="pointer-events-none fixed bottom-0 right-0 h-16 w-28 opacity-[0.01] overflow-hidden [transform:translate3d(0,0,0)]"
       />
       <canvas
         ref={canvasRef}

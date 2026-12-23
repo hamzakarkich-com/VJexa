@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PlaybackEngine } from '../src/engine/PlaybackEngine';
 import type { Clip } from '../src/types';
 
@@ -203,5 +203,99 @@ describe('PlaybackEngine', () => {
 
     engine.dispose();
     host.remove();
+  });
+
+  it('registers the layer before calling video.play() so synchronous media events see it', () => {
+    const origPlay = HTMLMediaElement.prototype.play;
+    let layersDuringPlay = -1;
+    HTMLMediaElement.prototype.play = function () {
+      layersDuringPlay = engine.getLayers().length;
+      return Promise.resolve();
+    };
+    try {
+      const layer = engine.triggerClip(makeClip('sync-order', 'video'), 'http://asset.localhost/C%3A%5Cclip.mp4');
+      expect(layersDuringPlay).toBe(1);
+      expect(engine.getLayers()[0].id).toBe(layer.id);
+    } finally {
+      HTMLMediaElement.prototype.play = origPlay;
+      engine.dispose();
+      host.remove();
+    }
+  });
+
+  it('does not reload during initial buffering and preserves playing state during stall recovery reload', () => {
+    vi.useFakeTimers();
+    try {
+      engine.triggerClip(makeClip('stall-test', 'video'), 'http://asset.localhost/C%3A%5Ccountdown.mp4');
+      const videoEl = host.querySelector('video')!;
+      expect(videoEl).not.toBeNull();
+
+      let paused = false;
+      let readyState = 1;
+      let currentTime = 0;
+      let loadCalls = 0;
+      const playSpy = vi.fn(() => {
+        paused = false;
+        return Promise.resolve();
+      });
+      const loadSpy = vi.fn(() => {
+        loadCalls += 1;
+        paused = true;
+        // Simulate browser/WebView2 firing pause synchronously during el.load()
+        videoEl.dispatchEvent(new Event('pause'));
+      });
+
+      Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => paused });
+      Object.defineProperty(videoEl, 'ended', { configurable: true, get: () => false });
+      Object.defineProperty(videoEl, 'readyState', { configurable: true, get: () => readyState });
+      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => 52 });
+      Object.defineProperty(videoEl, 'currentTime', {
+        configurable: true,
+        get: () => currentTime,
+        set: (v: number) => {
+          currentTime = v;
+        },
+      });
+      videoEl.play = playSpy;
+      videoEl.load = loadSpy;
+
+      engine.startClock();
+
+      // Initial buffering (readyState === 1, currentTime === 0) must not trigger reload or seek nudge
+      vi.advanceTimersByTime(6000);
+      expect(loadCalls).toBe(0);
+      expect(currentTime).toBe(0);
+
+      // Once decoded frame exists and time freezes at 12s, 3-stage recovery runs
+      readyState = 4;
+      currentTime = 12;
+      vi.advanceTimersByTime(200); // seed tracker
+      vi.advanceTimersByTime(1800); // attempt 1: soft resume check
+      expect(loadCalls).toBe(0);
+
+      vi.advanceTimersByTime(1800); // attempt 2: micro-seek nudge
+      expect(loadCalls).toBe(0);
+      expect(currentTime).toBeGreaterThan(12);
+
+      // Freeze at the nudged position so attempt 3 triggers reload
+      const stuckAt = currentTime;
+      vi.advanceTimersByTime(1800); // attempt 3: el.load() with transient pause event
+      expect(loadCalls).toBe(1);
+      expect(engine.getLayers()[0].playing).toBe(true);
+
+      // Clock ticks while waiting for loadedmetadata must keep playing=true
+      vi.advanceTimersByTime(400);
+      expect(engine.getLayers()[0].playing).toBe(true);
+
+      // Once metadata loads, position is restored and playback resumes
+      videoEl.dispatchEvent(new Event('loadedmetadata'));
+      expect(currentTime).toBeCloseTo(stuckAt, 1);
+      expect(engine.getLayers()[0].playing).toBe(true);
+      expect(playSpy).toHaveBeenCalled();
+    } finally {
+      engine.dispose();
+      host.remove();
+      vi.useRealTimers();
+    }
   });
 });

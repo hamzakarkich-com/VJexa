@@ -1719,6 +1719,12 @@ function VJexaStudio() {
           setNativeOutputActive(true);
           setOutputOpen(true);
           engine.pushSyncSnapshot();
+          window.setTimeout(() => {
+            if (nativeOutputActiveRef.current) engine.pushSyncSnapshot();
+          }, 250);
+          window.setTimeout(() => {
+            if (nativeOutputActiveRef.current) engine.pushSyncSnapshot();
+          }, 750);
           const hasCamera = engine.getLayers().some((l) => l.mediaType === 'camera' && l.enabled);
           if (hasCamera) {
             showStatus(
@@ -2252,7 +2258,7 @@ function VJexaStudio() {
       <div
         ref={hiddenHostRef}
         aria-hidden="true"
-        className="pointer-events-none fixed bottom-0 right-0 h-16 w-28 overflow-hidden opacity-[0.002] [transform:translateZ(0)]"
+        className="pointer-events-none fixed bottom-0 right-0 h-16 w-28 overflow-hidden opacity-[0.01] [transform:translate3d(0,0,0)]"
       />
 
       {/* File inputs (web fallback / relinking) */}

@@ -6,9 +6,17 @@
   "permissions": [
     "core:default",
     "core:event:default",
+    "core:event:allow-emit",
+    "core:event:allow-listen",
     "core:window:default",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-unminimize",
+    "core:window:allow-set-position",
+    "core:window:allow-set-size",
     "core:window:allow-set-fullscreen",
     "core:window:allow-close",
+    "core:window:allow-destroy",
     "dialog:default",
     "fs:default"
   ]

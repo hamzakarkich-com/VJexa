@@ -2,7 +2,7 @@
 name = "vjexa"
 version = "0.2.1"
 description = "VJexa — Multi-Layer Live VJ Desktop Application (Pre-1.0 Development Release)"
-authors = ["Hamza. (hamzakarkich.com)"]
+authors = ["VJexa powered by Hamza."]
 edition = "2021"
 
 [lib]
