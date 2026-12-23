@@ -261,19 +261,24 @@ fn open_output_window(
             let _ = existing.set_fullscreen(true);
         }
         let _ = existing.show();
+        let _ = existing.set_focus();
         return Ok(());
     }
 
+    // Use plain "index.html" (no "?window=output" query string, which breaks embedded
+    // asset resolution on Windows Tauri v2 and causes a blank white WebView2 window).
     let mut builder = WebviewWindowBuilder::new(
         &app,
         "output",
-        WebviewUrl::App("index.html?window=output".into()),
+        WebviewUrl::App("index.html".into()),
     )
+    .initialization_script("window.__VJEXA_WINDOW__ = 'output';")
     .title("VJexa Output")
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .resizable(false);
+    .resizable(false)
+    .visible(false);
 
     let app_handle = app.clone();
     let win = if let Some(mon) = target {
@@ -293,6 +298,8 @@ fn open_output_window(
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
+        let _ = win.show();
+        let _ = win.set_focus();
         win
     } else {
         let win = builder
@@ -302,6 +309,8 @@ fn open_output_window(
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
+        let _ = win.show();
+        let _ = win.set_focus();
         win
     };
 

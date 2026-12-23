@@ -41,6 +41,24 @@ export function isTauriRuntime(): boolean {
   return getTauriInternals() !== null;
 }
 
+export function isOutputWindow(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as {
+    __VJEXA_WINDOW__?: string;
+    __TAURI_INTERNALS__?: {
+      metadata?: {
+        currentWindow?: { label?: string };
+      };
+    };
+  };
+  if (w.__VJEXA_WINDOW__ === 'output') return true;
+  if (w.__TAURI_INTERNALS__?.metadata?.currentWindow?.label === 'output') return true;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('window') === 'output') return true;
+  if (window.location.hash.includes('window=output')) return true;
+  return false;
+}
+
 export function resolveLocalMediaUrl(path: string): string {
   const internals = getTauriInternals();
   if (internals?.convertFileSrc && path && !/^(blob:|data:|https?:|asset:)/i.test(path)) {

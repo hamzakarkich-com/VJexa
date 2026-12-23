@@ -1,9 +1,14 @@
 import { lazy, StrictMode, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
-import { isTauriRuntime } from './lib/tauriBridge';
+import { isOutputWindow, isTauriRuntime } from './lib/tauriBridge';
 
 const App = lazy(() => import('./App.tsx'));
+const RemoteOutputWindow = lazy(() =>
+  import('./components/RemoteOutputWindow').then((module) => ({
+    default: module.RemoteOutputWindow,
+  }))
+);
 const LandingPage = lazy(() =>
   import('./components/LandingPage').then((module) => ({ default: module.LandingPage }))
 );
@@ -12,7 +17,7 @@ function shouldOpenStudio(): boolean {
   if (isTauriRuntime()) return true;
   if (typeof window === 'undefined') return false;
   const params = new URLSearchParams(window.location.search);
-  return params.get('window') === 'output' || params.get('app') === '1';
+  return params.get('app') === '1';
 }
 
 function ViewFallback() {
@@ -31,6 +36,7 @@ function ViewFallback() {
 }
 
 function Root() {
+  const [outputMode] = useState<boolean>(isOutputWindow);
   const [studioMode, setStudioMode] = useState<boolean>(shouldOpenStudio);
 
   useEffect(() => {
@@ -40,6 +46,14 @@ function Root() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  if (outputMode) {
+    return (
+      <Suspense fallback={<div className="fixed inset-0 bg-black" />}>
+        <RemoteOutputWindow />
+      </Suspense>
+    );
+  }
 
   const launchStudio = () => {
     if (typeof window !== 'undefined') {

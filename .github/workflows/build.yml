@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -64,6 +65,7 @@ jobs:
         with:
           name: VJexa-Web
           path: dist
+          retention-days: 3
           if-no-files-found: error
 
   windows-tauri:
@@ -241,6 +243,7 @@ jobs:
         with:
           name: VJexa-Setup
           path: release-output/VJexa-Setup/*
+          retention-days: 3
           if-no-files-found: error
 
       - name: Upload VJexa MSI installer (.msi)
@@ -248,6 +251,7 @@ jobs:
         with:
           name: VJexa-MSI
           path: release-output/VJexa-MSI/*
+          retention-days: 3
           if-no-files-found: error
 
       - name: Upload VJexa Portable executable (.exe)
@@ -255,6 +259,7 @@ jobs:
         with:
           name: VJexa-Portable
           path: release-output/VJexa-Portable/*
+          retention-days: 3
           if-no-files-found: error
 
       - name: Upload VJexa Updater metadata (latest.json, .sig, SHA256SUMS)
@@ -262,6 +267,7 @@ jobs:
         with:
           name: VJexa-Updater
           path: release-output/VJexa-Updater/*
+          retention-days: 3
           if-no-files-found: error
 
       - name: Update nightly tag & remove outdated assets
@@ -324,3 +330,28 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') || startsWith(github.ref_name, 'v0.') }}
           body_path: CHANGELOG.md
+
+  cleanup-old-runs:
+    name: Cleanup Old Workflow Runs
+    needs: [verify-web, windows-tauri]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep only the 3 most recent completed runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          KEEP: "3"
+        run: |
+          OLD_IDS=$(gh run list --repo "$REPO" --workflow "build.yml" --limit 100 \
+            --json databaseId,status \
+            --jq "[.[] | select(.status == \"completed\" and (.databaseId | tostring) != \"$CURRENT_RUN_ID\")] | .[$KEEP:][].databaseId")
+          if [ -z "$OLD_IDS" ]; then
+            echo "No old completed runs to remove."
+            exit 0
+          fi
+          for id in $OLD_IDS; do
+            echo "Deleting old workflow run: $id"
+            gh run delete "$id" --repo "$REPO" || echo "::warning::Could not delete run $id"
+          done

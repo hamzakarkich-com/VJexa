@@ -112,6 +112,7 @@ import {
   saveShortcuts,
 } from './lib/shortcuts';
 import {
+  isOutputWindow,
   isTauriRuntime,
   nativeCheckFilesExist,
   nativeCloseOutputWindow,
@@ -3979,12 +3980,9 @@ function VJexaStudio() {
 }
 
 export function App() {
-  const isOutputWindow = useMemo(
-    () => new URLSearchParams(window.location.search).get('window') === 'output',
-    []
-  );
+  const outputMode = useMemo(() => isOutputWindow(), []);
 
-  if (isOutputWindow) {
+  if (outputMode) {
     return <RemoteOutputWindow />;
   }
 
