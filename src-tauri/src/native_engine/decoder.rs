@@ -6,6 +6,7 @@
 //! pause/resume, and automatic D3D11VA -> software fallback.
 
 use super::queue::{AvSyncClock, DecodedFrame, DecodedFrameQueue, PixelFormat, QueueMetrics};
+use super::runtime::discover_runtime_tools;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -217,9 +218,11 @@ fn safe_media_arg(file_path: &str) -> String {
     }
 }
 
-/// Probes host `ffmpeg` without blocking the UI thread or flashing a console window.
+/// Probes host or bundled `ffmpeg` without blocking the UI thread or flashing a console window.
 pub fn probe_ffmpeg_hwaccels() -> FfmpegHwProbe {
-    match hidden_cmd("ffmpeg")
+    let tools = discover_runtime_tools();
+    let program = tools.ffmpeg.program_or_default("ffmpeg");
+    match hidden_cmd(program)
         .args(["-hide_banner", "-hwaccels"])
         .output()
     {
@@ -308,7 +311,9 @@ pub fn parse_ffprobe_video_json(raw_json: &str) -> Result<ProbedVideoStream, Dec
 pub fn probe_video_stream(file_path: &str) -> Result<ProbedVideoStream, DecoderError> {
     let validated = validate_media_path(file_path)?;
     let safe_arg = safe_media_arg(&validated);
-    let output = hidden_cmd("ffprobe")
+    let tools = discover_runtime_tools();
+    let program = tools.ffprobe.program_or_default("ffprobe");
+    let output = hidden_cmd(program)
         .args([
             "-v",
             "error",
@@ -408,7 +413,9 @@ fn spawn_ffmpeg_pipe(
     seek_ms: u64,
 ) -> Result<Child, DecoderError> {
     let args = build_ffmpeg_decode_args(path, backend, format, seek_ms);
-    hidden_cmd("ffmpeg")
+    let tools = discover_runtime_tools();
+    let program = tools.ffmpeg.program_or_default("ffmpeg");
+    hidden_cmd(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

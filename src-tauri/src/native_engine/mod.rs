@@ -5,15 +5,20 @@
 //! queues, dedicated decoder worker management, and Direct3D 11 shader/renderer
 //! seams behind the `VJEXA_MEDIA_ENGINE` environment variable.
 
+pub mod compositor;
 pub mod d3d11_renderer;
 pub mod decoder;
 pub mod queue;
+pub mod runtime;
 
+use compositor::{CompositorSurface, GpuTexturePool};
 use d3d11_renderer::{is_native_d3d11_active, FramePacingConfig};
 use decoder::{
     probe_ffmpeg_hwaccels, DecoderCommand, DecoderStatus, DecoderWorker, FfmpegHwProbe,
 };
+use runtime::{discover_runtime_tools, RuntimeToolPaths};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 /// Environment variable selecting the internal backend preference.
@@ -138,6 +143,8 @@ struct ManagerInner {
     config: NativeEngineConfig,
     ffmpeg_probe: FfmpegHwProbe,
     decoder: Option<DecoderWorker>,
+    texture_pool: GpuTexturePool,
+    output_surface: CompositorSurface,
 }
 
 /// Tauri-managed owner of the isolated native media engine state.
@@ -150,12 +157,42 @@ impl NativeEngineManager {
         let env_val = std::env::var(MEDIA_ENGINE_ENV).ok();
         let mut config = NativeEngineConfig::default();
         config.preferred_backend = parse_backend_flag(env_val.as_deref());
+        let max_vram = if config.gpu_class.is_integrated() {
+            128 * 1024 * 1024
+        } else {
+            512 * 1024 * 1024
+        };
         Self {
             inner: Mutex::new(ManagerInner {
                 config,
                 ffmpeg_probe: FfmpegHwProbe::default(),
                 decoder: None,
+                texture_pool: GpuTexturePool::new(max_vram),
+                output_surface: CompositorSurface::new("output", 1920, 1080, 1.0, false),
             }),
+        }
+    }
+
+    pub fn runtime_tools(&self) -> RuntimeToolPaths {
+        discover_runtime_tools()
+    }
+
+    /// Keeps surface dimensions and GPU texture pool metadata aligned with EngineSnapshot
+    /// without interrupting active playback or introducing a duplicate controller.
+    pub fn sync_snapshot_state(&self, snap: &crate::playback::EngineSnapshot) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let dpi = guard.output_surface.dpi_scale;
+            guard
+                .output_surface
+                .update_geometry(snap.output_width, snap.output_height, dpi);
+            guard.output_surface.cover_mode = snap.fit_mode == "cover";
+            let active_ids: HashSet<String> = snap
+                .layers
+                .iter()
+                .filter(|l| l.enabled)
+                .map(|l| l.id.clone())
+                .collect();
+            guard.texture_pool.retain_layers(&active_ids);
         }
     }
 
@@ -311,6 +348,7 @@ impl NativeEngineManager {
         if let Some(mut worker) = guard.decoder.take() {
             worker.shutdown();
         }
+        guard.texture_pool.clear();
         Ok(())
     }
 }

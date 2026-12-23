@@ -774,9 +774,11 @@ fn load_preferences(app: AppHandle) -> Result<Option<String>, String> {
 fn sync_engine_snapshot(
     app: AppHandle,
     state: tauri::State<'_, PlaybackState>,
+    native: tauri::State<'_, NativeEngineManager>,
     snapshot: EngineSnapshot,
 ) -> Result<(), String> {
     let sanitized = snapshot.sanitized();
+    native.sync_snapshot_state(&sanitized);
     {
         let mut guard = state.0.lock().map_err(|_| "State lock poisoned")?;
         *guard = sanitized.clone();
@@ -840,6 +842,13 @@ fn native_engine_decoder_status(
     state.decoder_status()
 }
 
+#[tauri::command]
+fn native_engine_runtime_info(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> native_engine::runtime::RuntimeToolPaths {
+    state.runtime_tools()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -880,6 +889,7 @@ pub fn run() {
             native_engine_open,
             native_engine_control,
             native_engine_decoder_status,
+            native_engine_runtime_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");

@@ -319,6 +319,98 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 }
 "#;
 
+/// Maps VJexa blend modes to HLSL constant buffer shader mode indices.
+pub fn blend_mode_shader_id(mode: &str) -> u32 {
+    match mode {
+        "screen" => 1,
+        "add" | "lighter" => 2,
+        "multiply" => 3,
+        _ => 0,
+    }
+}
+
+/// Swapchain surface geometry and VSync state prepared for D3D11 ResizeBuffers.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SwapchainState {
+    pub width: u32,
+    pub height: u32,
+    pub dpi_scale: f32,
+    pub pacing: FramePacingConfig,
+    pub buffer_count: u32,
+    pub pending_resize: bool,
+}
+
+impl SwapchainState {
+    pub fn new(width: u32, height: u32, dpi_scale: f32, pacing: FramePacingConfig) -> Self {
+        Self {
+            width: width.clamp(320, 7680),
+            height: height.clamp(180, 4320),
+            dpi_scale: if dpi_scale.is_finite() {
+                dpi_scale.clamp(0.5, 4.0)
+            } else {
+                1.0
+            },
+            pacing,
+            buffer_count: 2,
+            pending_resize: false,
+        }
+    }
+
+    pub fn request_resize(&mut self, width: u32, height: u32, dpi_scale: f32) -> bool {
+        let next_w = width.clamp(320, 7680);
+        let next_h = height.clamp(180, 4320);
+        let next_dpi = if dpi_scale.is_finite() {
+            dpi_scale.clamp(0.5, 4.0)
+        } else {
+            self.dpi_scale
+        };
+        if next_w == self.width
+            && next_h == self.height
+            && (next_dpi - self.dpi_scale).abs() <= 0.01
+        {
+            return false;
+        }
+        self.width = next_w;
+        self.height = next_h;
+        self.dpi_scale = next_dpi;
+        self.pending_resize = true;
+        true
+    }
+
+    pub fn complete_resize(&mut self) {
+        self.pending_resize = false;
+    }
+}
+
+/// Pixel shader compositing a layer texture over the destination render target
+/// with VJexa blend modes (0 = normal, 1 = screen, 2 = add, 3 = multiply).
+pub const BLEND_COMPOSITE_PS_HLSL: &str = r#"
+Texture2D<float4> tex_dst : register(t0);
+Texture2D<float4> tex_src : register(t1);
+SamplerState      samp    : register(s0);
+
+cbuffer BlendParams : register(b0) {
+    uint  blend_mode;
+    float opacity;
+    float2 _pad;
+};
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+    float4 d = tex_dst.Sample(samp, uv);
+    float4 s = tex_src.Sample(samp, uv);
+    float a = saturate(s.a * opacity);
+    float3 blended = s.rgb;
+    if (blend_mode == 1) {
+        blended = 1.0 - (1.0 - d.rgb) * (1.0 - s.rgb);
+    } else if (blend_mode == 2) {
+        blended = saturate(d.rgb + s.rgb);
+    } else if (blend_mode == 3) {
+        blended = d.rgb * s.rgb;
+    }
+    return float4(lerp(d.rgb, blended, a), saturate(d.a + a * (1.0 - d.a)));
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +545,26 @@ mod tests {
         assert!(passes[0].use_nv12_shader);
         assert_eq!(passes[1].layer_id, "top");
         assert!((passes[1].viewport.width - 1920.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn swapchain_state_and_blend_shader_ids_behave_correctly() {
+        let mut sc = SwapchainState::new(
+            1920,
+            1080,
+            1.0,
+            FramePacingConfig::balanced_for_integrated_gpu(60),
+        );
+        assert!(!sc.request_resize(1920, 1080, 1.0));
+        assert!(sc.request_resize(2560, 1440, 1.25));
+        assert!(sc.pending_resize);
+        sc.complete_resize();
+        assert!(!sc.pending_resize);
+
+        assert_eq!(blend_mode_shader_id("normal"), 0);
+        assert_eq!(blend_mode_shader_id("screen"), 1);
+        assert_eq!(blend_mode_shader_id("add"), 2);
+        assert_eq!(blend_mode_shader_id("multiply"), 3);
+        assert!(BLEND_COMPOSITE_PS_HLSL.contains("BlendParams"));
     }
 }
