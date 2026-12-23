@@ -1,6 +1,10 @@
+#[allow(dead_code)]
+mod native_engine;
 mod playback;
 
 use base64::Engine as _;
+use native_engine::decoder::{DecoderCommand, DecoderStatus};
+use native_engine::{EngineBackend, NativeEngineManager, NativeEngineStatus};
 use playback::{EngineSnapshot, PlaybackState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -781,10 +785,66 @@ fn sync_engine_snapshot(
     Ok(())
 }
 
+#[tauri::command]
+async fn get_native_engine_status(
+    state: tauri::State<'_, NativeEngineManager>,
+    refresh_probe: Option<bool>,
+) -> Result<NativeEngineStatus, String> {
+    if refresh_probe.unwrap_or(false) {
+        let probe = tauri::async_runtime::spawn_blocking(
+            native_engine::decoder::probe_ffmpeg_hwaccels,
+        )
+        .await
+        .map_err(|e| format!("Native engine probe task failed: {}", e))?;
+        state.set_ffmpeg_probe(probe)?;
+    }
+    state.status(false)
+}
+
+#[tauri::command]
+fn set_preferred_media_backend(
+    state: tauri::State<'_, NativeEngineManager>,
+    backend: EngineBackend,
+) -> Result<NativeEngineStatus, String> {
+    state.set_preferred_backend(backend)
+}
+
+#[tauri::command]
+fn native_engine_open(
+    state: tauri::State<'_, NativeEngineManager>,
+    path: String,
+    prefer_hw: Option<bool>,
+    autoplay: Option<bool>,
+    loop_enabled: Option<bool>,
+) -> Result<DecoderStatus, String> {
+    state.open_media(
+        path,
+        prefer_hw,
+        autoplay.unwrap_or(false),
+        loop_enabled.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+fn native_engine_control(
+    state: tauri::State<'_, NativeEngineManager>,
+    command: DecoderCommand,
+) -> Result<DecoderStatus, String> {
+    state.control_playback(command)
+}
+
+#[tauri::command]
+fn native_engine_decoder_status(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<DecoderStatus, String> {
+    state.decoder_status()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(PlaybackState::new())
+        .manage(NativeEngineManager::from_env())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init());
@@ -815,6 +875,11 @@ pub fn run() {
             save_preferences,
             load_preferences,
             sync_engine_snapshot,
+            get_native_engine_status,
+            set_preferred_media_backend,
+            native_engine_open,
+            native_engine_control,
+            native_engine_decoder_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");
