@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Sliders, Trash2, Type, Video } from 'lucide-react';
 import type { TextLayerConfig } from '../types';
 import { DEFAULT_TEXT_CONFIG, normalizeTextConfig } from '../lib/media';
@@ -237,7 +237,10 @@ export function CameraLayerDialog({ onAddCamera, onClose }: CameraLayerDialogPro
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
+  const mountedRef = useRef(true);
+
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     const load = async () => {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
@@ -257,6 +260,7 @@ export function CameraLayerDialog({ onAddCamera, onClose }: CameraLayerDialogPro
     void load();
     return () => {
       active = false;
+      mountedRef.current = false;
     };
   }, []);
 
@@ -272,18 +276,26 @@ export function CameraLayerDialog({ onAddCamera, onClose }: CameraLayerDialogPro
         video: selectedId ? { deviceId: { exact: selectedId } } : true,
         audio: false,
       });
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const match = devices.find((d) => d.deviceId === selectedId);
       const trackLabel = stream.getVideoTracks()[0]?.label;
       onAddCamera(match?.label || trackLabel || 'Live Camera', stream);
       onClose();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Camera permission denied or device busy.'
-      );
+      if (mountedRef.current) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Camera permission denied or device busy.'
+        );
+      }
     } finally {
-      setStarting(false);
+      if (mountedRef.current) {
+        setStarting(false);
+      }
     }
   };
 

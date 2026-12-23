@@ -43,7 +43,14 @@ export function sanitizeArchiveFilename(name: string): string {
   return name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || 'file';
 }
 
+const MAX_ZIP_UINT32 = 0xffffffff;
+const MAX_ZIP_ENTRIES = 0xffff;
+
 export function createZipBlob(entries: ZipEntryInput[]): Blob {
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new RangeError(`ZIP archive exceeds maximum entry count (${MAX_ZIP_ENTRIES}).`);
+  }
+
   const encoder = new TextEncoder();
   const parts: BlobPart[] = [];
   const centralRecords: Uint8Array[] = [];
@@ -52,12 +59,21 @@ export function createZipBlob(entries: ZipEntryInput[]): Blob {
 
   for (const entry of entries) {
     const nameBytes = encoder.encode(entry.name.replace(/^\/+/, ''));
+    if (nameBytes.length > MAX_ZIP_ENTRIES) {
+      throw new RangeError(`ZIP entry filename is too long: ${entry.name}`);
+    }
     const data = entry.data;
-    const sum = crc32(data);
     const size = data.byteLength;
+    const localHeaderLen = 30 + nameBytes.length;
+    if (size > MAX_ZIP_UINT32 || offset + localHeaderLen + size > MAX_ZIP_UINT32) {
+      throw new RangeError(
+        'Show bundle exceeds the 4 GiB ZIP32 limit. Export fewer or smaller media files.'
+      );
+    }
+    const sum = crc32(data);
 
     // Local file header (30 bytes + filename)
-    const local = new Uint8Array(30 + nameBytes.length);
+    const local = new Uint8Array(localHeaderLen);
     const lv = new DataView(local.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true); // version needed
@@ -97,13 +113,18 @@ export function createZipBlob(entries: ZipEntryInput[]): Blob {
     central.set(nameBytes, 46);
     centralRecords.push(central);
 
-    offset += local.byteLength + size;
+    offset += localHeaderLen + size;
   }
 
   let centralSize = 0;
   for (const rec of centralRecords) {
     parts.push(rec as Uint8Array<ArrayBuffer>);
     centralSize += rec.byteLength;
+  }
+  if (offset + centralSize > MAX_ZIP_UINT32) {
+    throw new RangeError(
+      'Show bundle exceeds the 4 GiB ZIP32 limit. Export fewer or smaller media files.'
+    );
   }
 
   // End of central directory (22 bytes)

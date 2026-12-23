@@ -488,15 +488,25 @@ export function probeAndThumbnail(
 }> {
   if (mediaType === 'image') {
     return new Promise((resolve) => {
+      let settled = false;
       const img = new Image();
       if (isCrossOriginHttpUrl(url)) {
         img.crossOrigin = 'anonymous';
       }
-      const finish = (ok: boolean) => {
+      const timeout = setTimeout(() => finish(false, 'Image probe timed out'), 8000);
+      const finish = (ok: boolean, errorMsg?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
         img.onload = null;
         img.onerror = null;
         if (!ok || img.naturalWidth === 0) {
-          resolve({ thumbnail: url, duration: 'Still', durationSec: 0, error: ok ? undefined : 'Image failed to load' });
+          resolve({
+            thumbnail: url,
+            duration: 'Still',
+            durationSec: 0,
+            error: ok ? undefined : errorMsg || 'Image failed to load',
+          });
           return;
         }
         const liveThumb = captureLiveThumbnail(img);
@@ -685,7 +695,16 @@ export function loadAutosave(): AutosaveRecord | null {
     const raw = localStorage.getItem(AUTOSAVE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AutosaveRecord>;
-    if (!parsed || !parsed.data || !parsed.projectName || !parsed.savedAt) return null;
+    if (
+      !parsed ||
+      !parsed.data ||
+      typeof parsed.projectName !== 'string' ||
+      !parsed.projectName.trim() ||
+      typeof parsed.savedAt !== 'string' ||
+      !parsed.savedAt.trim()
+    ) {
+      return null;
+    }
     const data = parseProjectJson(JSON.stringify(parsed.data));
     return {
       savedAt: parsed.savedAt,
@@ -972,12 +991,14 @@ export function parseProjectJson(text: string): ProjectData {
     media: dedupedMedia,
     decks,
     layers: Array.isArray(raw.layers)
-      ? raw.layers.map((l) => ({
-          ...l,
-          volume: clamp(typeof l.volume === 'number' ? l.volume : 100, 0, 100),
-          opacity: clamp(typeof l.opacity === 'number' ? l.opacity : 100, 0, 100),
-          blendMode: normalizeBlendMode(l.blendMode),
-        }))
+      ? raw.layers
+          .filter((l): l is LayerState => Boolean(l && typeof l === 'object'))
+          .map((l) => ({
+            ...l,
+            volume: clamp(typeof l.volume === 'number' ? l.volume : 100, 0, 100),
+            opacity: clamp(typeof l.opacity === 'number' ? l.opacity : 100, 0, 100),
+            blendMode: normalizeBlendMode(l.blendMode),
+          }))
       : [],
   };
 }

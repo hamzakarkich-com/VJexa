@@ -322,6 +322,12 @@ function VJexaStudio() {
 
   // Refs
   const rawUpdateRef = useRef<TauriUpdate | null>(null);
+  const updatingRef = useRef(false);
+  const outputBusyRef = useRef(false);
+  const nativeOutputActiveRef = useRef(false);
+  const loadTokenRef = useRef(0);
+  const monitorsRef = useRef<MonitorInfo[]>([]);
+  const layersRef = useRef<LayerState[]>([]);
   const mediaUrlMapRef = useRef<Map<string, string>>(new Map());
   const hiddenHostRef = useRef<HTMLDivElement | null>(null);
   const outputOverlayRef = useRef<HTMLDivElement | null>(null);
@@ -334,6 +340,18 @@ function VJexaStudio() {
   const tapBpmRef = useRef<TapBpmTracker>(new TapBpmTracker());
   const audioReactRef = useRef<AudioReactiveEngine>(new AudioReactiveEngine());
   const midiRef = useRef<MidiController>(new MidiController());
+
+  useEffect(() => {
+    nativeOutputActiveRef.current = nativeOutputActive;
+  }, [nativeOutputActive]);
+
+  useEffect(() => {
+    monitorsRef.current = monitors;
+  }, [monitors]);
+
+  useEffect(() => {
+    layersRef.current = layers;
+  }, [layers]);
 
   const revokeAllBlobUrls = useCallback(() => {
     mediaUrlMapRef.current.forEach((u) => {
@@ -442,13 +460,17 @@ function VJexaStudio() {
     if (next > 0) showStatus(`BPM: ${next}`, 2000);
   }, [showStatus]);
 
-  // Clean up audio & MIDI on unmount
+  // Clean up audio, MIDI, and pending native update handle on unmount
   useEffect(() => {
     const audio = audioReactRef.current;
     const midi = midiRef.current;
     return () => {
       audio.stop();
       midi.disconnect();
+      if (rawUpdateRef.current) {
+        void rawUpdateRef.current.close().catch(() => {});
+        rawUpdateRef.current = null;
+      }
     };
   }, []);
 
@@ -536,12 +558,21 @@ function VJexaStudio() {
       nativeLoadPreferences().then((rawPrefs) => {
         if (active && rawPrefs) {
           const prefs = sanitizeOutputSettings(rawPrefs);
-          setSettings(prefs);
-          setFadeMs(prefs.defaultTransitionMs);
-          engine.setOutputConfig(prefs.width, prefs.height, prefs.fitMode);
-          engine.setMaxLayers(prefs.maxLayers);
-          engine.setFadeMs(prefs.defaultTransitionMs);
-          saveLocalPreferences(prefs);
+          const available = monitorsRef.current;
+          const resolvedMonitorId =
+            available.length > 0 && !available.some((m) => m.id === prefs.selectedMonitorId)
+              ? (available.find((m) => !m.isPrimary) ?? available[0]).id
+              : prefs.selectedMonitorId;
+          const finalPrefs =
+            resolvedMonitorId !== prefs.selectedMonitorId
+              ? { ...prefs, selectedMonitorId: resolvedMonitorId }
+              : prefs;
+          setSettings(finalPrefs);
+          setFadeMs(finalPrefs.defaultTransitionMs);
+          engine.setOutputConfig(finalPrefs.width, finalPrefs.height, finalPrefs.fitMode);
+          engine.setMaxLayers(finalPrefs.maxLayers);
+          engine.setFadeMs(finalPrefs.defaultTransitionMs);
+          saveLocalPreferences(finalPrefs);
         }
       });
     }
@@ -582,12 +613,14 @@ function VJexaStudio() {
   }, [showStatus]);
 
   const performInstallUpdate = useCallback(async () => {
+    if (updatingRef.current) return;
     const raw = rawUpdateRef.current;
     if (!raw) {
       setUpdateStatus('error');
       setUpdateMessage('No verified desktop update package is queued. Please check for updates again.');
       return;
     }
+    updatingRef.current = true;
     setUpdateStatus('downloading');
     setUpdateProgress({ downloadedBytes: 0, totalBytes: null, percent: null, stage: 'downloading' });
     setUpdateMessage('Downloading signed update package...');
@@ -602,6 +635,8 @@ function VJexaStudio() {
       setUpdateProgress(null);
       setUpdateMessage(`Update failed (no user data was modified): ${detail}`);
       showStatus(`Update failed: ${detail}`, 7000);
+    } finally {
+      updatingRef.current = false;
     }
   }, [showStatus]);
 
@@ -700,7 +735,8 @@ function VJexaStudio() {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [isDirty]);
 
-  // Autosave dirty project state every 10 seconds when enabled
+  // Autosave dirty project state every 10 seconds when enabled.
+  // Reads layers via layersRef so 180ms playback clock ticks do not reset the debounce indefinitely.
   useEffect(() => {
     if (!settings.autosaveEnabled || !isDirty) return;
     const id = window.setTimeout(() => {
@@ -708,7 +744,7 @@ function VJexaStudio() {
         projectName,
         media,
         decks,
-        layers,
+        layersRef.current,
         parallel,
         masterOpacity,
         masterVolume,
@@ -731,7 +767,6 @@ function VJexaStudio() {
     projectPath,
     media,
     decks,
-    layers,
     parallel,
     masterOpacity,
     masterVolume,
@@ -780,43 +815,50 @@ function VJexaStudio() {
         hasAudio?: boolean;
       }
     ) => {
-      setMedia((prev) =>
-        prev.map((m) =>
-          m.path === path
-            ? {
-                ...m,
-                thumbnail: info.thumbnail || m.thumbnail,
-                duration: info.duration || m.duration,
-                durationSec: info.durationSec ?? m.durationSec,
-                width: info.width ?? m.width,
-                height: info.height ?? m.height,
-                codec: info.codec ?? m.codec,
-                hasAudio: info.hasAudio ?? m.hasAudio,
-                available: true,
-              }
-            : m
-        )
-      );
-      skipHistoryRef.current = true;
-      setDecks((prev) =>
-        prev.map((d) => ({
-          ...d,
-          clips: d.clips.map((c) =>
-            c.path === path
-              ? {
-                  ...c,
-                  thumbnail: info.thumbnail || c.thumbnail,
-                  duration: info.duration || c.duration,
-                  durationSec: info.durationSec ?? c.durationSec,
-                  width: info.width ?? c.width,
-                  height: info.height ?? c.height,
-                  codec: info.codec ?? c.codec,
-                  hasAudio: info.hasAudio ?? c.hasAudio,
-                }
-              : c
-          ),
-        }))
-      );
+      setMedia((prev) => {
+        let changed = false;
+        const next = prev.map((m) => {
+          if (m.path !== path) return m;
+          changed = true;
+          return {
+            ...m,
+            thumbnail: info.thumbnail || m.thumbnail,
+            duration: info.duration || m.duration,
+            durationSec: info.durationSec ?? m.durationSec,
+            width: info.width ?? m.width,
+            height: info.height ?? m.height,
+            codec: info.codec ?? m.codec,
+            hasAudio: info.hasAudio ?? m.hasAudio,
+            available: true,
+          };
+        });
+        return changed ? next : prev;
+      });
+      setDecks((prev) => {
+        let changed = false;
+        const next = prev.map((d) => {
+          let deckChanged = false;
+          const clips = d.clips.map((c) => {
+            if (c.path !== path) return c;
+            deckChanged = true;
+            changed = true;
+            return {
+              ...c,
+              thumbnail: info.thumbnail || c.thumbnail,
+              duration: info.duration || c.duration,
+              durationSec: info.durationSec ?? c.durationSec,
+              width: info.width ?? c.width,
+              height: info.height ?? c.height,
+              codec: info.codec ?? c.codec,
+              hasAudio: info.hasAudio ?? c.hasAudio,
+            };
+          });
+          return deckChanged ? { ...d, clips } : d;
+        });
+        if (!changed) return prev;
+        skipHistoryRef.current = true;
+        return next;
+      });
     },
     []
   );
@@ -1012,24 +1054,32 @@ function VJexaStudio() {
         showStatus(`Importing ${addedAssets.length} file(s)...`, 0);
 
         for (const asset of addedAssets) {
-          if (!asset.url) continue;
-          probeAndThumbnail(asset.url, asset.mediaType).then((info) => {
-            updateAssetMetadata(asset.path, info);
-            setPendingImports((n) => {
-              const next = Math.max(0, n - 1);
-              if (next === 0) {
-                showStatus(
-                  info.error
-                    ? `Imported with warning: ${info.error}`
-                    : skipped > 0
-                    ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
-                    : `Imported ${addedAssets.length} file(s)`,
-                  4500
-                );
-              }
-              return next;
+          if (!asset.url) {
+            setPendingImports((n) => Math.max(0, n - 1));
+            continue;
+          }
+          probeAndThumbnail(asset.url, asset.mediaType)
+            .then((info) => {
+              updateAssetMetadata(asset.path, info);
+              return info.error;
+            })
+            .catch((err) => (err instanceof Error ? err.message : 'Failed to read media'))
+            .then((errorMsg) => {
+              setPendingImports((n) => {
+                const next = Math.max(0, n - 1);
+                if (next === 0) {
+                  showStatus(
+                    errorMsg
+                      ? `Imported with warning: ${errorMsg}`
+                      : skipped > 0
+                      ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
+                      : `Imported ${addedAssets.length} file(s)`,
+                    4500
+                  );
+                }
+                return next;
+              });
             });
-          });
         }
       } else if (skipped > 0) {
         showStatus(`Skipped ${skipped} unsupported file(s)`, 5000);
@@ -1228,12 +1278,23 @@ function VJexaStudio() {
 
   const applyProjectData = useCallback(
     async (data: ProjectData, fileName: string, filePath?: string) => {
+      const token = ++loadTokenRef.current;
       engine.stopAll();
 
       const tauri = isTauriRuntime();
       let existenceMap: Record<string, boolean> = {};
       if (tauri && data.media.length > 0) {
         existenceMap = await nativeCheckFilesExist(data.media.map((m) => m.path));
+      }
+      if (token !== loadTokenRef.current) return;
+
+      // Revoke blob URLs from the previous project that are not reused by the incoming project
+      const nextPaths = new Set(data.media.map((m) => m.path));
+      for (const [oldPath, oldUrl] of [...mediaUrlMapRef.current.entries()]) {
+        if (!nextPaths.has(oldPath)) {
+          if (oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+          mediaUrlMapRef.current.delete(oldPath);
+        }
       }
 
       const loadedMedia: MediaAsset[] = data.media.map((m) => {
@@ -1322,6 +1383,7 @@ function VJexaStudio() {
       if (toThumb.length > 0) {
         void (async () => {
           for (const asset of toThumb) {
+            if (token !== loadTokenRef.current) return;
             if (!asset.url) continue;
             try {
               let thumb = asset.thumbnail || '';
@@ -1334,6 +1396,7 @@ function VJexaStudio() {
 
               if (tauri && asset.mediaType === 'video') {
                 const probe = await nativeProbeMedia(asset.path);
+                if (token !== loadTokenRef.current) return;
                 if (probe) {
                   width = probe.width || width;
                   height = probe.height || height;
@@ -1343,11 +1406,13 @@ function VJexaStudio() {
                   hasAudio = probe.has_audio ?? hasAudio;
                 }
                 const nativeThumb = await nativeGenerateThumbnail(asset.path);
+                if (token !== loadTokenRef.current) return;
                 if (nativeThumb) thumb = nativeThumb;
               }
 
               if (!thumb || (asset.mediaType === 'image' && thumb === asset.url)) {
                 const info = await probeAndThumbnail(asset.url, asset.mediaType);
+                if (token !== loadTokenRef.current) return;
                 thumb = info.thumbnail || thumb;
                 duration = duration || info.duration;
                 durationSec = durationSec || info.durationSec;
@@ -1355,7 +1420,7 @@ function VJexaStudio() {
                 height = height ?? info.height;
               }
 
-              if (thumb) {
+              if (thumb && token === loadTokenRef.current) {
                 updateAssetMetadata(asset.path, {
                   thumbnail: thumb,
                   duration,
@@ -1596,47 +1661,61 @@ function VJexaStudio() {
   );
 
   const openOutput = useCallback(async () => {
-    if (isTauriRuntime()) {
-      try {
-        const opened = await nativeOpenOutputWindow(
-          settings.selectedMonitorId,
-          settings.width,
-          settings.height,
-          true
-        );
-        if (opened) {
-          setNativeOutputActive(true);
-          setOutputOpen(true);
-          engine.pushSyncSnapshot();
-          showStatus('Output opened on selected display', 3000);
+    if (outputBusyRef.current) return;
+    outputBusyRef.current = true;
+    try {
+      if (isTauriRuntime()) {
+        try {
+          const opened = await nativeOpenOutputWindow(
+            settings.selectedMonitorId,
+            settings.width,
+            settings.height,
+            true
+          );
+          if (opened) {
+            nativeOutputActiveRef.current = true;
+            setNativeOutputActive(true);
+            setOutputOpen(true);
+            engine.pushSyncSnapshot();
+            showStatus('Output opened on selected display (press Esc to close)', 3500);
+            return;
+          }
+        } catch (err) {
+          showStatus(
+            err instanceof Error ? `Output window error: ${err.message}` : 'Failed to open output window',
+            5000
+          );
           return;
         }
-      } catch (err) {
-        showStatus(
-          err instanceof Error ? `Output window error: ${err.message}` : 'Failed to open output window',
-          5000
-        );
-        return;
       }
-    }
 
-    setOutputOpen(true);
-    window.setTimeout(() => {
-      outputOverlayRef.current?.requestFullscreen?.().catch(() => {});
-    }, 30);
-    showStatus('Fullscreen output active (press Esc to exit)', 3000);
+      setOutputOpen(true);
+      window.setTimeout(() => {
+        outputOverlayRef.current?.requestFullscreen?.().catch(() => {});
+      }, 30);
+      showStatus('Fullscreen output active (press Esc to exit)', 3000);
+    } finally {
+      outputBusyRef.current = false;
+    }
   }, [settings, engine, showStatus]);
 
   const closeOutput = useCallback(async () => {
-    if (nativeOutputActive) {
-      await nativeCloseOutputWindow().catch(() => {});
-      setNativeOutputActive(false);
+    if (outputBusyRef.current) return;
+    outputBusyRef.current = true;
+    try {
+      if (nativeOutputActiveRef.current) {
+        await nativeCloseOutputWindow().catch(() => {});
+        nativeOutputActiveRef.current = false;
+        setNativeOutputActive(false);
+      }
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      }
+      setOutputOpen(false);
+    } finally {
+      outputBusyRef.current = false;
     }
-    if (document.fullscreenElement) {
-      document.exitFullscreen?.().catch(() => {});
-    }
-    setOutputOpen(false);
-  }, [nativeOutputActive]);
+  }, []);
 
   const toggleOutput = useCallback(() => {
     if (outputOpen) void closeOutput();
@@ -1717,7 +1796,7 @@ function VJexaStudio() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen || templatesOpen) return;
+      if (settingsOpen || templatesOpen || midiDialogOpen || textDialogOpen || cameraDialogOpen) return;
       const seq = eventToKeyString(e);
       if (!seq) return;
       const norm = normalizeKeyString(seq);
@@ -1782,6 +1861,9 @@ function VJexaStudio() {
     shortcuts,
     settingsOpen,
     templatesOpen,
+    midiDialogOpen,
+    textDialogOpen,
+    cameraDialogOpen,
     dialog,
     selectedLayerId,
     selectedClipId,
@@ -1867,73 +1949,85 @@ function VJexaStudio() {
   const handleExportShowZip = useCallback(async () => {
     const encoder = new TextEncoder();
     const entries: Array<{ name: string; data: Uint8Array }> = [];
+    const usedNames = new Set<string>();
     const pathRewrite = new Map<string, string>();
     let skipped = 0;
 
     showStatus('Preparing show archive…', 0);
-    for (const asset of media) {
-      const url = mediaUrlMapRef.current.get(asset.path) || asset.url;
-      if (!url) {
-        skipped += 1;
-        continue;
-      }
-      try {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error('fetch failed');
-        const buf = new Uint8Array(await res.arrayBuffer());
-        const safeName = sanitizeArchiveFilename(getFileName(asset.path));
-        let entryName = `media/${safeName}`;
-        let counter = 1;
-        while (entries.some((e) => e.name === entryName)) {
-          const ext = getExtension(safeName);
-          const base = stripExtension(safeName);
-          entryName = `media/${base}_${counter}${ext}`;
-          counter += 1;
+    try {
+      for (const asset of media) {
+        const url = mediaUrlMapRef.current.get(asset.path) || asset.url;
+        if (!url) {
+          skipped += 1;
+          continue;
         }
-        entries.push({ name: entryName, data: buf });
-        pathRewrite.set(asset.path, entryName);
-      } catch {
-        skipped += 1;
+        try {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error('fetch failed');
+          const buf = new Uint8Array(await res.arrayBuffer());
+          const safeName = sanitizeArchiveFilename(getFileName(asset.path));
+          let entryName = `media/${safeName}`;
+          let counter = 1;
+          while (usedNames.has(entryName)) {
+            const ext = getExtension(safeName);
+            const base = stripExtension(safeName);
+            entryName = `media/${base}_${counter}${ext}`;
+            counter += 1;
+          }
+          usedNames.add(entryName);
+          entries.push({ name: entryName, data: buf });
+          pathRewrite.set(asset.path, entryName);
+        } catch {
+          skipped += 1;
+        }
       }
+
+      const baseData = serializeProject(
+        projectName,
+        media.map((m) => ({ ...m, path: pathRewrite.get(m.path) ?? m.path })),
+        decks.map((d) => ({
+          ...d,
+          clips: d.clips.map((c) => ({ ...c, path: pathRewrite.get(c.path) ?? c.path })),
+        })),
+        layers,
+        parallel,
+        masterOpacity,
+        masterVolume,
+        masterMute,
+        fadeMs,
+        settings
+      );
+      entries.unshift({
+        name: 'show.json',
+        data: encoder.encode(JSON.stringify(baseData, null, 2)),
+      });
+      entries.push({
+        name: 'README.txt',
+        data: encoder.encode(
+          `VJexa Show Bundle (${projectName})\n` +
+            `Generated with VJexa v${APP_VERSION}\n\n` +
+            `Extract this ZIP on any Windows PC, open show.json in VJexa, and relink any file inside ./media if prompted.\n`
+        ),
+      });
+
+      const blob = createZipBlob(entries);
+      const zipBase = projectName.replace(/\.json$/i, '') || 'vjexa-show';
+      triggerBlobDownload(blob, `${sanitizeArchiveFilename(zipBase)}-bundle.zip`);
+      showStatus(
+        skipped > 0
+          ? `Exported bundle (${entries.length - 2} media files · ${skipped} skipped)`
+          : `Exported show bundle (${entries.length - 2} media files)`,
+        4500
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to build show archive.';
+      showStatus(`Export failed: ${msg}`, 6000);
+      setDialog({
+        kind: 'notice',
+        title: 'Export failed',
+        message: msg,
+      });
     }
-
-    const baseData = serializeProject(
-      projectName,
-      media.map((m) => ({ ...m, path: pathRewrite.get(m.path) ?? m.path })),
-      decks.map((d) => ({
-        ...d,
-        clips: d.clips.map((c) => ({ ...c, path: pathRewrite.get(c.path) ?? c.path })),
-      })),
-      layers,
-      parallel,
-      masterOpacity,
-      masterVolume,
-      masterMute,
-      fadeMs,
-      settings
-    );
-    entries.unshift({
-      name: 'show.json',
-      data: encoder.encode(JSON.stringify(baseData, null, 2)),
-    });
-    entries.push({
-      name: 'README.txt',
-      data: encoder.encode(
-        `VJexa Show Bundle (${projectName})\n` +
-          `Generated with VJexa v${APP_VERSION}\n\n` +
-          `Extract this ZIP on any Windows PC, open show.json in VJexa, and relink any file inside ./media if prompted.\n`
-      ),
-    });
-
-    const blob = createZipBlob(entries);
-    const zipBase = projectName.replace(/\.json$/i, '') || 'vjexa-show';
-    triggerBlobDownload(blob, `${sanitizeArchiveFilename(zipBase)}-bundle.zip`);
-    showStatus(
-      skipped > 0
-        ? `Exported bundle (${entries.length - 2} media files · ${skipped} skipped)`
-        : `Exported show bundle (${entries.length - 2} media files)`,
-      4500
-    );
   }, [
     media,
     decks,
@@ -2001,7 +2095,7 @@ function VJexaStudio() {
       <div
         ref={hiddenHostRef}
         aria-hidden="true"
-        className="pointer-events-none fixed bottom-0 right-0 h-px w-px overflow-hidden opacity-0"
+        className="pointer-events-none fixed bottom-0 right-0 h-16 w-28 overflow-hidden opacity-[0.002] [transform:translateZ(0)]"
       />
 
       {/* File inputs (web fallback / relinking) */}
@@ -3662,7 +3756,7 @@ function VJexaStudio() {
             href="https://hamzakarkich.com"
             target="_blank"
             rel="noopener noreferrer"
-            title="https://hamzakarkich.com"
+            title="hamzakarkich.com"
             className="whitespace-nowrap font-sans text-vj-text-muted transition-colors hover:text-vj-primary-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-vj-primary rounded-sm"
           >
             VJexa powered by <span className="font-medium text-vj-text-secondary">Hamza.</span>

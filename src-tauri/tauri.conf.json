@@ -40,7 +40,7 @@
     "category": "Video",
     "shortDescription": "Multi-layer live VJ video and image deck controller",
     "longDescription": "VJexa is a multi-layer live visual performance application built with React, TypeScript, Vite, and Tauri v2. Currently uses WebView2 HTML5 Canvas2D compositing with optional FFmpeg/ffprobe metadata and thumbnail helpers.",
-    "copyright": "Copyright (c) VJexa powered by Hamza (https://hamzakarkich.com)",
+    "copyright": "Hamza. (hamzakarkich.com)",
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"

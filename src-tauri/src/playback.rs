@@ -65,20 +65,28 @@ impl Default for EngineSnapshot {
     }
 }
 
+fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
 impl EngineSnapshot {
     /// Returns a sanitized copy with clamped numeric ranges and validated mode strings.
     pub fn sanitized(mut self) -> Self {
-        self.master_opacity = self.master_opacity.clamp(0.0, 100.0);
-        self.master_volume = self.master_volume.clamp(0.0, 100.0);
+        self.master_opacity = clamp_finite(self.master_opacity, 0.0, 100.0, 100.0);
+        self.master_volume = clamp_finite(self.master_volume, 0.0, 100.0, 100.0);
         self.output_width = self.output_width.clamp(320, 7680);
         self.output_height = self.output_height.clamp(180, 4320);
         if self.fit_mode != "cover" {
             self.fit_mode = "contain".to_string();
         }
         for layer in &mut self.layers {
-            layer.opacity = layer.opacity.clamp(0.0, 100.0);
-            layer.volume = layer.volume.clamp(0.0, 100.0);
-            layer.fade_factor = layer.fade_factor.clamp(0.0, 1.0);
+            layer.opacity = clamp_finite(layer.opacity, 0.0, 100.0, 100.0);
+            layer.volume = clamp_finite(layer.volume, 0.0, 100.0, 100.0);
+            layer.fade_factor = clamp_finite(layer.fade_factor, 0.0, 1.0, 1.0);
             if !matches!(
                 layer.blend_mode.as_str(),
                 "normal" | "screen" | "add" | "multiply"
@@ -151,5 +159,40 @@ mod tests {
         assert_eq!(snap.layers[0].volume, 100.0);
         assert_eq!(snap.layers[0].fade_factor, 0.0);
         assert_eq!(snap.layers[0].blend_mode, "normal");
+    }
+
+    #[test]
+    fn sanitized_replaces_non_finite_floats() {
+        let snap = EngineSnapshot {
+            layers: vec![NativeLayerState {
+                id: "l1".into(),
+                name: "NaN".into(),
+                media_type: "video".into(),
+                path: "clip.mp4".into(),
+                z_index: 0,
+                enabled: true,
+                playing: true,
+                opacity: f32::NAN,
+                fade_factor: f32::INFINITY,
+                blend_mode: "screen".into(),
+                volume: f32::NEG_INFINITY,
+                mute: false,
+                loop_enabled: false,
+            }],
+            blackout: false,
+            master_opacity: f32::NAN,
+            master_volume: f32::INFINITY,
+            master_mute: false,
+            output_width: 1920,
+            output_height: 1080,
+            fit_mode: "cover".into(),
+        }
+        .sanitized();
+
+        assert_eq!(snap.master_opacity, 100.0);
+        assert_eq!(snap.master_volume, 100.0);
+        assert_eq!(snap.layers[0].opacity, 100.0);
+        assert_eq!(snap.layers[0].volume, 100.0);
+        assert_eq!(snap.layers[0].fade_factor, 1.0);
     }
 }

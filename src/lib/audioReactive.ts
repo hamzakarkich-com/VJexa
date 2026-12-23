@@ -49,6 +49,7 @@ export class AudioReactiveEngine {
   private data: Uint8Array<ArrayBuffer> | null = null;
   private smoothed = 0;
   private running = false;
+  private startToken = 0;
 
   public isRunning(): boolean {
     return this.running;
@@ -59,6 +60,7 @@ export class AudioReactiveEngine {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       throw new Error('Microphone / audio input is not supported in this browser.');
     }
+    const token = ++this.startToken;
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: false,
@@ -67,6 +69,11 @@ export class AudioReactiveEngine {
       },
       video: false,
     });
+    if (token !== this.startToken) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -74,19 +81,45 @@ export class AudioReactiveEngine {
       stream.getTracks().forEach((t) => t.stop());
       throw new Error('Web Audio API is unavailable.');
     }
-    const ctx = new AudioCtx();
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.72;
-    const source = ctx.createMediaStreamSource(stream);
-    source.connect(analyser);
 
-    this.stream = stream;
-    this.ctx = ctx;
-    this.analyser = analyser;
-    this.source = source;
-    this.data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
-    this.running = true;
+    let ctx: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    try {
+      ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      if (token !== this.startToken) {
+        stream.getTracks().forEach((t) => t.stop());
+        void ctx.close().catch(() => {});
+        return;
+      }
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.72;
+      source = ctx.createMediaStreamSource(stream);
+      source.connect(analyser);
+
+      this.stream = stream;
+      this.ctx = ctx;
+      this.analyser = analyser;
+      this.source = source;
+      this.data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      this.running = true;
+    } catch (err) {
+      if (source) {
+        try {
+          source.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      stream.getTracks().forEach((t) => t.stop());
+      if (ctx) {
+        void ctx.close().catch(() => {});
+      }
+      throw err;
+    }
   }
 
   /**
@@ -115,6 +148,7 @@ export class AudioReactiveEngine {
   }
 
   public stop(): void {
+    this.startToken += 1;
     this.running = false;
     this.smoothed = 0;
     if (this.source) {

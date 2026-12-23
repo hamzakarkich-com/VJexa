@@ -102,13 +102,19 @@ export function RemoteOutputWindow() {
             v.loop = l.loop;
             v.playbackRate = normalizeSpeed(l.speed);
             v.preload = 'auto';
+            v.style.width = '100%';
+            v.style.height = '100%';
+            v.style.objectFit = 'contain';
             if (isCrossOriginHttpUrl(l.sourceUrl)) {
               v.crossOrigin = 'anonymous';
             }
-            const targetSec = Math.max(0, l.positionMs / 1000);
+            const layerId = l.id;
             const startPlayback = () => {
+              const latest = (stateRef.current.layers || []).find((x) => x.id === layerId);
+              if (!latest) return;
               if (Number.isFinite(v.duration)) {
-                const desiredSec = l.ended ? v.duration : targetSec;
+                const targetSec = Math.max(0, latest.positionMs / 1000);
+                const desiredSec = latest.ended ? v.duration : targetSec;
                 if (desiredSec > 0) {
                   try {
                     v.currentTime = Math.min(desiredSec, v.duration);
@@ -117,12 +123,17 @@ export function RemoteOutputWindow() {
                   }
                 }
               }
-              if (l.playing && !l.ended) v.play().catch(() => {});
+              if (latest.playing && !latest.ended) v.play().catch(() => {});
+            };
+            const resumeIfNeeded = () => {
+              const latest = (stateRef.current.layers || []).find((x) => x.id === layerId);
+              if (latest && latest.playing && !latest.ended && v.paused) {
+                v.play().catch(() => {});
+              }
             };
             v.addEventListener('loadedmetadata', startPlayback, { once: true, signal: controller.signal });
-            v.addEventListener('loadeddata', () => {
-              if (l.playing && !l.ended && v.paused) v.play().catch(() => {});
-            }, { once: true, signal: controller.signal });
+            v.addEventListener('loadeddata', resumeIfNeeded, { once: true, signal: controller.signal });
+            v.addEventListener('canplay', resumeIfNeeded, { signal: controller.signal });
             v.src = l.sourceUrl;
             hostRef.current?.appendChild(v);
             el = v;
@@ -156,7 +167,7 @@ export function RemoteOutputWindow() {
           }
           if (el.readyState >= 1) {
             const drift = Math.abs(el.currentTime - l.positionMs / 1000);
-            if (drift > 0.35) {
+            if (drift > 0.6) {
               try {
                 el.currentTime = Math.max(0, l.positionMs / 1000);
               } catch {
@@ -290,11 +301,11 @@ export function RemoteOutputWindow() {
   }, []);
 
   return (
-    <div className="fixed inset-0 flex items-center justify-center bg-black cursor-none overflow-hidden">
+    <div className="group fixed inset-0 flex items-center justify-center bg-black cursor-none overflow-hidden">
       <div
         ref={hostRef}
         aria-hidden="true"
-        className="pointer-events-none fixed bottom-0 right-0 h-px w-px opacity-0 overflow-hidden"
+        className="pointer-events-none fixed bottom-0 right-0 h-16 w-28 opacity-[0.002] overflow-hidden [transform:translateZ(0)]"
       />
       <canvas
         ref={canvasRef}
@@ -303,6 +314,18 @@ export function RemoteOutputWindow() {
         aria-label="VJexa live fullscreen output"
         className="h-full w-full bg-black object-contain"
       />
+      <button
+        type="button"
+        onClick={() => {
+          broadcastSceneSync({ type: 'OUTPUT_CLOSED' });
+          void nativeCloseOutputWindow().catch(() => {
+            window.close();
+          });
+        }}
+        className="fixed right-4 top-4 rounded-md border border-vj-border-strong bg-vj-surface/90 px-3 py-1.5 text-[12px] font-medium text-vj-text opacity-0 transition-opacity group-hover:opacity-100 hover:border-vj-primary hover:text-vj-primary-text cursor-pointer"
+      >
+        Exit Output (Esc)
+      </button>
     </div>
   );
 }

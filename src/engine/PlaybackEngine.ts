@@ -77,6 +77,10 @@ export class PlaybackEngine {
   private lastSyncBroadcastAt = 0;
   private totalErrors = 0;
   private lastRenderMs = 0;
+  private videoProgress = new Map<
+    string,
+    { lastTime: number; lastAdvanceAt: number; recoveryAttempts: number }
+  >();
 
   public setHostContainer(el: HTMLElement | null): void {
     this.hostContainer = el;
@@ -172,6 +176,28 @@ export class PlaybackEngine {
             : layer.durationMs;
         const playing = !el.paused && !el.ended;
         const ended = !layer.loop && el.ended;
+        const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (playing && el.readyState >= 2 && !this.blackout) {
+          const tracker = this.videoProgress.get(layer.id);
+          if (!tracker) {
+            this.videoProgress.set(layer.id, {
+              lastTime: el.currentTime,
+              lastAdvanceAt: nowMs,
+              recoveryAttempts: 0,
+            });
+          } else if (Math.abs(el.currentTime - tracker.lastTime) > 0.02) {
+            tracker.lastTime = el.currentTime;
+            tracker.lastAdvanceAt = nowMs;
+            tracker.recoveryAttempts = 0;
+          } else if (nowMs - tracker.lastAdvanceAt > 1600 && tracker.recoveryAttempts < 3) {
+            tracker.lastAdvanceAt = nowMs;
+            tracker.recoveryAttempts += 1;
+            el.play?.()?.catch?.(() => {});
+            changed = true;
+          }
+        } else {
+          this.videoProgress.delete(layer.id);
+        }
         if (
           Math.abs(posMs - layer.positionMs) > 60 ||
           durMs !== layer.durationMs ||
@@ -499,6 +525,9 @@ export class PlaybackEngine {
         const video = document.createElement('video');
         video.playsInline = true;
         video.preload = 'auto';
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.objectFit = 'contain';
         if (isCrossOriginHttpUrl(sourceUrl)) {
           video.crossOrigin = 'anonymous';
         }
@@ -582,7 +611,17 @@ export class PlaybackEngine {
           }
         };
         video.addEventListener('loadeddata', emitFrameReady, { signal });
-        video.addEventListener('canplay', emitFrameReady, { signal });
+        video.addEventListener(
+          'canplay',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur && cur.playing && !cur.ended && !this.blackout && video.paused) {
+              video.play?.()?.catch?.(() => {});
+            }
+            emitFrameReady();
+          },
+          { signal }
+        );
         video.addEventListener('seeked', emitFrameReady, { signal });
 
         video.addEventListener(
@@ -618,6 +657,12 @@ export class PlaybackEngine {
                 video.muted = true;
                 video.play?.().catch(() => {});
                 this.onErrorCb?.(`Playing "${clip.name}" muted — click anywhere in the window to enable audio.`);
+              } else if (name !== 'AbortError') {
+                const cur = this.layers.find((l) => l.id === layerId);
+                if (cur) {
+                  cur.playing = false;
+                  this.emit();
+                }
               }
             });
           }
@@ -946,6 +991,7 @@ export class PlaybackEngine {
       }
       el.remove();
     }
+    this.videoProgress.delete(layerId);
     this.layers = this.layers.filter((l) => l.id !== layerId);
   }
 

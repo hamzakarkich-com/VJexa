@@ -63,12 +63,39 @@ export const MIDI_TARGETS: Array<{ target: MidiActionTarget; label: string; kind
   { target: 'clip:9', label: 'Trigger Clip 9', kind: 'button' },
 ];
 
+function isValidMidiMapping(item: unknown): item is MidiMapping {
+  if (!item || typeof item !== 'object') return false;
+  const m = item as Record<string, unknown>;
+  if (typeof m.id !== 'string' || !m.id.trim()) return false;
+  if (typeof m.label !== 'string' || !m.label.trim()) return false;
+  if (m.type !== 'note' && m.type !== 'cc') return false;
+  if (typeof m.channel !== 'number' || !Number.isInteger(m.channel) || m.channel < 1 || m.channel > 16) {
+    return false;
+  }
+  if (typeof m.number !== 'number' || !Number.isInteger(m.number) || m.number < 0 || m.number > 127) {
+    return false;
+  }
+  if (typeof m.target !== 'string') return false;
+  return (
+    m.target === 'blackout' ||
+    m.target === 'flash' ||
+    m.target === 'stopAll' ||
+    m.target === 'pauseAll' ||
+    m.target === 'resumeAll' ||
+    m.target === 'masterOpacity' ||
+    m.target === 'masterVolume' ||
+    m.target === 'layerOpacity' ||
+    m.target === 'layerSpeed' ||
+    /^clip:[1-9]\d*$/.test(m.target)
+  );
+}
+
 export function loadMidiMappings(): MidiMapping[] {
   try {
     const raw = localStorage.getItem(MIDI_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter(isValidMidiMapping) : [];
   } catch {
     return [];
   }

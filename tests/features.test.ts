@@ -4,13 +4,16 @@ import {
   DEFAULT_TEXT_CONFIG,
   buildCanvasFilter,
   hasActiveEffects,
+  loadAutosave,
   normalizeColorTag,
   normalizeLayerEffects,
   normalizeSpeed,
   normalizeTextConfig,
   normalizeTransitionType,
+  parseProjectJson,
 } from '../src/lib/media';
-import { TapBpmTracker } from '../src/lib/audioReactive';
+import { AudioReactiveEngine, TapBpmTracker } from '../src/lib/audioReactive';
+import { loadMidiMappings } from '../src/lib/midi';
 import { crc32, createZipBlob, sanitizeArchiveFilename } from '../src/lib/zipExport';
 import { PlaybackEngine } from '../src/engine/PlaybackEngine';
 
@@ -185,5 +188,101 @@ describe('PlaybackEngine studio features', () => {
 
     engine.dispose();
     host.remove();
+  });
+});
+
+describe('audit regression tests', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('filters corrupt entries from stored MIDI mappings', () => {
+    localStorage.setItem(
+      'vjexa_midi_mappings_v1',
+      JSON.stringify([
+        { id: 'ok-1', target: 'blackout', label: 'Toggle Blackout', type: 'note', channel: 1, number: 36 },
+        { id: 'ok-2', target: 'clip:1', label: 'Trigger Clip 1', type: 'note', channel: 10, number: 60 },
+        { id: '', target: 'blackout', label: 'Missing ID', type: 'note', channel: 1, number: 36 },
+        { id: 'bad-ch', target: 'blackout', label: 'Bad Channel', type: 'note', channel: 17, number: 36 },
+        { id: 'bad-num', target: 'blackout', label: 'Bad Number', type: 'cc', channel: 1, number: 200 },
+        { id: 'bad-target', target: 'exec:shell', label: 'Bad Target', type: 'note', channel: 1, number: 1 },
+        null,
+        'corrupt',
+      ])
+    );
+
+    const loaded = loadMidiMappings();
+    expect(loaded).toHaveLength(2);
+    expect(loaded.map((m) => m.id)).toEqual(['ok-1', 'ok-2']);
+  });
+
+  it('rejects malformed autosave metadata and filters null layers in parseProjectJson', () => {
+    localStorage.setItem(
+      'vjexa_autosave_v1',
+      JSON.stringify({
+        savedAt: 12345,
+        projectName: ['invalid'],
+        data: { version: 2, decks: [], media: [] },
+      })
+    );
+    expect(loadAutosave()).toBeNull();
+
+    const parsed = parseProjectJson(
+      JSON.stringify({
+        version: 2,
+        name: 'Safe Show.json',
+        media: [],
+        decks: [{ id: 'd1', name: 'Deck 1', clips: [] }],
+        layers: [null, 'bad', { id: 'l1', volume: 250, opacity: -10, blendMode: 'weird' }],
+      })
+    );
+    expect(parsed.layers).toHaveLength(1);
+    expect(parsed.layers[0].volume).toBe(100);
+    expect(parsed.layers[0].opacity).toBe(0);
+    expect(parsed.layers[0].blendMode).toBe('normal');
+  });
+
+  it('rejects ZIP archives exceeding the 65535 entry count limit', () => {
+    const empty = new Uint8Array(0);
+    const tooMany = Array.from({ length: 65536 }, (_, i) => ({
+      name: `f${i}`,
+      data: empty,
+    }));
+    expect(() => createZipBlob(tooMany)).toThrow(RangeError);
+  });
+
+  it('stops microphone tracks if AudioReactiveEngine.stop() is called during start()', async () => {
+    const stopSpy = () => {
+      stopped = true;
+    };
+    let stopped = false;
+    let resolveMedia: ((stream: MediaStream) => void) | null = null;
+    const origMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: () =>
+          new Promise<MediaStream>((resolve) => {
+            resolveMedia = resolve;
+          }),
+      },
+    });
+
+    try {
+      const audio = new AudioReactiveEngine();
+      const pending = audio.start();
+      audio.stop();
+      resolveMedia!({
+        getTracks: () => [{ stop: stopSpy }],
+      } as unknown as MediaStream);
+      await pending;
+      expect(stopped).toBe(true);
+      expect(audio.isRunning()).toBe(false);
+    } finally {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: origMediaDevices,
+      });
+    }
   });
 });

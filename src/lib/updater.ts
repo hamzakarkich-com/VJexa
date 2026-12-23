@@ -14,7 +14,7 @@ import {
   DEFAULT_GITHUB_RELEASES_PAGE,
   compareSemver,
   fetchRemoteConfig,
-  isSafeHttpsUrl,
+  isAllowedUpdateManifestUrl,
   parseSemver,
 } from './remoteConfig';
 import { isTauriRuntime } from './tauriBridge';
@@ -179,7 +179,7 @@ export function applyUpdatePolicy(
       allowSkip,
       criticalReason,
       canInstallInApp: canInstallInApp && !blocked,
-      releaseUrl: isSafeHttpsUrl(releaseUrl) ? releaseUrl : DEFAULT_GITHUB_RELEASES_PAGE,
+      releaseUrl: isAllowedUpdateManifestUrl(releaseUrl) ? releaseUrl : DEFAULT_GITHUB_RELEASES_PAGE,
     },
   };
 }
@@ -444,7 +444,11 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     }
 
     const payload: unknown = await res.json();
-    const candidate = pickBestReleaseUpdate(payload, APP_VERSION, remoteConfig);
+    const candidate = pickBestReleaseUpdate(
+      payload,
+      updaterStatus.currentVersion || APP_VERSION,
+      remoteConfig
+    );
     if (candidate) {
       return {
         status: candidate.blocked ? 'disabled-by-policy' : 'available',

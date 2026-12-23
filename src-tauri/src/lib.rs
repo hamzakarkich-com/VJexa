@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::window::Color;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 use walkdir::WalkDir;
 
@@ -19,6 +21,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "avi", "mkv", "webm", "wmv", "m4v"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
 const SCENE_SYNC_EVENT: &str = "vjexa-scene-sync";
+const MAX_PROJECT_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_SCAN_ENTRIES: usize = 10_000;
+const ALLOWED_UPDATER_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Serialize)]
 pub struct MonitorInfo {
@@ -69,6 +81,26 @@ pub struct UpdaterStatusResult {
     pub reason: Option<String>,
 }
 
+fn is_allowed_https_updater_url(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    ALLOWED_UPDATER_HOSTS.contains(&host.to_ascii_lowercase().as_str())
+}
+
 fn read_updater_config(app: &AppHandle) -> (bool, Option<String>, Option<String>) {
     let plugins = &app.config().plugins.0;
     let Some(updater) = plugins.get("updater") else {
@@ -83,37 +115,42 @@ fn read_updater_config(app: &AppHandle) -> (bool, Option<String>, Option<String>
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let endpoint = updater
+    let endpoints: Vec<String> = updater
         .get("endpoints")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let first_endpoint = endpoints.first().cloned();
 
     if pubkey.is_empty() {
         return (
             false,
-            endpoint,
+            first_endpoint,
             Some("Update signing public key is not configured for this build.".into()),
         );
     }
-    if let Some(ref url) = endpoint {
-        if !url.starts_with("https://") {
-            return (
-                false,
-                Some(url.clone()),
-                Some("Updater endpoint must use HTTPS.".into()),
-            );
-        }
-    } else {
+    if endpoints.is_empty() {
         return (
             false,
             None,
             Some("No HTTPS updater endpoint is configured.".into()),
         );
     }
+    for url in &endpoints {
+        if !is_allowed_https_updater_url(url) {
+            return (
+                false,
+                Some(url.clone()),
+                Some("Updater endpoint must use HTTPS on an allowed GitHub host.".into()),
+            );
+        }
+    }
 
-    (true, endpoint, None)
+    (true, first_endpoint, None)
 }
 
 #[tauri::command]
@@ -177,24 +214,32 @@ fn probe_tool_version(program: &str) -> (bool, Option<String>) {
 }
 
 #[tauri::command]
-fn check_engine_capabilities() -> EngineCapabilitiesResult {
-    let (ffmpeg_available, ffmpeg_version) = probe_tool_version("ffmpeg");
-    let (ffprobe_available, ffprobe_version) = probe_tool_version("ffprobe");
-    EngineCapabilitiesResult {
-        ffmpeg_available,
-        ffmpeg_version,
-        ffprobe_available,
-        ffprobe_version,
-    }
+async fn check_engine_capabilities() -> Result<EngineCapabilitiesResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (ffmpeg_available, ffmpeg_version) = probe_tool_version("ffmpeg");
+        let (ffprobe_available, ffprobe_version) = probe_tool_version("ffprobe");
+        EngineCapabilitiesResult {
+            ffmpeg_available,
+            ffmpeg_version,
+            ffprobe_available,
+            ffprobe_version,
+        }
+    })
+    .await
+    .map_err(|e| format!("Capability probe task failed: {}", e))
 }
 
 #[tauri::command]
 fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
-    let primary_name = app
+    let primary_key = app
         .primary_monitor()
         .ok()
         .flatten()
-        .and_then(|m| m.name().cloned());
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            (pos.x, pos.y, size.width, size.height, m.name().cloned())
+        });
 
     let monitors = app
         .available_monitors()
@@ -204,13 +249,14 @@ fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
         .into_iter()
         .enumerate()
         .map(|(idx, m)| {
-            let name = m
-                .name()
-                .cloned()
+            let raw_name = m.name().cloned();
+            let name = raw_name
+                .clone()
                 .unwrap_or_else(|| format!("Display {}", idx + 1));
             let pos = m.position();
             let size = m.size();
-            let is_primary = primary_name.as_deref() == Some(name.as_str());
+            let key = (pos.x, pos.y, size.width, size.height, raw_name);
+            let is_primary = primary_key.as_ref() == Some(&key);
             MonitorInfo {
                 id: format!("monitor_{}", idx),
                 name,
@@ -257,16 +303,18 @@ fn open_output_window(
         } else {
             let _ = existing.set_size(PhysicalSize::new(width.max(320), height.max(180)));
         }
+        let _ = existing.show();
+        let _ = existing.set_focus();
         if fullscreen {
             let _ = existing.set_fullscreen(true);
         }
-        let _ = existing.show();
-        let _ = existing.set_focus();
         return Ok(());
     }
 
     // Use plain "index.html" (no "?window=output" query string, which breaks embedded
     // asset resolution on Windows Tauri v2 and causes a blank white WebView2 window).
+    // Also set pure black native background and show before set_fullscreen so Windows
+    // never renders a blank white or mis-sized hidden window (single or multi-monitor).
     let mut builder = WebviewWindowBuilder::new(
         &app,
         "output",
@@ -274,10 +322,11 @@ fn open_output_window(
     )
     .initialization_script("window.__VJEXA_WINDOW__ = 'output';")
     .title("VJexa Output")
+    .background_color(Color(0, 0, 0, 255))
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .resizable(false)
+    .resizable(true)
     .visible(false);
 
     let app_handle = app.clone();
@@ -295,22 +344,22 @@ fn open_output_window(
 
         let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
         let _ = win.set_size(PhysicalSize::new(size.width, size.height));
+        let _ = win.show();
+        let _ = win.set_focus();
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
-        let _ = win.show();
-        let _ = win.set_focus();
         win
     } else {
         let win = builder
             .inner_size(width.max(320) as f64, height.max(180) as f64)
             .build()
             .map_err(|e| format!("Failed to create output window: {}", e))?;
+        let _ = win.show();
+        let _ = win.set_focus();
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
-        let _ = win.show();
-        let _ = win.set_focus();
         win
     };
 
@@ -336,114 +385,136 @@ fn close_output_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>, String> {
-    let root = Path::new(&folder_path);
-    if !root.is_dir() {
-        return Err("Selected path is not a directory.".into());
+fn normalize_cli_media_arg(file_path: &str) -> String {
+    let path = Path::new(file_path);
+    if path.is_relative() && file_path.starts_with('-') {
+        format!("./{}", file_path)
+    } else {
+        file_path.to_string()
     }
-
-    let mut entries = Vec::new();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if let Some((media_type, extension)) = classify_extension(path) {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Untitled")
-                .to_string();
-            let folder = path
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("Imported")
-                .to_string();
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            entries.push(NativeMediaEntry {
-                path: path.to_string_lossy().to_string(),
-                name,
-                folder,
-                extension,
-                media_type: media_type.to_string(),
-                size_bytes,
-            });
-        }
-    }
-
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    Ok(entries)
 }
 
 #[tauri::command]
-fn probe_media(file_path: String) -> Result<NativeProbeResult, String> {
-    let path = Path::new(&file_path);
-    if !path.is_file() {
-        return Err("Media file does not exist.".into());
-    }
+async fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = Path::new(&folder_path);
+        if !root.is_dir() {
+            return Err("Selected path is not a directory.".into());
+        }
 
-    let output = hidden_command("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration:stream=codec_name,codec_type,width,height",
-            "-of",
-            "json",
-            &file_path,
-        ])
-        .output()
-        .map_err(|e| format!("ffprobe unavailable: {}", e))?;
-
-    if !output.status.success() {
-        return Err("ffprobe failed to inspect media file".into());
-    }
-
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut codec: Option<String> = None;
-    let mut has_audio = false;
-
-    if let Some(streams) = parsed.get("streams").and_then(|v| v.as_array()) {
-        for s in streams {
-            match s.get("codec_type").and_then(|v| v.as_str()) {
-                Some("video") if width == 0 => {
-                    width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    codec = s.get("codec_name").and_then(|v| v.as_str()).map(|x| x.to_string());
+        let mut entries = Vec::new();
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if let Some((media_type, extension)) = classify_extension(path) {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let folder = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Imported")
+                    .to_string();
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                entries.push(NativeMediaEntry {
+                    path: path.to_string_lossy().to_string(),
+                    name,
+                    folder,
+                    extension,
+                    media_type: media_type.to_string(),
+                    size_bytes,
+                });
+                if entries.len() >= MAX_SCAN_ENTRIES {
+                    break;
                 }
-                Some("audio") => has_audio = true,
-                _ => {}
             }
         }
-    }
 
-    let duration_sec = parsed
-        .get("format")
-        .and_then(|f| f.get("duration"))
-        .and_then(|d| d.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0);
-
-    Ok(NativeProbeResult {
-        width,
-        height,
-        duration_sec,
-        codec,
-        has_audio,
+        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(entries)
     })
+    .await
+    .map_err(|e| format!("Folder scan task failed: {}", e))?
 }
 
-fn run_ffmpeg_thumbnail(file_path: &str, seek_sec: &str) -> Result<Vec<u8>, String> {
+#[tauri::command]
+async fn probe_media(file_path: String) -> Result<NativeProbeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        if !path.is_file() {
+            return Err("Media file does not exist.".into());
+        }
+        let safe_arg = normalize_cli_media_arg(&file_path);
+
+        let output = hidden_command("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_name,codec_type,width,height",
+                "-of",
+                "json",
+                &safe_arg,
+            ])
+            .output()
+            .map_err(|e| format!("ffprobe unavailable: {}", e))?;
+
+        if !output.status.success() {
+            return Err("ffprobe failed to inspect media file".into());
+        }
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut codec: Option<String> = None;
+        let mut has_audio = false;
+
+        if let Some(streams) = parsed.get("streams").and_then(|v| v.as_array()) {
+            for s in streams {
+                match s.get("codec_type").and_then(|v| v.as_str()) {
+                    Some("video") if width == 0 => {
+                        width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        codec = s.get("codec_name").and_then(|v| v.as_str()).map(|x| x.to_string());
+                    }
+                    Some("audio") => has_audio = true,
+                    _ => {}
+                }
+            }
+        }
+
+        let duration_sec = parsed
+            .get("format")
+            .and_then(|f| f.get("duration"))
+            .and_then(|d| d.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
+        Ok(NativeProbeResult {
+            width,
+            height,
+            duration_sec,
+            codec,
+            has_audio,
+        })
+    })
+    .await
+    .map_err(|e| format!("Media probe task failed: {}", e))?
+}
+
+fn run_ffmpeg_thumbnail(safe_file_arg: &str, seek_sec: &str) -> Result<Vec<u8>, String> {
     let output = hidden_command("ffmpeg")
         .args([
             "-v",
@@ -451,7 +522,7 @@ fn run_ffmpeg_thumbnail(file_path: &str, seek_sec: &str) -> Result<Vec<u8>, Stri
             "-ss",
             seek_sec,
             "-i",
-            file_path,
+            safe_file_arg,
             "-frames:v",
             "1",
             "-vf",
@@ -472,17 +543,26 @@ fn run_ffmpeg_thumbnail(file_path: &str, seek_sec: &str) -> Result<Vec<u8>, Stri
 }
 
 #[tauri::command]
-fn generate_thumbnail(file_path: String) -> Result<String, String> {
-    if !Path::new(&file_path).is_file() {
-        return Err("Media file does not exist.".into());
-    }
+async fn generate_thumbnail(file_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&file_path);
+        if !path.is_file() {
+            return Err("Media file does not exist.".into());
+        }
+        if classify_extension(path).is_none() {
+            return Err("Unsupported media file type.".into());
+        }
+        let safe_arg = normalize_cli_media_arg(&file_path);
 
-    // Try frame at 1s first, then fall back to frame 0s for short clips (< 1s)
-    let bytes = run_ffmpeg_thumbnail(&file_path, "1")
-        .or_else(|_| run_ffmpeg_thumbnail(&file_path, "0"))?;
+        // Try frame at 1s first, then fall back to frame 0s for short clips (< 1s)
+        let bytes = run_ffmpeg_thumbnail(&safe_arg, "1")
+            .or_else(|_| run_ffmpeg_thumbnail(&safe_arg, "0"))?;
 
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(format!("data:image/jpeg;base64,{}", b64))
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(format!("data:image/jpeg;base64,{}", b64))
+    })
+    .await
+    .map_err(|e| format!("Thumbnail task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -496,8 +576,7 @@ fn check_files_exist(paths: Vec<String>) -> HashMap<String, bool> {
         .collect()
 }
 
-fn save_project_file_atomic(file_path: &str, contents: &str) -> Result<(), String> {
-    let target = validate_json_path(file_path)?;
+fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)
@@ -508,19 +587,37 @@ fn save_project_file_atomic(file_path: &str, contents: &str) -> Result<(), Strin
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("project.json");
-    let tmp = target.with_file_name(format!(".{}.tmp", file_name));
+        .unwrap_or("file.json");
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = target.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, seq));
 
-    fs::write(&tmp, contents.as_bytes()).map_err(|e| format!("Write failed: {}", e))?;
+    if let Err(e) = fs::write(&tmp, contents.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Write failed: {}", e));
+    }
 
-    if let Err(_err) = fs::rename(&tmp, &target) {
-        // Windows rename fallback when destination exists or is briefly locked
+    if let Err(_err) = fs::rename(&tmp, target) {
+        // Backup-preserving Windows rename fallback so the original file is never lost on failure
         #[cfg(windows)]
         {
             if target.exists() {
-                let _ = fs::remove_file(&target);
-            }
-            if let Err(retry_err) = fs::rename(&tmp, &target) {
+                let backup = target.with_file_name(format!(".{}.{}.{}.bak", file_name, pid, seq));
+                if let Err(bak_err) = fs::rename(target, &backup) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("Atomic backup failed: {}", bak_err));
+                }
+                match fs::rename(&tmp, target) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&backup);
+                    }
+                    Err(retry_err) => {
+                        let _ = fs::rename(&backup, target);
+                        let _ = fs::remove_file(&tmp);
+                        return Err(format!("Atomic rename failed: {}", retry_err));
+                    }
+                }
+            } else if let Err(retry_err) = fs::rename(&tmp, target) {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("Atomic rename failed: {}", retry_err));
             }
@@ -535,6 +632,11 @@ fn save_project_file_atomic(file_path: &str, contents: &str) -> Result<(), Strin
     Ok(())
 }
 
+fn save_project_file_atomic(file_path: &str, contents: &str) -> Result<(), String> {
+    let target = validate_json_path(file_path)?;
+    save_file_atomic(&target, contents)
+}
+
 #[tauri::command]
 fn save_project_file(file_path: String, contents: String) -> Result<(), String> {
     save_project_file_atomic(&file_path, &contents)
@@ -545,6 +647,10 @@ fn load_project_file(file_path: String) -> Result<String, String> {
     let path = validate_json_path(&file_path)?;
     if !path.is_file() {
         return Err("Project file does not exist.".into());
+    }
+    let meta = fs::metadata(&path).map_err(|e| format!("Could not stat project: {}", e))?;
+    if meta.len() > MAX_PROJECT_BYTES {
+        return Err("Project file exceeds the 50 MB safety limit.".into());
     }
     fs::read_to_string(&path).map_err(|e| format!("Could not read project: {}", e))
 }
@@ -561,9 +667,7 @@ fn prefs_path(app: &AppHandle) -> Result<PathBuf, String> {
 #[tauri::command]
 fn save_preferences(app: AppHandle, contents: String) -> Result<(), String> {
     let path = prefs_path(&app)?;
-    let tmp = path.with_file_name(".preferences.json.tmp");
-    fs::write(&tmp, contents.as_bytes()).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    save_file_atomic(&path, &contents)
 }
 
 #[tauri::command]
@@ -676,5 +780,26 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_updater_url_enforces_https_and_github_hosts() {
+        assert!(is_allowed_https_updater_url(
+            "https://github.com/hamzakarkich-com/VJexa/releases/latest/download/latest.json"
+        ));
+        assert!(is_allowed_https_updater_url(
+            "https://raw.githubusercontent.com/hamzakarkich-com/VJexa/main/remote-config/vjexa-config.json"
+        ));
+        assert!(!is_allowed_https_updater_url("http://github.com/foo/bar"));
+        assert!(!is_allowed_https_updater_url("https://evil.example.com/latest.json"));
+        assert!(!is_allowed_https_updater_url("https://user:pass@github.com/foo/bar"));
+        assert!(!is_allowed_https_updater_url("https://evil.com\\@github.com/foo"));
+    }
+
+    #[test]
+    fn normalize_cli_media_arg_prefixes_leading_dash_relative_paths() {
+        assert_eq!(normalize_cli_media_arg("-clip.mp4"), "./-clip.mp4");
+        assert_eq!(normalize_cli_media_arg("clip.mp4"), "clip.mp4");
+        assert_eq!(normalize_cli_media_arg("/tmp/-clip.mp4"), "/tmp/-clip.mp4");
     }
 }

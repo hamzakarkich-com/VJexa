@@ -110,9 +110,10 @@ describe('semver helpers', () => {
 });
 
 describe('URL safety and host allowlist', () => {
-  it('allows only HTTPS URLs', () => {
+  it('allows only HTTPS URLs without embedded credentials', () => {
     expect(isSafeHttpsUrl('https://github.com/hamzakarkich-com/VJexa')).toBe(true);
     expect(isSafeHttpsUrl('http://github.com/hamzakarkich-com/VJexa')).toBe(false);
+    expect(isSafeHttpsUrl('https://user:pass@github.com/hamzakarkich-com/VJexa')).toBe(false);
     expect(isSafeHttpsUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeHttpsUrl('data:text/html,hi')).toBe(false);
     expect(isSafeHttpsUrl('')).toBe(false);
@@ -192,6 +193,17 @@ describe('remoteConfig validation & announcements', () => {
     expect(Object.keys(sanitized!.updatePolicy.releaseNotesOverrides)).toEqual(['0.3.0']);
     expect(sanitized!.announcements[0].linkUrl).toBeUndefined();
     expect(sanitized!.announcements[0].linkLabel).toBeUndefined();
+
+    // Blank announcement dates must be rejected
+    const withBlankDate = validateRemoteConfig({
+      schemaVersion: 1,
+      updatedAt: '2026-12-22T12:00:00Z',
+      updatePolicy: {},
+      announcements: [
+        { id: 'blank', title: 'Blank date', message: 'Body', date: '   ', active: true },
+      ],
+    });
+    expect(withBlankDate!.announcements).toHaveLength(0);
   });
 
   it('filters inactive, version-scoped, and dismissed announcements (keeping maintenance visible)', () => {
@@ -249,6 +261,18 @@ describe('update policy & preferences', () => {
     const dis = applyUpdatePolicy('0.3.2', '0.2.0', 'Base', disabledConfig);
     expect(dis.blocked).toBe(true);
     expect(dis.info.canInstallInApp).toBe(false);
+
+    // Non-GitHub releaseUrl must fall back to the official GitHub Releases page
+    const spoofed = applyUpdatePolicy(
+      '0.3.3',
+      '0.2.0',
+      'Base',
+      null,
+      undefined,
+      false,
+      'https://evil.example.com/fake-installer.exe'
+    );
+    expect(spoofed.info.releaseUrl).toBe('https://github.com/hamzakarkich-com/VJexa/releases');
   });
 
   it('persists preferences and snooze deadlines', () => {

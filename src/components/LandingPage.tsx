@@ -708,6 +708,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
               href={AUTHOR_URL}
               target="_blank"
               rel="noopener noreferrer"
+              title="hamzakarkich.com"
               className="text-[13px] text-vj-text-muted transition-colors hover:text-vj-primary-text"
             >
               VJexa powered by <span className="font-medium text-vj-text-secondary">Hamza.</span>

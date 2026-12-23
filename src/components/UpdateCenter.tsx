@@ -20,7 +20,17 @@ import type {
 } from '../types';
 import type { DownloadProgress } from '../lib/updater';
 import { APP_VERSION, formatBytes } from '../lib/media';
-import { isSafeHttpsUrl } from '../lib/remoteConfig';
+import { isAllowedUpdateManifestUrl, isSafeHttpsUrl } from '../lib/remoteConfig';
+
+function formatSafeDateTime(raw: string | null | undefined): string {
+  if (!raw || Number.isNaN(Date.parse(raw))) return 'Never';
+  return new Date(raw).toLocaleString();
+}
+
+function formatSafeDate(raw: string | undefined): string | null {
+  if (!raw || Number.isNaN(Date.parse(raw))) return null;
+  return new Date(raw).toLocaleDateString();
+}
 
 const SEVERITY_META: Record<
   AnnouncementSeverity,
@@ -128,7 +138,7 @@ export function UpdateNotificationBanner({
   const isBusy = status === 'downloading' || status === 'installing' || status === 'restarting';
   const isCritical = updateInfo.severity === 'critical';
   const safeReleaseUrl =
-    updateInfo.releaseUrl && isSafeHttpsUrl(updateInfo.releaseUrl)
+    updateInfo.releaseUrl && isAllowedUpdateManifestUrl(updateInfo.releaseUrl)
       ? updateInfo.releaseUrl
       : null;
 
@@ -264,13 +274,11 @@ export function UpdateCenterTab({
   const isChecking = status === 'checking';
   const isBusy = status === 'downloading' || status === 'installing' || status === 'restarting';
   const safeReleaseUrl =
-    availableUpdate?.releaseUrl && isSafeHttpsUrl(availableUpdate.releaseUrl)
+    availableUpdate?.releaseUrl && isAllowedUpdateManifestUrl(availableUpdate.releaseUrl)
       ? availableUpdate.releaseUrl
       : null;
 
-  const lastCheckedText = updatePrefs.lastCheckedAt
-    ? new Date(updatePrefs.lastCheckedAt).toLocaleString()
-    : 'Never';
+  const lastCheckedText = formatSafeDateTime(updatePrefs.lastCheckedAt);
 
   return (
     <div className="space-y-4">
@@ -372,9 +380,9 @@ export function UpdateCenterTab({
               <div className="text-[13px] font-semibold text-vj-text">
                 What&apos;s New in v{availableUpdate.version}
               </div>
-              {availableUpdate.date && (
+              {formatSafeDate(availableUpdate.date) && (
                 <div className="font-mono text-[10px] tabular-nums text-vj-text-muted">
-                  Published {new Date(availableUpdate.date).toLocaleDateString()}
+                  Published {formatSafeDate(availableUpdate.date)}
                 </div>
               )}
             </div>

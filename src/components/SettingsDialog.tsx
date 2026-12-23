@@ -152,7 +152,7 @@ export function SettingsDialog({
             href="https://hamzakarkich.com"
             target="_blank"
             rel="noopener noreferrer"
-            title="https://hamzakarkich.com"
+            title="hamzakarkich.com"
             className="rounded-sm text-[11px] text-vj-text-muted transition-colors hover:text-vj-primary-text"
           >
             VJexa powered by <span className="font-medium text-vj-text-secondary">Hamza.</span>

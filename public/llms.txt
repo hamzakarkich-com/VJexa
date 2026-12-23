@@ -7,7 +7,7 @@
 - Downloads (GitHub Releases): https://github.com/hamzakarkich-com/VJexa/releases
 - Latest Automated Nightly Build: https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly
 - Source Code: https://github.com/hamzakarkich-com/VJexa
-- Creator: Hamza Karkich (https://hamzakarkich.com)
+- Creator: Hamza Karkich (hamzakarkich.com)
 - Current Version: 0.2.1 (Pre-1.0 development release)
 - Price: Free ($0)
 

@@ -84,7 +84,9 @@ export function isSafeHttpsUrl(raw?: string | null): boolean {
   if (!raw || typeof raw !== 'string') return false;
   try {
     const parsed = new URL(raw);
-    return parsed.protocol === 'https:';
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return true;
   } catch {
     return false;
   }
@@ -177,7 +179,8 @@ export function validateRemoteConfig(input: unknown): RemoteConfig | null {
             item.title.trim().length > 0 &&
             typeof item.message === 'string' &&
             item.message.trim().length > 0 &&
-            typeof item.date === 'string'
+            typeof item.date === 'string' &&
+            item.date.trim().length > 0
         )
         .map((item) => {
           const linkUrl =
