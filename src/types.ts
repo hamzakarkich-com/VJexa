@@ -1,10 +1,41 @@
-export type MediaType = 'video' | 'image';
+export type MediaType = 'video' | 'image' | 'text' | 'camera';
 
 export type FitMode = 'contain' | 'cover';
 
 export type BlendMode = 'normal' | 'screen' | 'add' | 'multiply';
 
+export type TransitionType = 'crossfade' | 'dip-to-black' | 'additive' | 'wipe';
+
+export type ColorTag = 'none' | 'cyan' | 'amber' | 'emerald' | 'rose' | 'violet';
+
 export type GridSize = 'compact' | 'normal' | 'large';
+
+export interface LayerEffects {
+  /** 0..200 (default 100) */
+  brightness: number;
+  /** 0..200 (default 100) */
+  contrast: number;
+  /** 0..200 (default 100) */
+  saturation: number;
+  /** 0..360 deg (default 0) */
+  hue: number;
+  /** 0..20 px (default 0) */
+  blur: number;
+  invert: boolean;
+  mirror: boolean;
+}
+
+export interface TextLayerConfig {
+  text: string;
+  /** Font size scaled relative to 1080p output height */
+  fontSize: number;
+  color: string;
+  bgColor: string;
+  /** 0..100 */
+  bgOpacity: number;
+  align: 'left' | 'center' | 'right';
+  position: 'top' | 'center' | 'bottom';
+}
 
 export type ShortcutActionName =
   | 'Play / pause layer'
@@ -65,6 +96,15 @@ export interface Clip {
   blendMode: BlendMode;
   loop: boolean;
   mute: boolean;
+  /** Video playback rate (0.25..2.0, default 1.0) */
+  speed?: number;
+  /** Optional loop start time in seconds */
+  inPointSec?: number;
+  /** Optional loop end time in seconds */
+  outPointSec?: number;
+  effects?: LayerEffects;
+  colorTag?: ColorTag;
+  textConfig?: TextLayerConfig;
   fav?: boolean;
   thumbnail?: string;
 }
@@ -97,6 +137,11 @@ export interface LayerState {
   fadingOut?: boolean;
   loop: boolean;
   mute: boolean;
+  speed?: number;
+  inPointSec?: number;
+  outPointSec?: number;
+  effects?: LayerEffects;
+  textConfig?: TextLayerConfig;
   positionMs: number;
   durationMs: number;
   error?: string;
@@ -210,6 +255,12 @@ export interface ProjectData {
       blendMode?: BlendMode;
       loop: boolean;
       mute: boolean;
+      speed?: number;
+      inPointSec?: number;
+      outPointSec?: number;
+      effects?: LayerEffects;
+      colorTag?: ColorTag;
+      textConfig?: TextLayerConfig;
       fav?: boolean;
     }>;
   }>;
@@ -226,6 +277,9 @@ export interface ProjectData {
     blendMode?: BlendMode;
     loop: boolean;
     mute: boolean;
+    speed?: number;
+    effects?: LayerEffects;
+    textConfig?: TextLayerConfig;
   }>;
 }
 
@@ -250,10 +304,17 @@ export interface SceneSyncMessage {
     opacity: number;
     blendMode: BlendMode;
     fadeFactor: number;
+    fadingOut?: boolean;
     loop: boolean;
+    speed?: number;
+    effects?: LayerEffects;
+    textConfig?: TextLayerConfig;
     positionMs: number;
   }>;
   blackout?: boolean;
+  flashActive?: boolean;
+  audioPulse?: number;
+  transitionType?: TransitionType;
   masterOpacity?: number;
   outputWidth?: number;
   outputHeight?: number;

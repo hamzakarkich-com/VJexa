@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SceneSyncMessage } from '../types';
-import { blendModeToCompositeOp, clamp, isCrossOriginHttpUrl } from '../lib/media';
+import {
+  blendModeToCompositeOp,
+  buildCanvasFilter,
+  clamp,
+  drawTextOverlay,
+  isCrossOriginHttpUrl,
+  normalizeSpeed,
+} from '../lib/media';
 import {
   broadcastSceneSync,
   nativeCloseOutputWindow,
@@ -21,6 +28,9 @@ export function RemoteOutputWindow() {
     type: 'STATE_SNAPSHOT',
     layers: [],
     blackout: false,
+    flashActive: false,
+    audioPulse: 0,
+    transitionType: 'crossfade',
     masterOpacity: 100,
     outputWidth: 1920,
     outputHeight: 1080,
@@ -79,6 +89,7 @@ export function RemoteOutputWindow() {
 
       // Create or update active layers (always muted in secondary window to prevent double audio)
       for (const l of snapshot.layers || []) {
+        if (l.mediaType === 'text' || l.mediaType === 'camera') continue;
         let el = elementsRef.current.get(l.id);
         if (!el) {
           const controller = new AbortController();
@@ -89,6 +100,7 @@ export function RemoteOutputWindow() {
             v.muted = true;
             v.playsInline = true;
             v.loop = l.loop;
+            v.playbackRate = normalizeSpeed(l.speed);
             v.preload = 'auto';
             if (isCrossOriginHttpUrl(l.sourceUrl)) {
               v.crossOrigin = 'anonymous';
@@ -127,6 +139,7 @@ export function RemoteOutputWindow() {
           elementsRef.current.set(l.id, el);
         } else if (el instanceof HTMLVideoElement) {
           el.loop = l.loop;
+          el.playbackRate = normalizeSpeed(l.speed);
           if (l.ended && !l.loop) {
             if (!el.paused) el.pause();
             if (el.readyState >= 1 && Number.isFinite(el.duration) && el.duration > 0) {
@@ -183,16 +196,37 @@ export function RemoteOutputWindow() {
         const ch = canvas.height;
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
+        if ('filter' in ctx) ctx.filter = 'none';
         ctx.fillStyle = '#000000';
         ctx.fillRect(0, 0, cw, ch);
 
         if (!snap.blackout) {
           const ordered = [...(snap.layers || [])].sort((a, b) => a.zIndex - b.zIndex);
           const masterOp = clamp(snap.masterOpacity ?? 100, 0, 100) / 100;
+          const pulse = clamp(snap.audioPulse ?? 0, 0, 1);
+          const transitionType = snap.transitionType ?? 'crossfade';
+
           for (const l of ordered) {
             if (!l.enabled) continue;
-            const alpha = (clamp(l.opacity, 0, 100) / 100) * masterOp * clamp(l.fadeFactor, 0, 1);
+            const rawFade = clamp(l.fadeFactor, 0, 1);
+            const effectiveFade =
+              transitionType === 'dip-to-black'
+                ? rawFade < 0.5
+                  ? 0
+                  : (rawFade - 0.5) * 2
+                : rawFade;
+            const alpha = (clamp(l.opacity, 0, 100) / 100) * masterOp * effectiveFade;
             if (alpha <= 0.001) continue;
+
+            if (l.mediaType === 'text') {
+              ctx.save();
+              ctx.globalCompositeOperation = blendModeToCompositeOp(l.blendMode);
+              ctx.globalAlpha = clamp(alpha, 0, 1);
+              drawTextOverlay(ctx, cw, ch, l.textConfig);
+              ctx.restore();
+              continue;
+            }
+
             const el = elementsRef.current.get(l.id);
             if (!el) continue;
 
@@ -208,18 +242,45 @@ export function RemoteOutputWindow() {
               mh = el.naturalHeight;
             }
 
-            ctx.globalCompositeOperation = blendModeToCompositeOp(l.blendMode);
+            ctx.save();
+            if (transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut) {
+              ctx.beginPath();
+              ctx.rect(0, 0, cw * rawFade, ch);
+              ctx.clip();
+            }
+            ctx.globalCompositeOperation =
+              transitionType === 'additive' && rawFade < 0.999
+                ? 'lighter'
+                : blendModeToCompositeOp(l.blendMode);
             ctx.globalAlpha = clamp(alpha, 0, 1);
-            const scale =
+            if ('filter' in ctx) {
+              ctx.filter = buildCanvasFilter(l.effects, pulse);
+            }
+            const baseScale =
               snap.fitMode === 'cover'
                 ? Math.max(cw / mw, ch / mh)
                 : Math.min(cw / mw, ch / mh);
+            const scale = baseScale * (pulse > 0.01 ? 1 + pulse * 0.045 : 1);
             const dw = mw * scale;
             const dh = mh * scale;
+            if (l.effects?.mirror) {
+              ctx.translate(cw, 0);
+              ctx.scale(-1, 1);
+            }
             ctx.drawImage(el, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+            ctx.restore();
           }
+
+          if (snap.flashActive) {
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.globalAlpha = 0.92;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, cw, ch);
+          }
+
           ctx.globalCompositeOperation = 'source-over';
           ctx.globalAlpha = 1;
+          if ('filter' in ctx) ctx.filter = 'none';
         }
       }
       rafId = requestAnimationFrame(render);

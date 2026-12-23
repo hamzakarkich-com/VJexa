@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef } from 'react';
-import { Clock, Layers, Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Clock, Layers, Trash2 } from 'lucide-react';
 import type { ProjectTemplate, RecentProject } from '../types';
+import { DialogFrame } from './ui/DialogFrame';
 
 interface ConfirmDialogProps {
   title: string;
@@ -30,49 +31,34 @@ export function ConfirmDialog({
   }, [onCancel]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/78 backdrop-blur-[2px] p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onCancel();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="confirm-dialog-title"
-        className="vj-panel-in w-[412px] max-w-full overflow-hidden rounded-lg border border-vj-border-strong bg-vj-surface shadow-2xl"
-      >
-        <div className={`h-[2px] w-full ${danger ? 'bg-vj-danger' : 'vj-brand-line'}`} />
-        <div className="p-5">
-          <div id="confirm-dialog-title" className="mb-2 text-[15px] font-semibold tracking-tight text-vj-text">
-            {title}
-          </div>
-          <div className="mb-5 whitespace-pre-wrap text-[12px] leading-relaxed text-vj-text-secondary">
-            {message}
-          </div>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-4 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:bg-vj-surface-hover cursor-pointer"
-            >
+    <DialogFrame
+      title={title}
+      titleId="confirm-dialog-title"
+      widthClass="w-[420px]"
+      dangerAccent={danger}
+      onClose={onCancel}
+      footer={
+        <>
+          <span />
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={onCancel} className="vj-btn vj-btn-secondary vj-btn-lg">
               {cancelLabel}
             </button>
             <button
               type="button"
               onClick={onConfirm}
-              className={`rounded-md px-4 py-1.5 text-[12px] font-semibold transition-colors cursor-pointer ${
-                danger
-                  ? 'bg-vj-danger text-white hover:bg-vj-danger-hover'
-                  : 'bg-vj-primary text-vj-on-brand hover:bg-vj-primary-hover'
-              }`}
+              className={`vj-btn vj-btn-lg ${danger ? 'vj-btn-danger' : 'vj-btn-primary'}`}
             >
               {confirmLabel}
             </button>
           </div>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    >
+      <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-vj-text-secondary">
+        {message}
+      </p>
+    </DialogFrame>
   );
 }
 
@@ -105,57 +91,48 @@ export function TextInputDialog({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/78 backdrop-blur-[2px] p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onCancel();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="text-dialog-title"
-        className="vj-panel-in w-[392px] max-w-full overflow-hidden rounded-lg border border-vj-border-strong bg-vj-surface shadow-2xl"
-      >
-        <div className="vj-brand-line h-[2px] w-full" />
-        <div className="p-5">
-          <div id="text-dialog-title" className="mb-3 text-[15px] font-semibold tracking-tight text-vj-text">
-            {title}
-          </div>
-          <label htmlFor="text-dialog-input" className="mb-1.5 block text-[12px] text-vj-text-muted">
-            {label}
-          </label>
-          <input
-            id="text-dialog-input"
-            ref={inputRef}
-            type="text"
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') submit();
-              if (e.key === 'Escape') onCancel();
-            }}
-            className="mb-5 w-full rounded-md border border-vj-border bg-vj-canvas px-3 py-2 text-[13px] text-vj-text outline-none transition-colors focus:border-vj-primary"
-          />
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="rounded-md border border-vj-border-strong bg-vj-surface-elevated px-4 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:bg-vj-surface-hover cursor-pointer"
-            >
+    <DialogFrame
+      title={title}
+      titleId="text-dialog-title"
+      widthClass="w-[400px]"
+      onClose={onCancel}
+      footer={
+        <>
+          <span />
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={onCancel} className="vj-btn vj-btn-secondary vj-btn-lg">
               Cancel
             </button>
             <button
               type="button"
+              disabled={!value.trim()}
               onClick={submit}
-              className="rounded-md bg-vj-primary px-4 py-1.5 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover cursor-pointer"
+              className="vj-btn vj-btn-primary vj-btn-lg"
             >
               Save
             </button>
           </div>
-        </div>
+        </>
+      }
+    >
+      <div>
+        <label htmlFor="text-dialog-input" className="mb-1.5 block text-[12px] font-medium text-vj-text-secondary">
+          {label}
+        </label>
+        <input
+          id="text-dialog-input"
+          ref={inputRef}
+          type="text"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') submit();
+            if (e.key === 'Escape') onCancel();
+          }}
+          className="vj-input vj-input-lg text-[13px]"
+        />
       </div>
-    </div>
+    </DialogFrame>
   );
 }
 
@@ -185,110 +162,96 @@ export function TemplatesDialog({
   }, [onClose]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/78 backdrop-blur-[2px] p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="templates-dialog-title"
-        className="vj-panel-in flex max-h-[85vh] w-[580px] max-w-full flex-col overflow-hidden rounded-lg border border-vj-border-strong bg-vj-surface shadow-2xl"
-      >
-        <div className="vj-brand-line h-[2px] w-full shrink-0" />
-        <div className="flex items-center justify-between border-b border-vj-border bg-vj-surface-dim px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <img src="/assets/logo.png" alt="VJexa" className="h-5 w-5 rounded-sm object-contain" />
-            <h2 id="templates-dialog-title" className="text-[15px] font-semibold tracking-tight text-vj-text">
-              New Project &amp; Recent Shows
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className="rounded-md p-1.5 text-vj-text-muted transition-colors hover:bg-vj-surface-elevated hover:text-vj-text cursor-pointer"
-          >
-            <X className="h-4 w-4" />
+    <DialogFrame
+      title="New Project & Recent Shows"
+      titleId="templates-dialog-title"
+      widthClass="w-[600px]"
+      icon={<img src="/assets/logo.png" alt="VJexa" className="h-5 w-5 rounded object-contain" />}
+      onClose={onClose}
+      footer={
+        <>
+          <span className="text-[11px] text-vj-text-muted">
+            Select a template to start fresh or reopen a saved show
+          </span>
+          <button type="button" onClick={onClose} className="vj-btn vj-btn-secondary vj-btn-lg">
+            Close
           </button>
-        </div>
+        </>
+      }
+    >
+      <div className="space-y-5">
+        <section>
+          <h3 className="mb-2.5 flex items-center gap-1.5 text-[12px] font-semibold text-vj-text-secondary">
+            <Layers className="h-3.5 w-3.5 text-vj-primary" />
+            Project templates
+          </h3>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {templates.map((tpl) => (
+              <button
+                key={tpl.id}
+                type="button"
+                onClick={() => onSelectTemplate(tpl)}
+                className="flex flex-col items-start rounded-lg border border-vj-border bg-vj-canvas p-4 text-left transition-colors hover:border-vj-primary hover:bg-vj-primary-soft/50 cursor-pointer"
+              >
+                <div className="mb-1 text-[13px] font-semibold text-vj-text">
+                  {tpl.name}
+                </div>
+                <p className="mb-3 text-[12px] leading-relaxed text-vj-text-muted">
+                  {tpl.description}
+                </p>
+                <div className="mt-auto font-mono text-[11px] tabular-nums text-vj-text-muted">
+                  {tpl.deckNames.length} deck{tpl.deckNames.length === 1 ? '' : 's'} ·{' '}
+                  {tpl.parallel ? 'Multi-layer' : 'Single'} ·{' '}
+                  {tpl.defaultTransitionMs === 0 ? 'Cut' : `${tpl.defaultTransitionMs / 1000} s fade`}
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
 
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
-          <div>
-            <h3 className="mb-2.5 flex items-center gap-1.5 text-[12px] font-semibold text-vj-text-secondary">
-              <Layers className="h-3.5 w-3.5 text-vj-primary" />
-              Project templates
-            </h3>
-            <div className="grid grid-cols-2 gap-2.5">
-              {templates.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  onClick={() => onSelectTemplate(tpl)}
-                  className="flex flex-col items-start rounded-md border border-vj-border bg-vj-canvas p-3.5 text-left transition-colors hover:border-vj-primary hover:bg-vj-primary-soft/60 cursor-pointer"
+        <section>
+          <h3 className="mb-2.5 flex items-center gap-1.5 text-[12px] font-semibold text-vj-text-secondary">
+            <Clock className="h-3.5 w-3.5 text-vj-secondary" />
+            Recent projects
+          </h3>
+          {recentProjects.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-vj-border bg-vj-canvas px-4 py-6 text-center text-[12px] text-vj-text-muted">
+              No recent projects yet. Save or open a show file to populate this list.
+            </div>
+          ) : (
+            <div className="divide-y divide-vj-border overflow-hidden rounded-lg border border-vj-border bg-vj-canvas">
+              {recentProjects.map((recent) => (
+                <div
+                  key={`${recent.path ?? recent.name}-${recent.savedAt}`}
+                  className="flex min-h-[52px] items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-vj-surface-elevated"
                 >
-                  <div className="mb-1 text-[13px] font-semibold text-vj-text">
-                    {tpl.name}
-                  </div>
-                  <p className="mb-2.5 text-[11px] leading-relaxed text-vj-text-muted">
-                    {tpl.description}
-                  </p>
-                  <div className="mt-auto font-mono text-[10px] tabular-nums text-vj-text-muted">
-                    {tpl.deckNames.length} deck{tpl.deckNames.length === 1 ? '' : 's'} ·{' '}
-                    {tpl.parallel ? 'Multi-layer' : 'Single'} ·{' '}
-                    {tpl.defaultTransitionMs === 0 ? 'Cut' : `${tpl.defaultTransitionMs / 1000} s fade`}
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenRecent(recent)}
+                    className="min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <div className="truncate text-[12px] font-medium text-vj-text">
+                      {recent.name}
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-vj-text-muted">
+                      {recent.path || 'Browser download'} · {recent.deckCount} deck{recent.deckCount === 1 ? '' : 's'} · {recent.clipCount} clip{recent.clipCount === 1 ? '' : 's'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveRecent(recent)}
+                    title="Remove from recent list"
+                    aria-label={`Remove ${recent.name} from recent list`}
+                    className="vj-icon-btn vj-icon-btn-sm hover:bg-vj-danger-soft hover:text-vj-danger-text"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               ))}
             </div>
-          </div>
-
-          <div>
-            <h3 className="mb-2.5 flex items-center gap-1.5 text-[12px] font-semibold text-vj-text-secondary">
-              <Clock className="h-3.5 w-3.5 text-vj-secondary" />
-              Recent projects
-            </h3>
-            {recentProjects.length === 0 ? (
-              <div className="rounded-md border border-dashed border-vj-border bg-vj-canvas px-4 py-5 text-center text-[12px] text-vj-text-muted">
-                No recent projects yet. Save or open a show file to populate this list.
-              </div>
-            ) : (
-              <div className="divide-y divide-vj-border rounded-md border border-vj-border bg-vj-canvas">
-                {recentProjects.map((recent) => (
-                  <div
-                    key={`${recent.path ?? recent.name}-${recent.savedAt}`}
-                    className="flex items-center justify-between gap-2 px-3 py-2.5 transition-colors hover:bg-vj-surface-elevated"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onOpenRecent(recent)}
-                      className="min-w-0 flex-1 text-left cursor-pointer"
-                    >
-                      <div className="truncate text-[12px] font-medium text-vj-text">
-                        {recent.name}
-                      </div>
-                      <div className="truncate font-mono text-[10px] tabular-nums text-vj-text-muted">
-                        {recent.path || 'Browser download'} · {recent.deckCount} deck{recent.deckCount === 1 ? '' : 's'} · {recent.clipCount} clip{recent.clipCount === 1 ? '' : 's'}
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRemoveRecent(recent)}
-                      title="Remove from recent list"
-                      aria-label={`Remove ${recent.name} from recent list`}
-                      className="rounded p-1.5 text-vj-text-muted transition-colors hover:bg-vj-danger-soft hover:text-vj-danger-text cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
+          )}
+        </section>
       </div>
-    </div>
+    </DialogFrame>
   );
 }

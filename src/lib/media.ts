@@ -2,8 +2,10 @@ import type {
   AutosaveRecord,
   BlendMode,
   Clip,
+  ColorTag,
   Deck,
   GridSize,
+  LayerEffects,
   LayerState,
   MediaAsset,
   MediaType,
@@ -11,9 +13,11 @@ import type {
   ProjectData,
   ProjectTemplate,
   RecentProject,
+  TextLayerConfig,
+  TransitionType,
 } from '../types';
 
-export const APP_VERSION = '0.2.0';
+export const APP_VERSION = '0.2.1';
 
 export const VIDEO_EXTS = new Set(['.mp4', '.mov', '.avi', '.mkv', '.webm', '.wmv', '.m4v']);
 export const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif']);
@@ -28,6 +32,42 @@ export const BLEND_MODES: Array<{ value: BlendMode; label: string; compositeOp: 
   { value: 'multiply', label: 'Multiply', compositeOp: 'multiply' },
 ];
 
+export const TRANSITION_TYPES: Array<{ value: TransitionType; label: string }> = [
+  { value: 'crossfade', label: 'Crossfade' },
+  { value: 'dip-to-black', label: 'Dip to Black' },
+  { value: 'additive', label: 'Additive Fade' },
+  { value: 'wipe', label: 'Horizontal Wipe' },
+];
+
+export const COLOR_TAGS: Array<{ value: ColorTag; label: string; swatch: string; border: string }> = [
+  { value: 'none', label: 'None', swatch: 'transparent', border: '' },
+  { value: 'cyan', label: 'Cyan', swatch: '#2fc4d9', border: '#2fc4d9' },
+  { value: 'amber', label: 'Amber', swatch: '#f0a43a', border: '#f0a43a' },
+  { value: 'emerald', label: 'Emerald', swatch: '#22c55e', border: '#22c55e' },
+  { value: 'rose', label: 'Rose', swatch: '#f43f5e', border: '#f43f5e' },
+  { value: 'violet', label: 'Violet', swatch: '#a78bfa', border: '#a78bfa' },
+];
+
+export const DEFAULT_LAYER_EFFECTS: LayerEffects = {
+  brightness: 100,
+  contrast: 100,
+  saturation: 100,
+  hue: 0,
+  blur: 0,
+  invert: false,
+  mirror: false,
+};
+
+export const DEFAULT_TEXT_CONFIG: TextLayerConfig = {
+  text: 'VJexa Live',
+  fontSize: 72,
+  color: '#ffffff',
+  bgColor: '#000000',
+  bgOpacity: 55,
+  align: 'center',
+  position: 'bottom',
+};
+
 export const RESOLUTION_PRESETS: Array<{ label: string; width: number; height: number }> = [
   { label: '1280 × 720 (HD 16:9)', width: 1280, height: 720 },
   { label: '1920 × 1080 (Full HD 16:9)', width: 1920, height: 1080 },
@@ -41,8 +81,8 @@ export const PROJECT_TEMPLATES: ProjectTemplate[] = [
   {
     id: 'blank',
     name: 'Blank Show',
-    description: 'Single empty deck ready for fast clip loading with cut transitions.',
-    parallel: true,
+    description: 'Single empty deck in single-layer mode with cut transitions.',
+    parallel: false,
     defaultTransitionMs: 0,
     deckNames: ['Deck 1'],
   },
@@ -97,6 +137,177 @@ export function clamp(value: number, min: number, max: number): number {
 export function normalizeBlendMode(value: unknown): BlendMode {
   if (value === 'screen' || value === 'add' || value === 'multiply') return value;
   return 'normal';
+}
+
+export function normalizeTransitionType(value: unknown): TransitionType {
+  if (value === 'dip-to-black' || value === 'additive' || value === 'wipe') return value;
+  return 'crossfade';
+}
+
+export function normalizeColorTag(value: unknown): ColorTag {
+  if (
+    value === 'cyan' ||
+    value === 'amber' ||
+    value === 'emerald' ||
+    value === 'rose' ||
+    value === 'violet'
+  ) {
+    return value;
+  }
+  return 'none';
+}
+
+export function normalizeSpeed(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(clamp(n, 0.25, 2) * 100) / 100;
+}
+
+export function normalizeLayerEffects(input?: Partial<LayerEffects> | null): LayerEffects {
+  const e = input ?? {};
+  return {
+    brightness: Math.round(clamp(Number(e.brightness ?? 100), 0, 200)),
+    contrast: Math.round(clamp(Number(e.contrast ?? 100), 0, 200)),
+    saturation: Math.round(clamp(Number(e.saturation ?? 100), 0, 200)),
+    hue: Math.round(clamp(Number(e.hue ?? 0), 0, 360)),
+    blur: Math.round(clamp(Number(e.blur ?? 0), 0, 20) * 10) / 10,
+    invert: Boolean(e.invert),
+    mirror: Boolean(e.mirror),
+  };
+}
+
+export function normalizeTextConfig(input?: Partial<TextLayerConfig> | null): TextLayerConfig {
+  const t = input ?? {};
+  return {
+    text: typeof t.text === 'string' ? t.text : DEFAULT_TEXT_CONFIG.text,
+    fontSize: Math.round(clamp(Number(t.fontSize ?? DEFAULT_TEXT_CONFIG.fontSize), 18, 220)),
+    color: typeof t.color === 'string' && t.color ? t.color : DEFAULT_TEXT_CONFIG.color,
+    bgColor: typeof t.bgColor === 'string' && t.bgColor ? t.bgColor : DEFAULT_TEXT_CONFIG.bgColor,
+    bgOpacity: Math.round(clamp(Number(t.bgOpacity ?? DEFAULT_TEXT_CONFIG.bgOpacity), 0, 100)),
+    align: t.align === 'left' || t.align === 'right' ? t.align : 'center',
+    position: t.position === 'top' || t.position === 'center' ? t.position : 'bottom',
+  };
+}
+
+export function hasActiveEffects(effects?: Partial<LayerEffects> | null): boolean {
+  if (!effects) return false;
+  const e = normalizeLayerEffects(effects);
+  return (
+    e.brightness !== 100 ||
+    e.contrast !== 100 ||
+    e.saturation !== 100 ||
+    e.hue !== 0 ||
+    e.blur !== 0 ||
+    e.invert ||
+    e.mirror
+  );
+}
+
+/**
+ * Builds a CanvasRenderingContext2D.filter string for layer visual effects
+ * plus optional live audio-reactive brightness pulse (0..1).
+ */
+export function buildCanvasFilter(
+  effects?: Partial<LayerEffects> | null,
+  audioPulse = 0
+): string {
+  const e = normalizeLayerEffects(effects);
+  const parts: string[] = [];
+  const boost = audioPulse > 0.01 ? Math.round(audioPulse * 35) : 0;
+  if (e.brightness + boost !== 100) parts.push(`brightness(${e.brightness + boost}%)`);
+  if (e.contrast !== 100) parts.push(`contrast(${e.contrast}%)`);
+  if (e.saturation !== 100) parts.push(`saturate(${e.saturation}%)`);
+  if (e.hue !== 0) parts.push(`hue-rotate(${e.hue}deg)`);
+  if (e.blur > 0) parts.push(`blur(${e.blur}px)`);
+  if (e.invert) parts.push('invert(100%)');
+  return parts.length > 0 ? parts.join(' ') : 'none';
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) {
+    return `rgba(0, 0, 0, ${clamp(alpha, 0, 1)})`;
+  }
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${clamp(alpha, 0, 1)})`;
+}
+
+/**
+ * Shared live text/lower-third renderer used by both Preview and Remote Output canvases.
+ */
+export function drawTextOverlay(
+  ctx: CanvasRenderingContext2D,
+  cw: number,
+  ch: number,
+  rawConfig?: Partial<TextLayerConfig> | null
+): void {
+  const cfg = normalizeTextConfig(rawConfig);
+  const lines = cfg.text.split(/\r?\n/).filter((l) => l.length > 0);
+  if (lines.length === 0) return;
+
+  const scale = ch / 1080;
+  const fontPx = Math.max(12, Math.round(cfg.fontSize * scale));
+  const lineHeight = Math.round(fontPx * 1.24);
+  const padX = Math.round(fontPx * 0.55);
+  const padY = Math.round(fontPx * 0.3);
+  const marginX = Math.round(cw * 0.06);
+  const marginY = Math.round(ch * 0.08);
+
+  ctx.font = `700 ${fontPx}px "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = cfg.align;
+
+  const maxLineW = lines.reduce((acc, line) => Math.max(acc, ctx.measureText(line).width), 0);
+  const blockW = Math.min(cw - marginX, maxLineW + padX * 2);
+  const blockH = lines.length * lineHeight + padY * 2;
+
+  const boxX =
+    cfg.align === 'left'
+      ? marginX
+      : cfg.align === 'right'
+      ? cw - marginX - blockW
+      : (cw - blockW) / 2;
+
+  const boxY =
+    cfg.position === 'top'
+      ? marginY
+      : cfg.position === 'center'
+      ? (ch - blockH) / 2
+      : ch - marginY - blockH;
+
+  if (cfg.bgOpacity > 0) {
+    ctx.fillStyle = hexToRgba(cfg.bgColor, cfg.bgOpacity / 100);
+    const radius = Math.max(4, Math.round(fontPx * 0.16));
+    if (typeof ctx.roundRect === 'function') {
+      ctx.beginPath();
+      ctx.roundRect(boxX, boxY, blockW, blockH, radius);
+      ctx.fill();
+    } else {
+      ctx.fillRect(boxX, boxY, blockW, blockH);
+    }
+  }
+
+  ctx.fillStyle = cfg.color;
+  const textX =
+    cfg.align === 'left'
+      ? boxX + padX
+      : cfg.align === 'right'
+      ? boxX + blockW - padX
+      : boxX + blockW / 2;
+
+  lines.forEach((line, idx) => {
+    const lineY = boxY + padY + lineHeight * (idx + 0.5);
+    ctx.fillText(line, textX, lineY, Math.max(10, blockW - padX * 2));
+  });
 }
 
 export function normalizeGridSize(value: unknown): GridSize {
@@ -214,8 +425,11 @@ export function assetToClip(asset: MediaAsset): Clip {
     volume: asset.mediaType === 'video' ? 100 : 0,
     opacity: 100,
     blendMode: 'normal',
-    loop: asset.mediaType === 'video',
+    loop: false,
     mute: false,
+    speed: 1,
+    colorTag: 'none',
+    effects: { ...DEFAULT_LAYER_EFFECTS },
     fav: Boolean(asset.fav),
     thumbnail: asset.thumbnail,
   };
@@ -552,6 +766,12 @@ export function serializeProject(
         blendMode: normalizeBlendMode(c.blendMode),
         loop: c.loop,
         mute: c.mute,
+        speed: normalizeSpeed(c.speed),
+        inPointSec: c.inPointSec,
+        outPointSec: c.outPointSec,
+        effects: c.effects ? normalizeLayerEffects(c.effects) : undefined,
+        colorTag: c.colorTag && c.colorTag !== 'none' ? c.colorTag : undefined,
+        textConfig: c.textConfig ? normalizeTextConfig(c.textConfig) : undefined,
         fav: Boolean(c.fav),
       })),
     })),
@@ -568,6 +788,9 @@ export function serializeProject(
       blendMode: normalizeBlendMode(l.blendMode),
       loop: l.loop,
       mute: l.mute,
+      speed: normalizeSpeed(l.speed),
+      effects: l.effects ? normalizeLayerEffects(l.effects) : undefined,
+      textConfig: l.textConfig ? normalizeTextConfig(l.textConfig) : undefined,
     })),
   };
 }
@@ -664,8 +887,22 @@ export function parseProjectJson(text: string): ProjectData {
         volume: clamp(typeof c.volume === 'number' ? c.volume : inferredType === 'video' ? 100 : 0, 0, 100),
         opacity: clamp(typeof c.opacity === 'number' ? c.opacity : 100, 0, 100),
         blendMode: normalizeBlendMode(c.blendMode),
-        loop: typeof c.loop === 'boolean' ? c.loop : inferredType === 'video',
+        loop: typeof c.loop === 'boolean' ? c.loop : false,
         mute: Boolean(c.mute),
+        speed: normalizeSpeed(c.speed),
+        inPointSec:
+          typeof c.inPointSec === 'number' && Number.isFinite(c.inPointSec) && c.inPointSec >= 0
+            ? c.inPointSec
+            : undefined,
+        outPointSec:
+          typeof c.outPointSec === 'number' && Number.isFinite(c.outPointSec) && c.outPointSec > 0
+            ? c.outPointSec
+            : undefined,
+        effects: c.effects ? normalizeLayerEffects(c.effects as Partial<LayerEffects>) : undefined,
+        colorTag: normalizeColorTag(c.colorTag),
+        textConfig: c.textConfig
+          ? normalizeTextConfig(c.textConfig as Partial<TextLayerConfig>)
+          : undefined,
         fav: Boolean(c.fav),
       };
     }),
@@ -723,7 +960,7 @@ export function parseProjectJson(text: string): ProjectData {
     appVersion: typeof raw.appVersion === 'string' ? raw.appVersion : undefined,
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : 'show.json',
     savedAt: typeof raw.savedAt === 'string' ? raw.savedAt : new Date().toISOString(),
-    parallel: raw.parallel !== undefined ? Boolean(raw.parallel) : true,
+    parallel: raw.parallel !== undefined ? Boolean(raw.parallel) : false,
     masterOpacity: clamp(typeof raw.masterOpacity === 'number' ? raw.masterOpacity : 100, 0, 100),
     masterVolume: clamp(typeof raw.masterVolume === 'number' ? raw.masterVolume : 100, 0, 100),
     masterMute: Boolean(raw.masterMute),

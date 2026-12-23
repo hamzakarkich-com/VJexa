@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  Archive,
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   FilePlus2,
@@ -21,24 +25,33 @@ import {
   Pause,
   Play,
   Plus,
+  Redo2,
   RotateCcw,
   Save,
   Search,
   Settings,
+  Sliders,
   Square,
   Star,
   Trash2,
+  Type,
+  Undo2,
   Upload,
+  Video,
   Volume2,
   VolumeX,
+  X,
+  Zap,
 } from 'lucide-react';
 import type {
   AutosaveRecord,
   AvailableUpdateInfo,
   BlendMode,
   Clip,
+  ColorTag,
   Deck,
   GridSize,
+  LayerEffects,
   LayerState,
   MediaAsset,
   MonitorInfo,
@@ -49,6 +62,8 @@ import type {
   RemoteAnnouncement,
   RemoteConfig,
   ShortcutActionName,
+  TextLayerConfig,
+  TransitionType,
   UpdatePreferences,
   UpdateStatus,
   UpdaterStatusInfo,
@@ -57,7 +72,10 @@ import {
   ACCEPT_MEDIA_ATTR,
   APP_VERSION,
   BLEND_MODES,
+  COLOR_TAGS,
+  DEFAULT_LAYER_EFFECTS,
   PROJECT_TEMPLATES,
+  TRANSITION_TYPES,
   assetToClip,
   clearAutosave,
   createDeck,
@@ -68,9 +86,12 @@ import {
   getExtension,
   getFileName,
   getFolderName,
+  hasActiveEffects,
   loadAutosave,
   loadLocalPreferences,
   loadRecentProjects,
+  normalizeLayerEffects,
+  normalizeSpeed,
   parseProjectJson,
   probeAndThumbnail,
   removeRecentProject,
@@ -116,7 +137,19 @@ import { RemoteOutputWindow } from './components/RemoteOutputWindow';
 import { SettingsDialog } from './components/SettingsDialog';
 import { ContextMenu } from './components/ContextMenu';
 import { ConfirmDialog, TemplatesDialog, TextInputDialog } from './components/Dialogs';
-import { AnnouncementBar, UpdateNotificationBanner } from './components/UpdateCenter';
+import { AnnouncementBar } from './components/UpdateCenter';
+import { CameraLayerDialog, MidiDialog, TextLayerDialog } from './components/StudioPanels';
+import { AudioReactiveEngine, TapBpmTracker } from './lib/audioReactive';
+import {
+  MIDI_TARGETS,
+  MidiController,
+  type MidiActionTarget,
+  type MidiInputInfo,
+  type MidiMapping,
+  loadMidiMappings,
+  saveMidiMappings,
+} from './lib/midi';
+import { createZipBlob, sanitizeArchiveFilename, triggerBlobDownload } from './lib/zipExport';
 import {
   dismissAnnouncementId,
   filterActiveAnnouncements,
@@ -128,7 +161,6 @@ import {
   checkForUpdates,
   downloadAndInstallUpdate,
   getNativeUpdaterStatus,
-  isUpdateSnoozed,
   loadUpdatePreferences,
   saveUpdatePreferences,
   snoozeUpdateVersion,
@@ -146,8 +178,8 @@ const TRANSITIONS = [
 ];
 
 const GRID_COLUMNS: Record<GridSize, string> = {
-  compact: 'grid-cols-[repeat(auto-fill,minmax(136px,1fr))]',
-  normal: 'grid-cols-[repeat(auto-fill,minmax(176px,1fr))]',
+  compact: 'grid-cols-[repeat(auto-fill,minmax(152px,1fr))]',
+  normal: 'grid-cols-[repeat(auto-fill,minmax(184px,1fr))]',
   large: 'grid-cols-[repeat(auto-fill,minmax(236px,1fr))]',
 };
 
@@ -211,14 +243,37 @@ function VJexaStudio() {
     loadAutosave()
   );
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
-  const [parallel, setParallel] = useState(true);
+  const [parallel, setParallel] = useState(false);
   const [fadeMs, setFadeMs] = useState<number>(initialSettings.defaultTransitionMs);
+  const [transitionType, setTransitionType] = useState<TransitionType>('crossfade');
   const [blackout, setBlackout] = useState(false);
+  const [flashActive, setFlashActive] = useState(false);
   const [masterOpacity, setMasterOpacity] = useState(100);
   const [masterVolume, setMasterVolume] = useState(100);
   const [masterMute, setMasterMute] = useState(false);
   const [outputOpen, setOutputOpen] = useState(false);
   const [nativeOutputActive, setNativeOutputActive] = useState(false);
+
+  // Audio-reactive, BPM, MIDI & overlay tool states
+  const [bpm, setBpm] = useState(0);
+  const [audioReactOn, setAudioReactOn] = useState(false);
+  const [audioEnergy, setAudioEnergy] = useState(0);
+  const [showEffects, setShowEffects] = useState(false);
+  const [textDialogOpen, setTextDialogOpen] = useState(false);
+  const [editingTextLayerId, setEditingTextLayerId] = useState<string | null>(null);
+  const [cameraDialogOpen, setCameraDialogOpen] = useState(false);
+  const [midiDialogOpen, setMidiDialogOpen] = useState(false);
+  const [midiConnected, setMidiConnected] = useState(false);
+  const [midiInputs, setMidiInputs] = useState<MidiInputInfo[]>([]);
+  const [midiMappings, setMidiMappings] = useState<MidiMapping[]>(() => loadMidiMappings());
+  const [midiLearningTarget, setMidiLearningTarget] = useState<MidiActionTarget | null>(null);
+  const [midiError, setMidiError] = useState<string | null>(null);
+
+  // Undo / Redo history for deck & clip edits
+  const [undoStack, setUndoStack] = useState<Deck[][]>([]);
+  const [redoStack, setRedoStack] = useState<Deck[][]>([]);
+  const skipHistoryRef = useRef(false);
+  const prevDecksSnapshotRef = useRef<Deck[] | null>(null);
 
   // Filters & navigation
   const [sidebarSearch, setSidebarSearch] = useState('');
@@ -226,7 +281,7 @@ function VJexaStudio() {
   const [selectedFolder, setSelectedFolder] = useState<string>('__ALL__');
   const [cleanSnapshot, setCleanSnapshot] = useState(() =>
     snapshotProjectState([], [initialDeck], initialSettings, {
-      parallel: true,
+      parallel: false,
       masterOpacity: 100,
       masterVolume: 100,
       masterMute: false,
@@ -275,6 +330,9 @@ function VJexaStudio() {
   const relinkFileRef = useRef<HTMLInputElement | null>(null);
   const relinkTargetPathRef = useRef<string | null>(null);
   const statusTimerRef = useRef<number | null>(null);
+  const tapBpmRef = useRef<TapBpmTracker>(new TapBpmTracker());
+  const audioReactRef = useRef<AudioReactiveEngine>(new AudioReactiveEngine());
+  const midiRef = useRef<MidiController>(new MidiController());
 
   const revokeAllBlobUrls = useCallback(() => {
     mediaUrlMapRef.current.forEach((u) => {
@@ -295,6 +353,102 @@ function VJexaStudio() {
         statusTimerRef.current = null;
       }, durationMs);
     }
+  }, []);
+
+  // Track deck/clip edits cleanly for Undo / Redo (max 30 states)
+  useEffect(() => {
+    if (prevDecksSnapshotRef.current === null) {
+      prevDecksSnapshotRef.current = decks;
+      return;
+    }
+    if (skipHistoryRef.current) {
+      skipHistoryRef.current = false;
+      prevDecksSnapshotRef.current = decks;
+      return;
+    }
+    const prev = prevDecksSnapshotRef.current;
+    prevDecksSnapshotRef.current = decks;
+    setUndoStack((s) => [...s.slice(-29), prev]);
+    setRedoStack([]);
+  }, [decks]);
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return;
+    const target = undoStack[undoStack.length - 1];
+    skipHistoryRef.current = true;
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev.slice(-29), decks]);
+    setDecks(target);
+    showStatus('Undid last deck edit', 2200);
+  }, [undoStack, decks, showStatus]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const target = redoStack[redoStack.length - 1];
+    skipHistoryRef.current = true;
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev.slice(-29), decks]);
+    setDecks(target);
+    showStatus('Redid deck edit', 2200);
+  }, [redoStack, decks, showStatus]);
+
+  // Audio-reactive live sampling loop
+  useEffect(() => {
+    if (!audioReactOn) {
+      audioReactRef.current.stop();
+      engine.setAudioPulse(0);
+      setAudioEnergy(0);
+      return;
+    }
+    let raf = 0;
+    let active = true;
+    const tick = () => {
+      if (!active) return;
+      const energy = audioReactRef.current.sampleEnergy();
+      setAudioEnergy(energy);
+      engine.setAudioPulse(energy);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      active = false;
+      cancelAnimationFrame(raf);
+      engine.setAudioPulse(0);
+    };
+  }, [audioReactOn, engine]);
+
+  const toggleAudioReact = useCallback(async () => {
+    if (audioReactOn) {
+      setAudioReactOn(false);
+      showStatus('Audio-reactive disabled', 2000);
+      return;
+    }
+    try {
+      await audioReactRef.current.start();
+      setAudioReactOn(true);
+      showStatus('Audio-reactive listening (mic / line-in)', 3000);
+    } catch (err) {
+      showStatus(
+        err instanceof Error ? `Audio input error: ${err.message}` : 'Microphone permission denied',
+        5000
+      );
+    }
+  }, [audioReactOn, showStatus]);
+
+  const handleTapBpm = useCallback(() => {
+    const next = tapBpmRef.current.tap();
+    setBpm(next);
+    if (next > 0) showStatus(`BPM: ${next}`, 2000);
+  }, [showStatus]);
+
+  // Clean up audio & MIDI on unmount
+  useEffect(() => {
+    const audio = audioReactRef.current;
+    const midi = midiRef.current;
+    return () => {
+      audio.stop();
+      midi.disconnect();
+    };
   }, []);
 
   // Wire PlaybackEngine lifecycle
@@ -489,15 +643,6 @@ function VJexaStudio() {
     [remoteConfig, dismissedAnnouncementIds]
   );
 
-  const showUpdateBanner = useMemo(() => {
-    if (!availableUpdate || updateStatus === 'disabled-by-policy') return false;
-    if (updateStatus === 'downloading' || updateStatus === 'installing' || updateStatus === 'restarting') {
-      return true;
-    }
-    if (!availableUpdate.allowSkip) return true;
-    return !isUpdateSnoozed(availableUpdate.version, updatePrefs);
-  }, [availableUpdate, updateStatus, updatePrefs]);
-
   // Initial updater status + startup & periodic update checks
   useEffect(() => {
     let active = true;
@@ -651,6 +796,7 @@ function VJexaStudio() {
             : m
         )
       );
+      skipHistoryRef.current = true;
       setDecks((prev) =>
         prev.map((d) => ({
           ...d,
@@ -1121,6 +1267,9 @@ function VJexaStudio() {
       setProjectName(fileName);
       setProjectPath(filePath);
       setMedia(loadedMedia);
+      skipHistoryRef.current = true;
+      setUndoStack([]);
+      setRedoStack([]);
       setDecks(loadedDecks);
       setActiveDeckId(loadedDecks[0].id);
       setSelectedClipId(null);
@@ -1239,6 +1388,9 @@ function VJexaStudio() {
         setProjectName(`${template.name}.json`);
         setProjectPath(undefined);
         setMedia([]);
+        skipHistoryRef.current = true;
+        setUndoStack([]);
+        setRedoStack([]);
         setDecks(createdDecks);
         setActiveDeckId(createdDecks[0].id);
         setSelectedClipId(null);
@@ -1463,6 +1615,7 @@ function VJexaStudio() {
           err instanceof Error ? `Output window error: ${err.message}` : 'Failed to open output window',
           5000
         );
+        return;
       }
     }
 
@@ -1589,6 +1742,18 @@ function VJexaStudio() {
 
       if (isTyping && !e.ctrlKey && !e.metaKey) return;
 
+      if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
       if (!e.ctrlKey && !e.metaKey && !e.altKey && RESERVED_KEYS.has(e.key)) {
         const idx = parseInt(e.key, 10) - 1;
         const clip = activeDeck.clips[idx];
@@ -1630,6 +1795,155 @@ function VJexaStudio() {
     toggleOutput,
     addDeck,
     triggerClip,
+    handleUndo,
+    handleRedo,
+    showStatus,
+  ]);
+
+  // Wire Web MIDI controller messages to live actions and MIDI Learn
+  useEffect(() => {
+    midiRef.current.setHandlers(
+      (ev) => {
+        if (midiLearningTarget) {
+          const friendlyLabel =
+            MIDI_TARGETS.find((t) => t.target === midiLearningTarget)?.label ?? midiLearningTarget;
+          const entry: MidiMapping = {
+            id: uid(),
+            target: midiLearningTarget,
+            label: friendlyLabel,
+            type: ev.type,
+            channel: ev.channel,
+            number: ev.number,
+          };
+          setMidiMappings((prev) => {
+            const next = [...prev.filter((m) => m.target !== midiLearningTarget), entry];
+            saveMidiMappings(next);
+            return next;
+          });
+          setMidiLearningTarget(null);
+          showStatus(`Mapped MIDI ${ev.type.toUpperCase()} Ch ${ev.channel} #${ev.number}`, 2500);
+          return;
+        }
+        const match = midiMappings.find(
+          (m) => m.type === ev.type && m.channel === ev.channel && m.number === ev.number
+        );
+        if (!match) return;
+
+        if (match.target === 'flash') {
+          setFlashActive(ev.pressed);
+          engine.setFlash(ev.pressed);
+        } else if (match.target === 'masterOpacity') {
+          engine.setMasterOpacity(Math.round(ev.value * 100));
+        } else if (match.target === 'masterVolume') {
+          engine.setMasterVolume(Math.round(ev.value * 100));
+        } else if (match.target === 'layerOpacity' && selectedLayerId) {
+          engine.updateLayer(selectedLayerId, { opacity: Math.round(ev.value * 100) });
+        } else if (match.target === 'layerSpeed' && selectedLayerId) {
+          engine.updateLayer(selectedLayerId, { speed: Math.round((0.25 + ev.value * 1.75) * 100) / 100 });
+        } else if (ev.pressed) {
+          if (match.target === 'blackout') engine.setBlackout(!engine.getBlackout());
+          else if (match.target === 'stopAll') engine.stopAll();
+          else if (match.target === 'pauseAll') engine.pauseAll();
+          else if (match.target === 'resumeAll') engine.resumeAll();
+          else if (match.target.startsWith('clip:')) {
+            const idx = parseInt(match.target.slice(5), 10) - 1;
+            const clip = activeDeck.clips[idx];
+            if (clip) {
+              setSelectedClipId(clip.id);
+              triggerClip(clip);
+            }
+          }
+        }
+      },
+      (inputs) => {
+        setMidiInputs(inputs);
+        setMidiConnected(inputs.length > 0);
+      }
+    );
+  }, [midiLearningTarget, midiMappings, selectedLayerId, activeDeck, engine, triggerClip, showStatus]);
+
+  // Export portable Collect Media ZIP bundle (show.json + available media files + README)
+  const handleExportShowZip = useCallback(async () => {
+    const encoder = new TextEncoder();
+    const entries: Array<{ name: string; data: Uint8Array }> = [];
+    const pathRewrite = new Map<string, string>();
+    let skipped = 0;
+
+    showStatus('Preparing show archive…', 0);
+    for (const asset of media) {
+      const url = mediaUrlMapRef.current.get(asset.path) || asset.url;
+      if (!url) {
+        skipped += 1;
+        continue;
+      }
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('fetch failed');
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const safeName = sanitizeArchiveFilename(getFileName(asset.path));
+        let entryName = `media/${safeName}`;
+        let counter = 1;
+        while (entries.some((e) => e.name === entryName)) {
+          const ext = getExtension(safeName);
+          const base = stripExtension(safeName);
+          entryName = `media/${base}_${counter}${ext}`;
+          counter += 1;
+        }
+        entries.push({ name: entryName, data: buf });
+        pathRewrite.set(asset.path, entryName);
+      } catch {
+        skipped += 1;
+      }
+    }
+
+    const baseData = serializeProject(
+      projectName,
+      media.map((m) => ({ ...m, path: pathRewrite.get(m.path) ?? m.path })),
+      decks.map((d) => ({
+        ...d,
+        clips: d.clips.map((c) => ({ ...c, path: pathRewrite.get(c.path) ?? c.path })),
+      })),
+      layers,
+      parallel,
+      masterOpacity,
+      masterVolume,
+      masterMute,
+      fadeMs,
+      settings
+    );
+    entries.unshift({
+      name: 'show.json',
+      data: encoder.encode(JSON.stringify(baseData, null, 2)),
+    });
+    entries.push({
+      name: 'README.txt',
+      data: encoder.encode(
+        `VJexa Show Bundle (${projectName})\n` +
+          `Generated with VJexa v${APP_VERSION}\n\n` +
+          `Extract this ZIP on any Windows PC, open show.json in VJexa, and relink any file inside ./media if prompted.\n`
+      ),
+    });
+
+    const blob = createZipBlob(entries);
+    const zipBase = projectName.replace(/\.json$/i, '') || 'vjexa-show';
+    triggerBlobDownload(blob, `${sanitizeArchiveFilename(zipBase)}-bundle.zip`);
+    showStatus(
+      skipped > 0
+        ? `Exported bundle (${entries.length - 2} media files · ${skipped} skipped)`
+        : `Exported show bundle (${entries.length - 2} media files)`,
+      4500
+    );
+  }, [
+    media,
+    decks,
+    layers,
+    parallel,
+    masterOpacity,
+    masterVolume,
+    masterMute,
+    fadeMs,
+    settings,
+    projectName,
     showStatus,
   ]);
 
@@ -1749,29 +2063,13 @@ function VJexaStudio() {
         onDismiss={(id) => setDismissedAnnouncementIds(dismissAnnouncementId(id))}
       />
 
-      {/* In-App Update Notification Banner */}
-      {showUpdateBanner && availableUpdate && (
-        <UpdateNotificationBanner
-          status={updateStatus}
-          updateInfo={availableUpdate}
-          progress={updateProgress}
-          errorMessage={updateStatus === 'error' ? updateMessage : null}
-          onUpdateNow={handleUpdateNow}
-          onRemindLater={handleRemindLater}
-          onOpenUpdateCenter={() => {
-            setSettingsInitialTab('updates');
-            setSettingsOpen(true);
-          }}
-        />
-      )}
-
       {/* Crash Recovery Banner */}
       {recoveryCandidate && (
         <div
           role="status"
-          className="flex shrink-0 items-center justify-between gap-3 border-b border-vj-secondary-border bg-vj-secondary-soft px-4 py-1.5 text-[12px] text-[#f6d9a6]"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-vj-secondary-border bg-vj-secondary-soft px-4 py-1.5 text-[12px] text-vj-warning-pale"
         >
-          <span className="truncate">
+          <span className="min-w-0 truncate">
             Recovered unsaved session: <strong className="font-semibold text-vj-text">{recoveryCandidate.projectName}</strong>{' '}
             <span className="font-mono text-[11px] tabular-nums text-vj-secondary-text">
               · {new Date(recoveryCandidate.savedAt).toLocaleString()}
@@ -1785,7 +2083,7 @@ function VJexaStudio() {
                 setRecoveryCandidate(null);
                 void applyProjectData(candidate.data, candidate.projectName, candidate.projectPath);
               }}
-              className="flex items-center gap-1 rounded bg-vj-primary px-2.5 py-1 text-[11px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover cursor-pointer"
+              className="vj-btn vj-btn-sm vj-btn-primary"
             >
               <RotateCcw className="h-3 w-3" />
               Restore
@@ -1796,7 +2094,7 @@ function VJexaStudio() {
                 clearAutosave();
                 setRecoveryCandidate(null);
               }}
-              className="rounded border border-vj-secondary-border px-2.5 py-1 text-[11px] text-[#f6d9a6] transition-colors hover:bg-vj-surface-elevated cursor-pointer"
+              className="vj-btn vj-btn-sm border border-vj-secondary-border bg-transparent text-vj-warning-pale hover:bg-vj-surface-elevated"
             >
               Discard
             </button>
@@ -1805,26 +2103,26 @@ function VJexaStudio() {
       )}
 
       {/* Top Toolbar */}
-      <header className="relative flex h-[50px] shrink-0 items-center justify-between gap-2 border-b border-vj-border bg-vj-surface-dim px-2.5 sm:gap-4 sm:px-4">
+      <header className="relative flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-vj-border bg-vj-surface-dim px-3 sm:gap-4 sm:px-4">
         <div className="vj-brand-line pointer-events-none absolute inset-x-0 top-0 h-[2px] opacity-90" />
 
         {/* Brand + Project Name */}
-        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
           <button
             type="button"
             onClick={() => setShowLibrary((v) => !v)}
             aria-pressed={showLibrary}
             aria-label={showLibrary ? 'Hide media library' : 'Show media library'}
             title={showLibrary ? 'Hide media library' : 'Show media library'}
-            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors cursor-pointer ${
+            className={`vj-icon-btn ${
               showLibrary
-                ? 'border-vj-border-strong bg-vj-surface-elevated text-vj-text-secondary hover:text-vj-text'
-                : 'border-transparent text-vj-text-muted hover:bg-vj-surface-elevated hover:text-vj-text'
+                ? 'border-vj-border-strong bg-vj-surface-elevated text-vj-text'
+                : 'text-vj-text-muted'
             }`}
           >
-            <PanelLeft className="h-3.5 w-3.5" />
+            <PanelLeft className="h-4 w-4" />
           </button>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2 pl-0.5">
             <img src="/assets/logo.png" alt="VJexa" className="h-7 w-7 rounded-md object-contain" />
             <span className="text-[15px] font-bold tracking-tight text-vj-text whitespace-nowrap">
               VJexa
@@ -1844,21 +2142,46 @@ function VJexaStudio() {
                 onConfirm: (v) => setProjectName(v.endsWith('.json') ? v : `${v}.json`),
               })
             }
-            className="hidden min-w-0 max-w-[140px] truncate text-[13px] font-medium text-vj-text-secondary transition-colors hover:text-vj-text sm:inline lg:max-w-[260px] cursor-pointer"
+            className="hidden h-8 min-w-0 max-w-[148px] items-center truncate rounded-md px-2 text-[13px] font-medium text-vj-text-secondary transition-colors hover:bg-vj-surface-elevated hover:text-vj-text sm:inline-flex lg:max-w-[240px] cursor-pointer"
             title="Click to rename project"
           >
-            {projectName}
-            {isDirty ? ' *' : ''}
+            <span className="truncate">
+              {projectName}
+              {isDirty ? ' *' : ''}
+            </span>
           </button>
         </div>
 
-        {/* Center Actions */}
-        <nav aria-label="Project controls" className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+        {/* Center Actions — grouped with hairline dividers */}
+        <nav aria-label="Project controls" className="flex shrink-0 items-center gap-1">
+          <div className="hidden items-center gap-0.5 sm:flex">
+            <button
+              type="button"
+              disabled={undoStack.length === 0}
+              title="Undo (Ctrl+Z)"
+              aria-label="Undo"
+              onClick={handleUndo}
+              className="vj-icon-btn"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={redoStack.length === 0}
+              title="Redo (Ctrl+Y)"
+              aria-label="Redo"
+              onClick={handleRedo}
+              className="vj-icon-btn"
+            >
+              <Redo2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <span className="vj-divider-v mx-1 hidden sm:inline-block" aria-hidden="true" />
           {[
             { label: 'New', icon: FilePlus2, onClick: newProject, title: 'New project / templates / recent (Ctrl+N)' },
             { label: 'Open', icon: FolderOpen, onClick: openProject, title: 'Open project (Ctrl+O)' },
             { label: 'Save', icon: Save, onClick: () => saveProject(false), title: 'Save project (Ctrl+S)' },
-            { label: 'Settings', icon: Settings, onClick: () => setSettingsOpen(true), title: 'Settings, shortcuts & engine diagnostics' },
+            { label: 'Pack', icon: Archive, onClick: () => void handleExportShowZip(), title: 'Collect Media & export portable ZIP bundle' },
           ].map((btn) => {
             const Icon = btn.icon;
             return (
@@ -1868,26 +2191,51 @@ function VJexaStudio() {
                 title={btn.title}
                 aria-label={btn.label}
                 onClick={btn.onClick}
-                className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[12px] font-medium text-vj-text-secondary whitespace-nowrap shrink-0 transition-colors hover:bg-vj-surface-elevated hover:text-vj-text sm:px-2.5 cursor-pointer"
+                className="vj-btn vj-btn-ghost px-2 lg:px-2.5"
               >
                 <Icon className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">{btn.label}</span>
+                <span className="hidden lg:inline">{btn.label}</span>
+              </button>
+            );
+          })}
+          <span className="vj-divider-v mx-1 hidden md:inline-block" aria-hidden="true" />
+          {[
+            { label: 'MIDI', icon: Sliders, onClick: () => setMidiDialogOpen(true), title: 'Configure MIDI controller & mappings' },
+            { label: 'Settings', icon: Settings, onClick: () => setSettingsOpen(true), title: 'Settings, shortcuts & engine diagnostics' },
+          ].map((btn) => {
+            const Icon = btn.icon;
+            const activeMidi = btn.label === 'MIDI' && midiConnected;
+            return (
+              <button
+                key={btn.label}
+                type="button"
+                title={btn.title}
+                aria-label={btn.label}
+                onClick={btn.onClick}
+                className={`vj-btn px-2 lg:px-2.5 ${
+                  activeMidi
+                    ? 'border border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
+                    : 'vj-btn-ghost'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">{btn.label}</span>
               </button>
             );
           })}
         </nav>
 
         {/* Right Primary Output Control */}
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             aria-pressed={outputOpen}
             onClick={toggleOutput}
             title={outputOpen ? 'Close Output' : 'Open Output'}
-            className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] font-semibold whitespace-nowrap shrink-0 transition-colors sm:px-3.5 cursor-pointer ${
+            className={`vj-btn px-2.5 sm:px-3.5 ${
               outputOpen
-                ? 'border border-vj-primary bg-vj-primary-soft text-vj-primary-text hover:bg-vj-primary-border/40'
-                : 'bg-vj-primary text-vj-on-brand hover:bg-vj-primary-hover'
+                ? 'border border-vj-primary bg-vj-primary-soft font-semibold text-vj-primary-text hover:bg-vj-primary-border/40'
+                : 'vj-btn-primary'
             }`}
           >
             {outputOpen ? <MonitorOff className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
@@ -1899,13 +2247,13 @@ function VJexaStudio() {
             aria-pressed={showInspector}
             aria-label={showInspector ? 'Hide preview and layers' : 'Show preview and layers'}
             title={showInspector ? 'Hide preview and layers' : 'Show preview and layers'}
-            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors cursor-pointer ${
+            className={`vj-icon-btn ${
               showInspector
-                ? 'border-vj-border-strong bg-vj-surface-elevated text-vj-text-secondary hover:text-vj-text'
-                : 'border-transparent text-vj-text-muted hover:bg-vj-surface-elevated hover:text-vj-text'
+                ? 'border-vj-border-strong bg-vj-surface-elevated text-vj-text'
+                : 'text-vj-text-muted'
             }`}
           >
-            <PanelRight className="h-3.5 w-3.5" />
+            <PanelRight className="h-4 w-4" />
           </button>
         </div>
       </header>
@@ -1917,48 +2265,79 @@ function VJexaStudio() {
           aria-label="Media library"
           className={`${
             showLibrary ? 'flex' : 'hidden'
-          } w-[216px] shrink-0 flex-col border-r border-vj-border bg-vj-surface lg:w-[240px] xl:w-[268px] max-md:fixed max-md:top-[50px] max-md:bottom-[26px] max-md:left-0 max-md:z-30 max-md:w-[min(280px,86vw)] max-md:shadow-2xl`}
+          } w-[228px] shrink-0 flex-col border-r border-vj-border bg-vj-surface lg:w-[252px] xl:w-[272px] max-md:fixed max-md:top-[52px] max-md:bottom-[28px] max-md:left-0 max-md:z-30 max-md:w-[min(284px,86vw)] max-md:shadow-2xl`}
         >
-          <div className="flex items-center gap-2 border-b border-vj-border p-3">
-            <button
-              type="button"
-              onClick={() => void handleImportFilesClick()}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:border-vj-primary hover:bg-vj-primary-soft whitespace-nowrap cursor-pointer"
-            >
-              <Upload className="h-3.5 w-3.5 text-vj-primary" />
-              Import
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleImportFolderClick()}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] font-medium text-vj-text transition-colors hover:border-vj-secondary hover:bg-vj-secondary-soft whitespace-nowrap cursor-pointer"
-            >
-              <FolderInput className="h-3.5 w-3.5 text-vj-secondary" />
-              Folder
-            </button>
+          <div className="border-b border-vj-border p-3">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => void handleImportFilesClick()}
+                className="vj-btn vj-btn-secondary w-full hover:border-vj-primary hover:bg-vj-primary-soft"
+              >
+                <Upload className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
+                Import
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleImportFolderClick()}
+                className="vj-btn vj-btn-secondary w-full hover:border-vj-secondary hover:bg-vj-secondary-soft"
+              >
+                <FolderInput className="h-3.5 w-3.5 shrink-0 text-vj-secondary" />
+                Folder
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingTextLayerId(null);
+                  setTextDialogOpen(true);
+                }}
+                className="vj-btn vj-btn-secondary w-full hover:border-vj-primary hover:bg-vj-primary-soft"
+              >
+                <Type className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
+                Text
+              </button>
+              <button
+                type="button"
+                onClick={() => setCameraDialogOpen(true)}
+                className="vj-btn vj-btn-secondary w-full hover:border-vj-secondary hover:bg-vj-secondary-soft"
+              >
+                <Video className="h-3.5 w-3.5 shrink-0 text-vj-secondary" />
+                Camera
+              </button>
+            </div>
           </div>
 
           <div className="space-y-2 border-b border-vj-border p-3">
             <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-vj-text-muted" />
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-vj-text-muted" />
               <input
                 type="text"
                 aria-label="Search media library"
                 value={sidebarSearch}
                 onChange={(e) => setSidebarSearch(e.target.value)}
                 placeholder="Search media..."
-                className="w-full rounded-md border border-vj-border bg-vj-canvas py-1.5 pl-8 pr-2.5 text-[12px] text-vj-text placeholder-vj-text-faint outline-none transition-colors focus:border-vj-primary"
+                className="vj-input pl-8 pr-7"
               />
+              {sidebarSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarSearch('')}
+                  aria-label="Clear search"
+                  className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-vj-text-muted hover:bg-vj-surface-elevated hover:text-vj-text cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </div>
 
-            <div className="flex items-center gap-1 rounded-md border border-vj-border bg-vj-canvas p-1">
+            <div className="grid grid-cols-3 gap-1 rounded-md border border-vj-border bg-vj-canvas p-1">
               {(['all', 'video', 'image'] as const).map((mode) => (
                 <button
                   key={mode}
                   type="button"
                   aria-pressed={mediaTypeFilter === mode}
                   onClick={() => setMediaTypeFilter(mode)}
-                  className={`flex-1 rounded py-1 text-[11px] font-medium capitalize transition-colors cursor-pointer ${
+                  className={`h-6 rounded text-[11px] font-medium capitalize transition-colors cursor-pointer ${
                     mediaTypeFilter === mode
                       ? 'bg-vj-primary-soft text-vj-primary-text'
                       : 'text-vj-text-muted hover:text-vj-text'
@@ -1971,7 +2350,8 @@ function VJexaStudio() {
           </div>
 
           {/* Folder Tree */}
-          <div className="max-h-[148px] shrink-0 overflow-y-auto border-b border-vj-border px-2 py-2">
+          <div className="max-h-[168px] shrink-0 overflow-y-auto border-b border-vj-border px-2.5 py-2">
+            <div className="vj-section-label mb-1 px-2">Library</div>
             {[
               { id: '__ALL__', label: 'All Media', count: media.length, icon: Layers },
               {
@@ -2023,7 +2403,7 @@ function VJexaStudio() {
           </div>
 
           {/* Imported Media File List */}
-          <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
             {filteredMedia.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center px-4 text-center">
                 <Film className="mb-2 h-6 w-6 text-vj-border-strong" />
@@ -2034,7 +2414,14 @@ function VJexaStudio() {
                 </p>
               </div>
             ) : (
-              <div className="space-y-1">
+              <div>
+                <div className="vj-section-label mb-1.5 flex items-center justify-between px-1.5">
+                  <span>Media</span>
+                  <span className="font-mono text-[10px] font-normal tabular-nums text-vj-text-faint">
+                    {filteredMedia.length}
+                  </span>
+                </div>
+                <div className="space-y-1">
                 {filteredMedia.map((asset) => (
                   <div
                     key={asset.id}
@@ -2062,9 +2449,9 @@ function VJexaStudio() {
                       <div className="truncate text-[12px] font-medium text-vj-text">
                         {asset.name}
                       </div>
-                      <div className="flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-vj-text-muted">
+                      <div className="truncate font-mono text-[11px] tabular-nums text-vj-text-muted">
                         <span className="capitalize">{asset.mediaType}</span>
-                        <span aria-hidden="true">·</span>
+                        <span className="mx-1 text-vj-border-strong" aria-hidden="true">·</span>
                         <span className={!asset.available ? 'text-vj-danger-text' : ''}>
                           {asset.available ? asset.duration || asset.extension.slice(1) : 'Missing'}
                         </span>
@@ -2086,13 +2473,14 @@ function VJexaStudio() {
                         title="Add to active deck"
                         aria-label={`Add ${asset.name} to active deck`}
                         onClick={() => addAssetToDeck(asset)}
-                        className="shrink-0 rounded p-1 text-vj-text-muted opacity-0 transition-all group-hover:opacity-100 focus:opacity-100 hover:bg-vj-primary-soft hover:text-vj-primary cursor-pointer"
+                        className="vj-icon-btn vj-icon-btn-sm opacity-50 transition-opacity group-hover:opacity-100 hover:bg-vj-primary-soft hover:text-vj-primary"
                       >
                         <Plus className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
                 ))}
+                </div>
               </div>
             )}
           </div>
@@ -2101,7 +2489,7 @@ function VJexaStudio() {
         {/* Central Workspace: Deck Tabs + Clip Grid + Transport */}
         <main className="flex min-w-0 flex-1 flex-col bg-vj-canvas">
           {/* Deck Tab Bar */}
-          <div className="flex h-[42px] shrink-0 items-center justify-between gap-2 border-b border-vj-border bg-vj-surface-dim px-2 sm:px-3">
+          <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-vj-border bg-vj-surface-dim px-3">
             <div role="tablist" aria-label="Decks" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
               {decks.map((d) => {
                 const active = d.id === activeDeck.id;
@@ -2125,7 +2513,7 @@ function VJexaStudio() {
                       })
                     }
                     title="Double-click to rename"
-                    className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] font-medium whitespace-nowrap transition-colors sm:gap-2 sm:px-3 cursor-pointer ${
+                    className={`flex h-8 shrink-0 items-center gap-2 rounded-md border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                       active
                         ? 'border-vj-primary-border bg-vj-primary-soft text-vj-text'
                         : 'border-transparent text-vj-text-muted hover:bg-vj-surface-elevated hover:text-vj-text'
@@ -2149,7 +2537,7 @@ function VJexaStudio() {
                 onClick={cycleGridSize}
                 title={`Grid size: ${settings.gridSize} (click to cycle)`}
                 aria-label={`Change clip grid size (currently ${settings.gridSize})`}
-                className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] capitalize text-vj-text-muted transition-colors hover:bg-vj-surface-elevated hover:text-vj-text whitespace-nowrap cursor-pointer"
+                className="vj-btn vj-btn-ghost capitalize px-2"
               >
                 <LayoutGrid className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">{settings.gridSize}</span>
@@ -2159,7 +2547,7 @@ function VJexaStudio() {
                 onClick={() => addDeck()}
                 title="New deck (Ctrl+D)"
                 aria-label="New deck"
-                className="flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-vj-text-secondary transition-colors hover:bg-vj-surface-elevated hover:text-vj-primary-text whitespace-nowrap sm:px-2.5 cursor-pointer"
+                className="vj-btn vj-btn-ghost px-2 hover:text-vj-primary-text sm:px-2.5"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Deck</span>
@@ -2169,7 +2557,7 @@ function VJexaStudio() {
                 onClick={deleteDeck}
                 title="Delete current deck"
                 aria-label="Delete current deck"
-                className="rounded-md p-1.5 text-vj-text-muted transition-colors hover:bg-vj-danger-soft hover:text-vj-danger-text cursor-pointer"
+                className="vj-icon-btn hover:bg-vj-danger-soft hover:text-vj-danger-text"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -2209,21 +2597,21 @@ function VJexaStudio() {
                 <p className="mb-4 max-w-sm text-[12px] leading-relaxed text-vj-text-muted">
                   Drop videos or images directly here, drag from the Media Library, or click below to import files from disk.
                 </p>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-center gap-2">
                   <button
                     type="button"
                     onClick={() => void handleImportFilesClick()}
-                    className="flex items-center gap-2 rounded-md bg-vj-primary px-4 py-2 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover cursor-pointer"
+                    className="vj-btn vj-btn-primary vj-btn-lg"
                   >
-                    <Upload className="h-3.5 w-3.5" />
+                    <Upload className="h-3.5 w-3.5 shrink-0" />
                     Import media
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleImportFolderClick()}
-                    className="flex items-center gap-2 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-4 py-2 text-[12px] font-medium text-vj-text transition-colors hover:border-vj-secondary hover:bg-vj-secondary-soft cursor-pointer"
+                    className="vj-btn vj-btn-secondary vj-btn-lg hover:border-vj-secondary hover:bg-vj-secondary-soft"
                   >
-                    <FolderInput className="h-3.5 w-3.5 text-vj-secondary" />
+                    <FolderInput className="h-3.5 w-3.5 shrink-0 text-vj-secondary" />
                     Import folder
                   </button>
                 </div>
@@ -2323,6 +2711,16 @@ function VJexaStudio() {
                         {clip.fav && (
                           <Star className="absolute right-1.5 top-1.5 h-3.5 w-3.5 fill-vj-secondary text-vj-secondary" />
                         )}
+                        {clip.colorTag && clip.colorTag !== 'none' && (
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              backgroundColor:
+                                COLOR_TAGS.find((t) => t.value === clip.colorTag)?.swatch || 'transparent',
+                            }}
+                            className="absolute bottom-1.5 left-1.5 h-2.5 w-2.5 rounded-full border border-black/60 shadow"
+                          />
+                        )}
                         {isMissing && (
                           <button
                             type="button"
@@ -2331,28 +2729,35 @@ function VJexaStudio() {
                               promptRelink(clip.path);
                             }}
                             title="Relink missing file"
-                            className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded bg-vj-secondary px-1.5 py-0.5 text-[10px] font-semibold text-[#141008] transition-colors hover:bg-vj-secondary-hover cursor-pointer"
+                            className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded bg-vj-secondary px-1.5 py-0.5 text-[10px] font-semibold text-vj-on-secondary transition-colors hover:bg-vj-secondary-hover cursor-pointer"
                           >
                             <Link2 className="h-3 w-3" />
                             Relink
                           </button>
                         )}
                       </div>
-                      <div className="px-2.5 py-2">
+                      <div className={settings.gridSize === 'compact' ? 'p-2' : 'p-2.5'}>
                         <div className="truncate text-[12px] font-medium text-vj-text">
                           {clip.name}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                          <span className="capitalize text-vj-text-muted">{clip.mediaType}</span>
-                          <span className="text-vj-border-strong" aria-hidden="true">·</span>
-                          {clip.duration && (
-                            <>
-                              <span className="text-vj-text-muted">{clip.duration}</span>
-                              <span className="text-vj-border-strong" aria-hidden="true">·</span>
-                            </>
-                          )}
+                        <div className="mt-0.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+                          <span className="min-w-0 truncate text-vj-text-muted">
+                            {settings.gridSize === 'compact' ? (
+                              clip.duration || <span className="capitalize">{clip.mediaType}</span>
+                            ) : (
+                              <>
+                                <span className="capitalize">{clip.mediaType}</span>
+                                {clip.duration && (
+                                  <>
+                                    <span className="mx-1 text-vj-border-strong" aria-hidden="true">·</span>
+                                    {clip.duration}
+                                  </>
+                                )}
+                              </>
+                            )}
+                          </span>
                           <span
-                            className={
+                            className={`shrink-0 ${
                               isMissing
                                 ? 'text-vj-danger-text'
                                 : activeLayer
@@ -2360,7 +2765,7 @@ function VJexaStudio() {
                                   ? 'text-vj-primary-text'
                                   : 'text-vj-secondary-text'
                                 : 'text-vj-text-faint'
-                            }
+                            }`}
                           >
                             {stateText}
                           </span>
@@ -2374,8 +2779,8 @@ function VJexaStudio() {
           </div>
 
           {/* Transport & Seek Bar */}
-          <div className="shrink-0 border-t border-vj-border bg-vj-surface-dim px-2.5 py-2 sm:px-4 sm:py-2.5">
-            <div className="mb-2 flex items-center gap-2 sm:gap-3">
+          <div className="shrink-0 border-t border-vj-border bg-vj-surface-dim px-3 py-2.5 sm:px-4">
+            <div className="mb-2.5 flex items-center gap-3">
               <input
                 type="range"
                 aria-label="Seek active layer position"
@@ -2394,20 +2799,20 @@ function VJexaStudio() {
                 onTouchEnd={() => setSeekDraftMs(null)}
                 className="vj-slider min-w-0 flex-1"
               />
-              <span className="min-w-[78px] shrink-0 whitespace-nowrap text-right font-mono text-[11px] tabular-nums text-vj-text-secondary sm:min-w-[92px]">
+              <span className="min-w-[82px] shrink-0 whitespace-nowrap text-right font-mono text-[11px] tabular-nums text-vj-text-secondary sm:min-w-[96px]">
                 {selectedLayer?.mediaType === 'image'
                   ? 'Still image'
                   : `${formatTimeMs(seekDisplayMs)} / ${formatTimeMs(seekMaxMs)}`}
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   disabled={!selectedLayer || selectedLayer.mediaType !== 'video'}
                   onClick={() => selectedLayerId && engine.togglePlayPause(selectedLayerId)}
-                  className="flex shrink-0 items-center gap-1.5 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] font-medium text-vj-text whitespace-nowrap transition-colors hover:border-vj-primary hover:bg-vj-primary-soft disabled:opacity-40 sm:px-3 cursor-pointer"
+                  className="vj-btn vj-btn-secondary hover:border-vj-primary hover:bg-vj-primary-soft"
                 >
                   {selectedLayer?.playing ? (
                     <Pause className="h-3.5 w-3.5 shrink-0 text-vj-secondary" />
@@ -2422,7 +2827,7 @@ function VJexaStudio() {
                   type="button"
                   disabled={!selectedLayer}
                   onClick={() => selectedLayerId && engine.stopLayer(selectedLayerId)}
-                  className="flex shrink-0 items-center gap-1.5 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] font-medium text-vj-text whitespace-nowrap transition-colors hover:border-vj-primary hover:bg-vj-surface-hover disabled:opacity-40 sm:px-3 cursor-pointer"
+                  className="vj-btn vj-btn-secondary"
                 >
                   <Square className="h-3.5 w-3.5 shrink-0" />
                   Stop layer
@@ -2433,31 +2838,32 @@ function VJexaStudio() {
                 <button
                   type="button"
                   onClick={() => engine.pauseAll()}
-                  className="shrink-0 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary whitespace-nowrap transition-colors hover:border-vj-secondary hover:text-vj-text cursor-pointer"
+                  className="vj-btn vj-btn-secondary text-vj-text-secondary hover:border-vj-secondary hover:text-vj-text"
                 >
                   Pause all
                 </button>
                 <button
                   type="button"
                   onClick={() => engine.resumeAll()}
-                  className="shrink-0 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary whitespace-nowrap transition-colors hover:border-vj-primary hover:text-vj-text cursor-pointer"
+                  className="vj-btn vj-btn-secondary text-vj-text-secondary hover:border-vj-primary hover:text-vj-text"
                 >
                   Resume all
                 </button>
                 <button
                   type="button"
                   onClick={() => engine.stopAll()}
-                  className="shrink-0 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] text-vj-text-secondary whitespace-nowrap transition-colors hover:border-vj-danger hover:text-vj-danger-text cursor-pointer"
+                  className="vj-btn vj-btn-secondary text-vj-text-secondary hover:border-vj-danger hover:text-vj-danger-text"
                 >
                   Stop all
                 </button>
+                <span className="vj-divider-v mx-0.5 hidden xl:inline-block" aria-hidden="true" />
                 <button
                   type="button"
                   onClick={() => {
                     engine.emergencyStop();
                     showStatus('Emergency stop — blackout active', 0);
                   }}
-                  className="flex shrink-0 items-center gap-1.5 rounded-md bg-vj-danger px-2.5 py-1.5 text-[12px] font-semibold text-white whitespace-nowrap transition-colors hover:bg-vj-danger-hover sm:px-3 cursor-pointer"
+                  className="vj-btn vj-btn-danger"
                 >
                   <OctagonX className="h-3.5 w-3.5 shrink-0" />
                   Stop &amp; Blackout
@@ -2467,15 +2873,15 @@ function VJexaStudio() {
           </div>
         </main>
 
-        {/* Right Panel: Preview Monitor + Output Controls + Layer Management */}
+        {/* Right Panel: Pinned Preview Monitor + Scrollable Controls & Layer Inspector */}
         <aside
           aria-label="Preview and layer controls"
           className={`${
             showInspector ? 'flex' : 'hidden'
-          } w-[272px] shrink-0 flex-col border-l border-vj-border bg-vj-surface overflow-y-auto lg:w-[312px] xl:w-[352px] max-md:fixed max-md:top-[50px] max-md:bottom-[26px] max-md:right-0 max-md:z-30 max-md:w-[min(320px,88vw)] max-md:shadow-2xl`}
+          } w-[280px] shrink-0 flex-col overflow-hidden border-l border-vj-border bg-vj-surface lg:w-[320px] xl:w-[360px] max-md:fixed max-md:top-[52px] max-md:bottom-[28px] max-md:right-0 max-md:z-30 max-md:w-[min(332px,88vw)] max-md:shadow-2xl`}
         >
-          {/* Preview Monitor Section */}
-          <div className="border-b border-vj-border p-3.5">
+          {/* Pinned Preview Monitor Section — always visible during live shows */}
+          <div className="shrink-0 border-b border-vj-border bg-vj-surface p-3.5">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-[12px] font-semibold text-vj-text">Preview Monitor</span>
               <span className="font-mono text-[11px] tabular-nums text-vj-text-muted">
@@ -2503,7 +2909,7 @@ function VJexaStudio() {
               )}
             </div>
 
-            <div className="mt-2.5 flex gap-1.5">
+            <div className="mt-2.5 grid grid-cols-[1fr_auto_auto] gap-1.5">
               <button
                 type="button"
                 aria-pressed={blackout}
@@ -2512,23 +2918,58 @@ function VJexaStudio() {
                   engine.setBlackout(next);
                   showStatus(next ? 'Blackout active' : 'Output restored', next ? 0 : 2500);
                 }}
-                className={`flex-1 rounded-md border px-3 py-1.5 text-[12px] font-semibold transition-colors cursor-pointer ${
+                className={`vj-btn min-w-0 w-full px-2.5 font-semibold ${
                   blackout
-                    ? 'border-vj-danger bg-vj-danger text-white hover:bg-vj-danger-hover'
-                    : 'border-vj-border-strong bg-vj-surface-elevated text-vj-text hover:border-vj-danger hover:bg-vj-danger-soft'
+                    ? 'vj-btn-danger'
+                    : 'vj-btn-secondary hover:border-vj-danger hover:bg-vj-danger-soft'
                 }`}
               >
-                {blackout ? 'Restore Output' : 'Blackout (B)'}
+                <span className="truncate">{blackout ? 'Restore' : 'Blackout (B)'}</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={flashActive}
+                onMouseDown={() => {
+                  setFlashActive(true);
+                  engine.setFlash(true);
+                }}
+                onMouseUp={() => {
+                  setFlashActive(false);
+                  engine.setFlash(false);
+                }}
+                onMouseLeave={() => {
+                  if (flashActive) {
+                    setFlashActive(false);
+                    engine.setFlash(false);
+                  }
+                }}
+                onTouchStart={() => {
+                  setFlashActive(true);
+                  engine.setFlash(true);
+                }}
+                onTouchEnd={() => {
+                  setFlashActive(false);
+                  engine.setFlash(false);
+                }}
+                title="Hold for instant white strobe flash"
+                className={`vj-btn ${
+                  flashActive
+                    ? 'border border-white bg-white font-semibold text-black'
+                    : 'vj-btn-secondary text-vj-secondary-text hover:border-vj-secondary'
+                }`}
+              >
+                <Zap className="h-3.5 w-3.5" />
+                Flash
               </button>
               <button
                 type="button"
                 aria-pressed={masterMute}
                 onClick={() => engine.setMasterMute(!masterMute)}
                 title="Toggle master mute (F6)"
-                className={`flex items-center justify-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] font-medium transition-colors cursor-pointer ${
+                className={`vj-btn ${
                   masterMute
-                    ? 'border-vj-secondary bg-vj-secondary-soft text-vj-secondary-text'
-                    : 'border-vj-border-strong bg-vj-surface-elevated text-vj-text-secondary hover:border-vj-primary hover:text-vj-text'
+                    ? 'border border-vj-secondary bg-vj-secondary-soft text-vj-secondary-text'
+                    : 'vj-btn-secondary text-vj-text-secondary hover:border-vj-primary hover:text-vj-text'
                 }`}
               >
                 {masterMute ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
@@ -2537,6 +2978,8 @@ function VJexaStudio() {
             </div>
           </div>
 
+          {/* Scrollable Output Controls & Layer Stack */}
+          <div className="min-h-0 flex-1 overflow-y-auto scroll-pt-3">
           {/* Output Controls Section */}
           <div className="space-y-2.5 border-b border-vj-border p-3.5">
             <div className="flex items-center justify-between">
@@ -2555,7 +2998,7 @@ function VJexaStudio() {
                 saveLocalPreferences(next);
                 void nativeSavePreferences(next);
               }}
-              className="w-full rounded-md border border-vj-border bg-vj-canvas px-2.5 py-1.5 text-[12px] text-vj-text outline-none transition-colors focus:border-vj-primary cursor-pointer"
+              className="vj-select"
             >
               {monitors.map((m, idx) => (
                 <option key={m.id} value={m.id}>
@@ -2573,7 +3016,7 @@ function VJexaStudio() {
                   engine.setFadeMs(ms);
                 }}
                 aria-label="Transition duration"
-                className="rounded-md border border-vj-border bg-vj-canvas px-2 py-1.5 text-[12px] text-vj-text outline-none transition-colors focus:border-vj-primary cursor-pointer"
+                className="vj-select"
               >
                 {TRANSITIONS.map((t) => (
                   <option key={t.ms} value={t.ms}>
@@ -2586,16 +3029,66 @@ function VJexaStudio() {
                 type="button"
                 aria-pressed={parallel}
                 onClick={() => engine.setParallel(!parallel)}
-                className={`flex items-center justify-center gap-1.5 rounded-md border px-2 py-1.5 text-[12px] font-medium transition-colors cursor-pointer ${
+                className={`vj-btn w-full ${
                   parallel
-                    ? 'border-vj-primary bg-vj-primary-soft text-vj-text'
-                    : 'border-vj-border-strong bg-vj-surface-elevated text-vj-text-secondary hover:text-vj-text'
+                    ? 'border border-vj-primary bg-vj-primary-soft text-vj-text'
+                    : 'vj-btn-secondary text-vj-text-secondary'
                 }`}
               >
-                <Layers className={`h-3.5 w-3.5 ${parallel ? 'text-vj-primary' : ''}`} />
+                <Layers className={`h-3.5 w-3.5 shrink-0 ${parallel ? 'text-vj-primary' : ''}`} />
                 {parallel ? 'Multi-layer' : 'Single'}
               </button>
             </div>
+
+            <select
+              value={transitionType}
+              onChange={(e) => {
+                const next = e.target.value as TransitionType;
+                setTransitionType(next);
+                engine.setTransitionType(next);
+              }}
+              aria-label="Transition style"
+              className="vj-select"
+            >
+              {TRANSITION_TYPES.map((t) => (
+                <option key={t.value} value={t.value}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={handleTapBpm}
+                title="Tap repeatedly to measure BPM"
+                className="vj-btn vj-btn-secondary w-full font-mono text-[11px] tabular-nums hover:border-vj-secondary"
+              >
+                {bpm > 0 ? `${bpm} BPM` : 'Tap BPM'}
+              </button>
+              <button
+                type="button"
+                aria-pressed={audioReactOn}
+                onClick={() => void toggleAudioReact()}
+                title="Toggle live audio-reactive pulse (mic / line-in)"
+                className={`vj-btn w-full text-[11px] ${
+                  audioReactOn
+                    ? 'border border-vj-primary bg-vj-primary-soft text-vj-primary-text'
+                    : 'vj-btn-secondary text-vj-text-secondary'
+                }`}
+              >
+                <Activity className="h-3.5 w-3.5 shrink-0" />
+                Audio React
+              </button>
+            </div>
+            {audioReactOn && (
+              <div className="h-1 w-full overflow-hidden rounded-full bg-vj-canvas">
+                <div
+                  className="h-full bg-vj-primary transition-[width] duration-75"
+                  style={{ width: `${Math.round(audioEnergy * 100)}%` }}
+                />
+              </div>
+            )}
 
             <div>
               <div className="mb-1 flex items-center justify-between text-[12px]">
@@ -2637,7 +3130,7 @@ function VJexaStudio() {
           </div>
 
           {/* Layer Management Panel */}
-          <div className="flex min-h-0 flex-1 flex-col p-3.5">
+          <div className="p-3.5">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-[12px] font-semibold text-vj-text">Layers</span>
               <span className="font-mono text-[11px] tabular-nums text-vj-text-muted">
@@ -2645,7 +3138,7 @@ function VJexaStudio() {
               </span>
             </div>
 
-            <div className="max-h-[214px] space-y-1.5 overflow-y-auto">
+            <div className="max-h-[224px] space-y-1.5 overflow-y-auto">
               {orderedLayersTopFirst.length === 0 ? (
                 <div className="rounded-md border border-dashed border-vj-border bg-vj-canvas px-3 py-5 text-center text-[12px] text-vj-text-muted">
                   Trigger a clip to create an active layer
@@ -2691,6 +3184,10 @@ function VJexaStudio() {
                           />
                         ) : l.mediaType === 'image' ? (
                           <ImageIcon className="h-3.5 w-3.5 text-vj-text-faint" />
+                        ) : l.mediaType === 'text' ? (
+                          <Type className="h-3.5 w-3.5 text-vj-primary" />
+                        ) : l.mediaType === 'camera' ? (
+                          <Video className="h-3.5 w-3.5 text-vj-secondary" />
                         ) : (
                           <Film className="h-3.5 w-3.5 text-vj-text-faint" />
                         )}
@@ -2700,7 +3197,24 @@ function VJexaStudio() {
                         <div className="truncate text-[12px] font-medium text-vj-text">
                           {l.name}
                         </div>
-                        <div className="font-mono text-[10px] tabular-nums text-vj-text-muted">
+                        <div
+                          title={`${l.mediaType} · ${l.opacity}%${
+                            l.blendMode !== 'normal' ? ` · ${l.blendMode}` : ''
+                          }${
+                            l.mediaType === 'video'
+                              ? ` · ${
+                                  l.fadingOut
+                                    ? 'Fading out'
+                                    : l.playing
+                                    ? 'Playing'
+                                    : l.ended
+                                    ? 'Ended'
+                                    : 'Paused'
+                                }`
+                              : ''
+                          }`}
+                          className="truncate font-mono text-[11px] tabular-nums text-vj-text-muted"
+                        >
                           <span className="capitalize">{l.mediaType}</span>
                           <span aria-hidden="true"> · </span>
                           <span>{l.opacity}%</span>
@@ -2775,13 +3289,16 @@ function VJexaStudio() {
 
             {/* Selected Layer Inspector */}
             {selectedLayer && (
-              <div className="mt-3 space-y-2.5 border-t border-vj-border pt-3">
-                <div className="truncate text-[12px] font-medium text-vj-text">
-                  <span className="text-vj-text-muted">Inspector:</span> {selectedLayer.name}
+              <div className="mt-3.5 space-y-3 border-t border-vj-border pt-3.5">
+                <div className="min-w-0">
+                  <div className="vj-section-label">Selected layer</div>
+                  <div className="mt-0.5 truncate text-[12px] font-semibold text-vj-text">
+                    {selectedLayer.name}
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-[1fr_auto] items-center gap-2">
-                  <label htmlFor="layer-blend-select" className="text-[11px] text-vj-text-secondary">
+                <div className="grid grid-cols-[1fr_132px] items-center gap-2">
+                  <label htmlFor="layer-blend-select" className="text-[12px] text-vj-text-secondary">
                     Blend mode
                   </label>
                   <select
@@ -2801,7 +3318,7 @@ function VJexaStudio() {
                         );
                       }
                     }}
-                    className="rounded border border-vj-border bg-vj-canvas px-2 py-1 text-[11px] text-vj-text outline-none transition-colors focus:border-vj-primary cursor-pointer"
+                    className="vj-select"
                   >
                     {BLEND_MODES.map((m) => (
                       <option key={m.value} value={m.value}>
@@ -2875,7 +3392,7 @@ function VJexaStudio() {
                       />
                     </div>
 
-                    <div className="flex items-center justify-between pt-0.5 text-[12px] text-vj-text-secondary">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[12px] text-vj-text-secondary">
                       <label className="flex items-center gap-1.5 cursor-pointer hover:text-vj-text">
                         <input
                           type="checkbox"
@@ -2932,16 +3449,198 @@ function VJexaStudio() {
                         Enabled
                       </label>
                     </div>
+
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-[11px]">
+                        <label htmlFor="layer-speed-slider" className="text-vj-text-secondary">
+                          Speed
+                        </label>
+                        <span className="font-mono tabular-nums text-vj-text">
+                          {normalizeSpeed(selectedLayer.speed).toFixed(2)}×
+                        </span>
+                      </div>
+                      <input
+                        id="layer-speed-slider"
+                        type="range"
+                        min={0.25}
+                        max={2}
+                        step={0.05}
+                        value={normalizeSpeed(selectedLayer.speed)}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          engine.updateLayer(selectedLayer.id, { speed: val });
+                          if (selectedLayer.clipId) {
+                            setDecks((prev) =>
+                              prev.map((d) => ({
+                                ...d,
+                                clips: d.clips.map((c) =>
+                                  c.id === selectedLayer.clipId ? { ...c, speed: val } : c
+                                ),
+                              }))
+                            );
+                          }
+                        }}
+                        className="vj-slider"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const inSec = Math.round((selectedLayer.positionMs / 1000) * 10) / 10;
+                          engine.updateLayer(selectedLayer.id, { inPointSec: inSec });
+                          showStatus(`Loop In set to ${formatTimeSec(inSec)}`, 2000);
+                        }}
+                        className={`vj-btn vj-btn-sm w-full border bg-vj-canvas font-mono tabular-nums ${
+                          selectedLayer.inPointSec !== undefined
+                            ? 'border-vj-primary/40 text-vj-primary-text hover:border-vj-primary'
+                            : 'border-vj-border text-vj-text-secondary hover:border-vj-primary hover:text-vj-text'
+                        }`}
+                      >
+                        In: {selectedLayer.inPointSec !== undefined ? formatTimeSec(selectedLayer.inPointSec) : '--'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const outSec = Math.round((selectedLayer.positionMs / 1000) * 10) / 10;
+                          engine.updateLayer(selectedLayer.id, { outPointSec: outSec });
+                          showStatus(`Loop Out set to ${formatTimeSec(outSec)}`, 2000);
+                        }}
+                        className={`vj-btn vj-btn-sm w-full border bg-vj-canvas font-mono tabular-nums ${
+                          selectedLayer.outPointSec !== undefined
+                            ? 'border-vj-primary/40 text-vj-primary-text hover:border-vj-primary'
+                            : 'border-vj-border text-vj-text-secondary hover:border-vj-primary hover:text-vj-text'
+                        }`}
+                      >
+                        Out: {selectedLayer.outPointSec !== undefined ? formatTimeSec(selectedLayer.outPointSec) : '--'}
+                      </button>
+                    </div>
                   </>
+                )}
+
+                {selectedLayer.mediaType === 'text' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingTextLayerId(selectedLayer.id);
+                      setTextDialogOpen(true);
+                    }}
+                    className="vj-btn vj-btn-secondary w-full hover:border-vj-primary"
+                  >
+                    <Type className="h-3.5 w-3.5 text-vj-primary" />
+                    Edit text overlay
+                  </button>
+                )}
+
+                {selectedLayer.mediaType !== 'text' && (
+                  <div className="border-t border-vj-border pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowEffects((v) => !v)}
+                      className="flex h-7 w-full items-center justify-between text-[11px] font-medium text-vj-text-secondary hover:text-vj-text cursor-pointer"
+                    >
+                      <span className="flex items-center">
+                        <span>Visual Effects</span>
+                        {hasActiveEffects(selectedLayer.effects) && (
+                          <span className="ml-1.5 text-[10px] font-normal text-vj-primary-text">
+                            · Active
+                          </span>
+                        )}
+                      </span>
+                      {showEffects ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    {showEffects && (() => {
+                      const fx = normalizeLayerEffects(selectedLayer.effects);
+                      const updateFx = (patch: Partial<LayerEffects>) => {
+                        const next = normalizeLayerEffects({ ...fx, ...patch });
+                        engine.updateLayer(selectedLayer.id, { effects: next });
+                        if (selectedLayer.clipId) {
+                          setDecks((prev) =>
+                            prev.map((d) => ({
+                              ...d,
+                              clips: d.clips.map((c) =>
+                                c.id === selectedLayer.clipId ? { ...c, effects: next } : c
+                              ),
+                            }))
+                          );
+                        }
+                      };
+                      return (
+                        <div className="mt-2 space-y-2.5 text-[11px]">
+                          {(
+                            [
+                              { key: 'brightness', label: 'Brightness', min: 0, max: 200, unit: '%' },
+                              { key: 'contrast', label: 'Contrast', min: 0, max: 200, unit: '%' },
+                              { key: 'saturation', label: 'Saturation', min: 0, max: 200, unit: '%' },
+                              { key: 'hue', label: 'Hue', min: 0, max: 360, unit: '°' },
+                              { key: 'blur', label: 'Blur', min: 0, max: 20, unit: 'px' },
+                            ] as const
+                          ).map((item) => (
+                            <div key={item.key}>
+                              <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+                                <span>{item.label}</span>
+                                <span className="font-mono tabular-nums text-vj-text">
+                                  {fx[item.key]}
+                                  {item.unit}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={item.min}
+                                max={item.max}
+                                value={fx[item.key]}
+                                onChange={(e) => updateFx({ [item.key]: Number(e.target.value) })}
+                                className="vj-slider"
+                              />
+                            </div>
+                          ))}
+                          <div className="flex items-center justify-between pt-1">
+                            <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={fx.invert}
+                                onChange={(e) => updateFx({ invert: e.target.checked })}
+                                className="vj-check"
+                              />
+                              Invert
+                            </label>
+                            <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={fx.mirror}
+                                onChange={(e) => updateFx({ mirror: e.target.checked })}
+                                className="vj-check"
+                              />
+                              Mirror
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => updateFx(DEFAULT_LAYER_EFFECTS)}
+                              disabled={!hasActiveEffects(fx)}
+                              className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-disabled"
+                            >
+                              Reset
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
                 )}
               </div>
             )}
+          </div>
           </div>
         </aside>
       </div>
 
       {/* Bottom Status Bar */}
-      <footer className="flex min-h-[26px] shrink-0 items-center justify-between gap-2 border-t border-vj-border bg-vj-surface-dim px-2.5 py-1 text-[11px] text-vj-text-muted sm:gap-4 sm:px-4">
+      <footer className="flex h-[28px] shrink-0 items-center justify-between gap-2 border-t border-vj-border bg-vj-surface-dim px-3 text-[11px] text-vj-text-muted sm:gap-4 sm:px-4">
         <span className="min-w-0 truncate">
           {pendingImports > 0 ? `Processing ${pendingImports} media item(s)...` : statusMsg}
         </span>
@@ -2955,7 +3654,7 @@ function VJexaStudio() {
           </span>
           <span className="hidden text-vj-border-strong md:inline" aria-hidden="true">·</span>
           <span className="hidden whitespace-nowrap text-vj-text-secondary md:inline">
-            {isTauriRuntime() ? 'Tauri Desktop' : 'Web Preview'}
+            {isTauriRuntime() ? 'Desktop' : 'Web Preview'}
           </span>
           <span className="hidden text-vj-border-strong sm:inline" aria-hidden="true">·</span>
           <a
@@ -3076,6 +3775,113 @@ function VJexaStudio() {
             setDecks((prev) =>
               prev.map((d) => (d.id === targetDeckId ? { ...d, clips: [...d.clips, copy] } : d))
             );
+          }}
+          onSetColorTag={(tag: ColorTag) => {
+            const { clip, deckId } = contextMenu;
+            setDecks((prev) =>
+              prev.map((d) =>
+                d.id === deckId
+                  ? {
+                      ...d,
+                      clips: d.clips.map((c) => (c.id === clip.id ? { ...c, colorTag: tag } : c)),
+                    }
+                  : d
+              )
+            );
+          }}
+        />
+      )}
+
+      {/* Live Text Overlay Dialog */}
+      {textDialogOpen && (
+        <TextLayerDialog
+          title={editingTextLayerId ? 'Edit Live Text Layer' : 'Add Live Text Layer'}
+          initialName={
+            editingTextLayerId
+              ? layers.find((l) => l.id === editingTextLayerId)?.name ?? 'Text Overlay'
+              : 'Text Overlay'
+          }
+          initialConfig={
+            editingTextLayerId
+              ? layers.find((l) => l.id === editingTextLayerId)?.textConfig
+              : undefined
+          }
+          onConfirm={(name: string, config: TextLayerConfig) => {
+            if (editingTextLayerId) {
+              engine.updateLayer(editingTextLayerId, { name, textConfig: config });
+              showStatus(`Updated text layer "${name}"`, 2200);
+            } else {
+              const created = engine.addTextLayer(name, config);
+              setSelectedLayerId(created.id);
+              showStatus(`Added live text layer "${name}"`, 2500);
+            }
+          }}
+          onClose={() => {
+            setTextDialogOpen(false);
+            setEditingTextLayerId(null);
+          }}
+        />
+      )}
+
+      {/* Live Camera / Capture Card Dialog */}
+      {cameraDialogOpen && (
+        <CameraLayerDialog
+          onAddCamera={(name, stream) => {
+            const created = engine.addCameraLayer(name, stream);
+            setSelectedLayerId(created.id);
+            showStatus(`Live camera "${name}" active`, 3000);
+          }}
+          onClose={() => setCameraDialogOpen(false)}
+        />
+      )}
+
+      {/* Web MIDI Controller Setup Dialog */}
+      {midiDialogOpen && (
+        <MidiDialog
+          connected={midiConnected}
+          inputs={midiInputs}
+          mappings={midiMappings}
+          learningTarget={midiLearningTarget}
+          error={midiError}
+          onConnect={() => {
+            setMidiError(null);
+            midiRef.current
+              .connect()
+              .then((inputs) => {
+                setMidiInputs(inputs);
+                setMidiConnected(true);
+                showStatus(
+                  inputs.length > 0
+                    ? `MIDI connected (${inputs.length} input)`
+                    : 'MIDI enabled — plug in a controller',
+                  3000
+                );
+              })
+              .catch((err: unknown) => {
+                setMidiError(err instanceof Error ? err.message : 'Failed to enable Web MIDI');
+              });
+          }}
+          onDisconnect={() => {
+            midiRef.current.disconnect();
+            setMidiConnected(false);
+            setMidiInputs([]);
+            setMidiLearningTarget(null);
+          }}
+          onStartLearn={setMidiLearningTarget}
+          onRemoveMapping={(id) => {
+            setMidiMappings((prev) => {
+              const next = prev.filter((m) => m.id !== id);
+              saveMidiMappings(next);
+              return next;
+            });
+          }}
+          onClearMappings={() => {
+            setMidiMappings([]);
+            saveMidiMappings([]);
+          }}
+          onClose={() => {
+            setMidiLearningTarget(null);
+            setMidiDialogOpen(false);
           }}
         />
       )}

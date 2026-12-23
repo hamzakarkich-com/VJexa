@@ -5,13 +5,23 @@ import type {
   FitMode,
   LayerState,
   SceneSyncMessage,
+  TextLayerConfig,
+  TransitionType,
 } from '../types';
 import {
+  DEFAULT_LAYER_EFFECTS,
+  DEFAULT_TEXT_CONFIG,
   blendModeToCompositeOp,
+  buildCanvasFilter,
   captureLiveThumbnail,
   clamp,
+  drawTextOverlay,
   isCrossOriginHttpUrl,
   normalizeBlendMode,
+  normalizeLayerEffects,
+  normalizeSpeed,
+  normalizeTextConfig,
+  normalizeTransitionType,
   uid,
 } from '../lib/media';
 import { broadcastSceneSync } from '../lib/tauriBridge';
@@ -39,16 +49,20 @@ function smoothstep(t: number): number {
 export class PlaybackEngine {
   private layers: LayerState[] = [];
   private elements = new Map<string, HTMLVideoElement | HTMLImageElement>();
+  private cameraStreams = new Map<string, MediaStream>();
   private abortControllers = new Map<string, AbortController>();
   private fadeRafs = new Map<string, number>();
   private hostContainer: HTMLElement | null = null;
   private listeners = new Set<Listener>();
 
-  private parallel = true;
+  private parallel = false;
   private masterOpacity = 100;
   private masterVolume = 100;
   private masterMute = false;
   private blackout = false;
+  private flashActive = false;
+  private audioPulse = 0;
+  private transitionType: TransitionType = 'crossfade';
   private heldPlayingLayerIds: string[] = [];
   private zCounter = 0;
   private maxLayers = 8;
@@ -92,8 +106,11 @@ export class PlaybackEngine {
 
   public hasActiveMotion(): boolean {
     if (this.blackout) return false;
+    if (this.flashActive || this.audioPulse > 0.01) return true;
     if (this.fadeRafs.size > 0) return true;
-    return this.layers.some((l) => l.enabled && l.mediaType === 'video' && l.playing);
+    return this.layers.some(
+      (l) => l.enabled && ((l.mediaType === 'video' && l.playing) || l.mediaType === 'camera')
+    );
   }
 
   public getMetrics(): EngineMetrics {
@@ -123,6 +140,30 @@ export class PlaybackEngine {
         const el = this.elements.get(layer.id);
         if (!el || typeof HTMLVideoElement === 'undefined' || !(el instanceof HTMLVideoElement)) {
           continue;
+        }
+        // Enforce custom in/out loop points when configured
+        const inSec = typeof layer.inPointSec === 'number' && layer.inPointSec >= 0 ? layer.inPointSec : 0;
+        const rawOut =
+          typeof layer.outPointSec === 'number' && layer.outPointSec > inSec + 0.1
+            ? layer.outPointSec
+            : Number.isFinite(el.duration) && el.duration > 0
+            ? el.duration
+            : 0;
+        if (rawOut > inSec + 0.1 && el.currentTime >= rawOut - 0.04) {
+          if (layer.loop) {
+            try {
+              el.currentTime = inSec;
+            } catch {
+              // ignore seek race
+            }
+          } else if (!el.paused && typeof layer.outPointSec === 'number') {
+            el.pause();
+            layer.playing = false;
+            layer.ended = true;
+            layer.positionMs = Math.floor(rawOut * 1000);
+            changed = true;
+            continue;
+          }
         }
         const posMs = Math.floor((el.currentTime || 0) * 1000);
         const durMs =
@@ -168,6 +209,9 @@ export class PlaybackEngine {
     return {
       type: 'STATE_SNAPSHOT',
       blackout: this.blackout,
+      flashActive: this.flashActive,
+      audioPulse: this.audioPulse,
+      transitionType: this.transitionType,
       masterOpacity: this.masterOpacity,
       outputWidth: this.outputWidth,
       outputHeight: this.outputHeight,
@@ -184,7 +228,11 @@ export class PlaybackEngine {
         opacity: l.opacity,
         blendMode: l.blendMode,
         fadeFactor: l.fadeFactor,
+        fadingOut: Boolean(l.fadingOut),
         loop: l.loop,
+        speed: normalizeSpeed(l.speed),
+        effects: l.effects ? normalizeLayerEffects(l.effects) : undefined,
+        textConfig: l.textConfig ? normalizeTextConfig(l.textConfig) : undefined,
         positionMs: l.positionMs,
       })),
     };
@@ -232,6 +280,33 @@ export class PlaybackEngine {
 
   public getFadeMs(): number {
     return this.fadeMs;
+  }
+
+  public getTransitionType(): TransitionType {
+    return this.transitionType;
+  }
+
+  public getFlash(): boolean {
+    return this.flashActive;
+  }
+
+  public setTransitionType(type: TransitionType): void {
+    this.transitionType = normalizeTransitionType(type);
+    this.emit();
+  }
+
+  public setFlash(on: boolean): void {
+    if (this.flashActive === on) return;
+    this.flashActive = on;
+    this.emit();
+  }
+
+  public setAudioPulse(energy: number): void {
+    const clamped = clamp(energy, 0, 1);
+    if (Math.abs(clamped - this.audioPulse) < 0.01 && clamped === 0 && this.audioPulse === 0) return;
+    this.audioPulse = clamped;
+    this.listeners.forEach((fn) => fn());
+    this.throttledSyncSnapshot();
   }
 
   public setMaxLayers(cap: number): void {
@@ -305,9 +380,14 @@ export class PlaybackEngine {
   private applyMediaProps(layer: LayerState): void {
     const el = this.elements.get(layer.id);
     if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
-      el.volume = this.computeEffectiveVolume(layer);
-      el.muted = layer.mute || !layer.enabled || this.masterMute || this.blackout || this.masterVolume <= 0;
-      el.loop = layer.loop;
+      if (layer.mediaType === 'video') {
+        el.volume = this.computeEffectiveVolume(layer);
+        el.muted = layer.mute || !layer.enabled || this.masterMute || this.blackout || this.masterVolume <= 0;
+        el.loop = layer.loop && typeof layer.outPointSec !== 'number';
+        el.playbackRate = normalizeSpeed(layer.speed);
+      } else {
+        el.muted = true;
+      }
     }
   }
 
@@ -401,7 +481,12 @@ export class PlaybackEngine {
       fadingOut: false,
       loop: clip.loop,
       mute: clip.mute,
-      positionMs: 0,
+      speed: normalizeSpeed(clip.speed),
+      inPointSec: clip.inPointSec,
+      outPointSec: clip.outPointSec,
+      effects: clip.effects ? normalizeLayerEffects(clip.effects) : { ...DEFAULT_LAYER_EFFECTS },
+      textConfig: clip.textConfig ? normalizeTextConfig(clip.textConfig) : undefined,
+      positionMs: clip.inPointSec ? Math.floor(clip.inPointSec * 1000) : 0,
       durationMs: clip.durationSec > 0 ? Math.floor(clip.durationSec * 1000) : 0,
     };
 
@@ -417,7 +502,8 @@ export class PlaybackEngine {
         if (isCrossOriginHttpUrl(sourceUrl)) {
           video.crossOrigin = 'anonymous';
         }
-        video.loop = clip.loop;
+        video.loop = clip.loop && typeof clip.outPointSec !== 'number';
+        video.playbackRate = normalizeSpeed(clip.speed);
         video.src = sourceUrl;
 
         video.addEventListener(
@@ -597,9 +683,120 @@ export class PlaybackEngine {
     return { ...layer };
   }
 
+  /**
+   * Adds a live text / lower-third overlay layer composited on both Preview and Output.
+   */
+  public addTextLayer(name: string, config?: Partial<TextLayerConfig>): LayerState {
+    while (this.layers.length >= this.maxLayers) {
+      const ordered = this.getOrderedLayers();
+      const victim = ordered.find((l) => l.fadingOut) ?? ordered[0];
+      if (!victim) break;
+      this.stopLayerInternal(victim.id);
+    }
+    const layerId = uid();
+    this.zCounter += 1;
+    const layer: LayerState = {
+      id: layerId,
+      name: name.trim() || 'Text Overlay',
+      clipId: null,
+      assetId: null,
+      path: `text://${layerId}`,
+      mediaType: 'text',
+      sourceUrl: '',
+      zIndex: this.zCounter,
+      enabled: true,
+      playing: false,
+      ended: false,
+      volume: 0,
+      opacity: 100,
+      blendMode: 'normal',
+      fadeFactor: 1,
+      fadingOut: false,
+      loop: false,
+      mute: true,
+      speed: 1,
+      effects: { ...DEFAULT_LAYER_EFFECTS },
+      textConfig: normalizeTextConfig(config ?? DEFAULT_TEXT_CONFIG),
+      positionMs: 0,
+      durationMs: 0,
+    };
+    this.layers.push(layer);
+    this.emit();
+    return { ...layer };
+  }
+
+  /**
+   * Adds a live camera / HDMI capture card MediaStream layer with clean track teardown on stop.
+   */
+  public addCameraLayer(name: string, stream: MediaStream): LayerState {
+    while (this.layers.length >= this.maxLayers) {
+      const ordered = this.getOrderedLayers();
+      const victim = ordered.find((l) => l.fadingOut) ?? ordered[0];
+      if (!victim) break;
+      this.stopLayerInternal(victim.id);
+    }
+    const layerId = uid();
+    this.zCounter += 1;
+    const layer: LayerState = {
+      id: layerId,
+      name: name.trim() || 'Live Camera',
+      clipId: null,
+      assetId: null,
+      path: `camera://${layerId}`,
+      mediaType: 'camera',
+      sourceUrl: '',
+      zIndex: this.zCounter,
+      enabled: true,
+      playing: true,
+      ended: false,
+      volume: 0,
+      opacity: 100,
+      blendMode: 'normal',
+      fadeFactor: 1,
+      fadingOut: false,
+      loop: false,
+      mute: true,
+      speed: 1,
+      effects: { ...DEFAULT_LAYER_EFFECTS },
+      positionMs: 0,
+      durationMs: 0,
+    };
+
+    if (typeof document !== 'undefined') {
+      const video = document.createElement('video');
+      video.playsInline = true;
+      video.muted = true;
+      video.autoplay = true;
+      video.srcObject = stream;
+      this.hostContainer?.appendChild(video);
+      this.elements.set(layerId, video);
+      video.play?.()?.catch?.(() => {});
+    }
+    this.cameraStreams.set(layerId, stream);
+    this.layers.push(layer);
+    this.emit();
+    return { ...layer };
+  }
+
   public updateLayer(
     layerId: string,
-    patch: Partial<Pick<LayerState, 'enabled' | 'opacity' | 'volume' | 'mute' | 'loop' | 'name' | 'blendMode'>>
+    patch: Partial<
+      Pick<
+        LayerState,
+        | 'enabled'
+        | 'opacity'
+        | 'volume'
+        | 'mute'
+        | 'loop'
+        | 'name'
+        | 'blendMode'
+        | 'speed'
+        | 'inPointSec'
+        | 'outPointSec'
+        | 'effects'
+        | 'textConfig'
+      >
+    >
   ): void {
     const layer = this.layers.find((l) => l.id === layerId);
     if (!layer) return;
@@ -610,6 +807,15 @@ export class PlaybackEngine {
     if (patch.loop !== undefined) layer.loop = patch.loop;
     if (patch.name !== undefined) layer.name = patch.name;
     if (patch.blendMode !== undefined) layer.blendMode = normalizeBlendMode(patch.blendMode);
+    if (patch.speed !== undefined) layer.speed = normalizeSpeed(patch.speed);
+    if ('inPointSec' in patch) layer.inPointSec = patch.inPointSec;
+    if ('outPointSec' in patch) layer.outPointSec = patch.outPointSec;
+    if (patch.effects !== undefined) {
+      layer.effects = normalizeLayerEffects(patch.effects);
+    }
+    if (patch.textConfig !== undefined) {
+      layer.textConfig = normalizeTextConfig(patch.textConfig);
+    }
     this.applyMediaProps(layer);
     this.emit();
   }
@@ -724,11 +930,17 @@ export class PlaybackEngine {
       controller.abort();
       this.abortControllers.delete(layerId);
     }
+    const stream = this.cameraStreams.get(layerId);
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+      this.cameraStreams.delete(layerId);
+    }
     const el = this.elements.get(layerId);
     if (el) {
       this.elements.delete(layerId);
       if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
         el.pause();
+        el.srcObject = null;
         el.removeAttribute('src');
         el.load();
       }
@@ -788,11 +1000,28 @@ export class PlaybackEngine {
 
     const ordered = this.getOrderedLayers();
     const masterOp = clamp(this.masterOpacity, 0, 100) / 100;
+    const pulse = this.audioPulse;
 
     for (const layer of ordered) {
       if (!layer.enabled) continue;
-      const alpha = (clamp(layer.opacity, 0, 100) / 100) * masterOp * clamp(layer.fadeFactor, 0, 1);
+      const rawFade = clamp(layer.fadeFactor, 0, 1);
+      const effectiveFade =
+        this.transitionType === 'dip-to-black'
+          ? rawFade < 0.5
+            ? 0
+            : (rawFade - 0.5) * 2
+          : rawFade;
+      const alpha = (clamp(layer.opacity, 0, 100) / 100) * masterOp * effectiveFade;
       if (alpha <= 0.001) continue;
+
+      if (layer.mediaType === 'text') {
+        ctx.save();
+        ctx.globalCompositeOperation = blendModeToCompositeOp(layer.blendMode);
+        ctx.globalAlpha = clamp(alpha, 0, 1);
+        drawTextOverlay(ctx, cw, ch, layer.textConfig);
+        ctx.restore();
+        continue;
+      }
 
       const el = this.elements.get(layer.id);
       if (!el) continue;
@@ -811,19 +1040,49 @@ export class PlaybackEngine {
         continue;
       }
 
-      ctx.globalCompositeOperation = blendModeToCompositeOp(layer.blendMode);
+      ctx.save();
+      if (this.transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut) {
+        ctx.beginPath();
+        ctx.rect(0, 0, cw * rawFade, ch);
+        ctx.clip();
+      }
+      ctx.globalCompositeOperation =
+        this.transitionType === 'additive' && rawFade < 0.999
+          ? 'lighter'
+          : blendModeToCompositeOp(layer.blendMode);
       ctx.globalAlpha = clamp(alpha, 0, 1);
-      const scale =
+      if ('filter' in ctx) {
+        ctx.filter = buildCanvasFilter(layer.effects, pulse);
+      }
+
+      const baseScale =
         fit === 'cover'
           ? Math.max(cw / mediaW, ch / mediaH)
           : Math.min(cw / mediaW, ch / mediaH);
+      const scale = baseScale * (pulse > 0.01 ? 1 + pulse * 0.045 : 1);
       const drawW = mediaW * scale;
       const drawH = mediaH * scale;
+
+      if (layer.effects?.mirror) {
+        ctx.translate(cw, 0);
+        ctx.scale(-1, 1);
+      }
       ctx.drawImage(el, (cw - drawW) / 2, (ch - drawH) / 2, drawW, drawH);
+      ctx.restore();
+    }
+
+    if (this.flashActive) {
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, cw, ch);
     }
 
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
+    if ('filter' in ctx) {
+      ctx.filter = 'none';
+    }
     this.lastRenderMs = typeof performance !== 'undefined' ? performance.now() - start : 0;
   }
 

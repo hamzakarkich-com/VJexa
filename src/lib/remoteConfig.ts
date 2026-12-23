@@ -13,6 +13,9 @@ export const DEFAULT_REMOTE_CONFIG_URL =
 export const DEFAULT_GITHUB_RELEASES_API =
   'https://api.github.com/repos/hamzakarkich-com/VJexa/releases/latest';
 
+export const DEFAULT_GITHUB_RELEASES_LIST_API =
+  'https://api.github.com/repos/hamzakarkich-com/VJexa/releases?per_page=10';
+
 export const DEFAULT_GITHUB_RELEASES_PAGE =
   'https://github.com/hamzakarkich-com/VJexa/releases';
 

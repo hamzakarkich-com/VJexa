@@ -112,7 +112,7 @@ export async function nativeCheckEngineCapabilities(): Promise<EngineCapabilitie
     notes: [
       'Running in browser HTML5 multi-layer canvas preview mode.',
       'Codecs supported depend on the host browser/WebView2 build (H.264/AAC MP4, VP8/VP9/AV1 WebM recommended).',
-      'Local file access requires selecting or dropping files; native folder scanning, ffprobe/ffmpeg, and secondary monitor windows require the Tauri v2 Windows desktop build.',
+      'Local file access requires selecting or dropping files; native folder scanning, ffprobe/ffmpeg, and secondary monitor windows require the Windows desktop app.',
       'Browser canvas compositing is NOT a substitute for a dedicated native FFmpeg/libmpv GPU VJ engine.',
     ],
   };
@@ -331,7 +331,9 @@ function getChannel(): BroadcastChannel | null {
 export function broadcastSceneSync(message: SceneSyncMessage): void {
   const eventMod = getTauriEvent();
   if (eventMod) {
-    eventMod.emit(CHANNEL_NAME, message).catch(() => {});
+    eventMod.emit(CHANNEL_NAME, message).catch(() => {
+      getChannel()?.postMessage(message);
+    });
   } else {
     getChannel()?.postMessage(message);
   }
@@ -341,17 +343,8 @@ export function subscribeSceneSync(
   handler: (message: SceneSyncMessage) => void
 ): () => void {
   const cleanups: Array<() => void> = [];
-
-  const ch = getChannel();
-  if (ch) {
-    const onMsg = (ev: MessageEvent<SceneSyncMessage>) => {
-      if (ev.data && typeof ev.data === 'object') handler(ev.data);
-    };
-    ch.addEventListener('message', onMsg);
-    cleanups.push(() => ch.removeEventListener('message', onMsg));
-  }
-
   const eventMod = getTauriEvent();
+
   if (eventMod) {
     let active = true;
     eventMod
@@ -362,10 +355,29 @@ export function subscribeSceneSync(
         if (!active) unlisten();
         else cleanups.push(unlisten);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!active) return;
+        const ch = getChannel();
+        if (ch) {
+          const onMsg = (ev: MessageEvent<SceneSyncMessage>) => {
+            if (ev.data && typeof ev.data === 'object') handler(ev.data);
+          };
+          ch.addEventListener('message', onMsg);
+          cleanups.push(() => ch.removeEventListener('message', onMsg));
+        }
+      });
     cleanups.push(() => {
       active = false;
     });
+  } else {
+    const ch = getChannel();
+    if (ch) {
+      const onMsg = (ev: MessageEvent<SceneSyncMessage>) => {
+        if (ev.data && typeof ev.data === 'object') handler(ev.data);
+      };
+      ch.addEventListener('message', onMsg);
+      cleanups.push(() => ch.removeEventListener('message', onMsg));
+    }
   }
 
   return () => {

@@ -1,10 +1,10 @@
 # VJexa
 
-**Current version:** `0.2.0` (Pre-1.0 development release)
+**Current version:** `0.2.1` (Pre-1.0 development release)
 
 VJexa is a multi-layer live visual performance (VJ) application built with **React 19**, **TypeScript**, **Vite 6**, **Tailwind CSS v4**, and **Tauri v2**.
 
-> **Media Engine Status (Important):** VJexa `0.2.0` composites video and image layers using the **HTML5 / WebView2 2D Canvas engine** (with optional native `ffprobe` / `ffmpeg` helpers on desktop for metadata probing and fast thumbnails). It is **not** yet a native `libmpv` / FFmpeg GPU shader engine, and Windows hardware acceleration has **not** been formally verified. See [Known Limitations](#known-limitations) below.
+> **Media Engine Status (Important):** VJexa `0.2.1` composites video and image layers using the **HTML5 / WebView2 2D Canvas engine** (with optional native `ffprobe` / `ffmpeg` helpers on desktop for metadata probing and fast thumbnails). It is **not** yet a native `libmpv` / FFmpeg GPU shader engine, and Windows hardware acceleration has **not** been formally verified. See [Known Limitations](#known-limitations) below.
 
 ---
 

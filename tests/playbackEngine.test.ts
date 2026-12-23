@@ -34,6 +34,8 @@ describe('PlaybackEngine', () => {
   });
 
   it('creates, updates, reorders, and removes layers', () => {
+    expect(engine.getParallel()).toBe(false);
+    engine.setParallel(true);
     const l1 = engine.triggerClip(makeClip('1', 'image'), 'data:image/png;base64,AA==');
     const l2 = engine.triggerClip(makeClip('2', 'image'), 'data:image/png;base64,AA==');
 

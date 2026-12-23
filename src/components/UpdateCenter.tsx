@@ -40,13 +40,13 @@ const SEVERITY_META: Record<
   },
   warning: {
     icon: AlertTriangle,
-    wrap: 'border-vj-warning-border bg-vj-warning-soft text-[#f6d9a6]',
+    wrap: 'border-vj-warning-border bg-vj-warning-soft text-vj-warning-pale',
     iconColor: 'text-vj-warning',
     label: 'Warning',
   },
   maintenance: {
     icon: Wrench,
-    wrap: 'border-vj-danger-border bg-vj-danger-soft text-[#f9c6cb]',
+    wrap: 'border-vj-danger-border bg-vj-danger-soft text-vj-danger-pale',
     iconColor: 'text-vj-danger-text',
     label: 'Maintenance',
   },
@@ -137,7 +137,7 @@ export function UpdateNotificationBanner({
       role="alert"
       className={`shrink-0 border-b px-4 py-2 text-[12px] ${
         isCritical
-          ? 'border-vj-danger-border bg-vj-danger-soft text-[#fbd2d6]'
+          ? 'border-vj-danger-border bg-vj-danger-soft text-vj-danger-pale'
           : 'border-vj-primary-border bg-vj-primary-soft text-vj-text'
       }`}
     >
@@ -172,11 +172,7 @@ export function UpdateNotificationBanner({
             <button
               type="button"
               onClick={onUpdateNow}
-              className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
-                isCritical
-                  ? 'bg-vj-danger text-white hover:bg-vj-danger-hover'
-                  : 'bg-vj-primary text-vj-on-brand hover:bg-vj-primary-hover'
-              }`}
+              className={`vj-btn vj-btn-sm ${isCritical ? 'vj-btn-danger' : 'vj-btn-primary'}`}
             >
               Update Now
             </button>
@@ -187,7 +183,7 @@ export function UpdateNotificationBanner({
               href={safeReleaseUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center gap-1 rounded bg-vj-primary px-2.5 py-1 text-[11px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover"
+              className="vj-btn vj-btn-sm vj-btn-primary"
             >
               Download
               <ExternalLink className="h-3 w-3" />
@@ -198,7 +194,7 @@ export function UpdateNotificationBanner({
             <button
               type="button"
               onClick={onRemindLater}
-              className="rounded border border-vj-border-strong bg-vj-surface/60 px-2.5 py-1 text-[11px] text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
+              className="vj-btn vj-btn-sm vj-btn-secondary"
             >
               Remind Me Later
             </button>
@@ -324,7 +320,7 @@ export function UpdateCenterTab({
           type="button"
           disabled={isChecking || isBusy}
           onClick={onCheckNow}
-          className="flex items-center gap-1.5 rounded-md bg-vj-primary px-3.5 py-2 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover disabled:opacity-50 whitespace-nowrap cursor-pointer"
+          className="vj-btn vj-btn-primary vj-btn-lg"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${isChecking ? 'animate-spin' : ''}`} />
           {isChecking ? 'Checking...' : 'Check for Updates'}
@@ -411,10 +407,8 @@ export function UpdateCenterTab({
                 type="button"
                 disabled={isBusy}
                 onClick={onUpdateNow}
-                className={`rounded-md px-3.5 py-1.5 text-[12px] font-semibold transition-colors disabled:opacity-50 cursor-pointer ${
-                  availableUpdate.severity === 'critical'
-                    ? 'bg-vj-danger text-white hover:bg-vj-danger-hover'
-                    : 'bg-vj-primary text-vj-on-brand hover:bg-vj-primary-hover'
+                className={`vj-btn ${
+                  availableUpdate.severity === 'critical' ? 'vj-btn-danger' : 'vj-btn-primary'
                 }`}
               >
                 Update Now
@@ -425,7 +419,7 @@ export function UpdateCenterTab({
                 href={safeReleaseUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex items-center gap-1.5 rounded-md bg-vj-primary px-3.5 py-1.5 text-[12px] font-semibold text-vj-on-brand transition-colors hover:bg-vj-primary-hover"
+                className="vj-btn vj-btn-primary"
               >
                 Download from GitHub
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -435,7 +429,7 @@ export function UpdateCenterTab({
               <button
                 type="button"
                 onClick={onRemindLater}
-                className="rounded-md border border-vj-border-strong bg-vj-surface px-3 py-1.5 text-[12px] text-vj-text-secondary transition-colors hover:bg-vj-surface-elevated hover:text-vj-text cursor-pointer"
+                className="vj-btn vj-btn-secondary"
               >
                 Remind Me Later
               </button>
@@ -450,7 +444,7 @@ export function UpdateCenterTab({
           type="checkbox"
           checked={updatePrefs.autoCheckUpdates}
           onChange={(e) => onToggleAutoCheck(e.target.checked)}
-          className="vj-check mt-0.5"
+          className="vj-check mt-0.5 shrink-0"
         />
         <div>
           <div className="text-[12px] font-medium text-vj-text">
@@ -504,7 +498,7 @@ export function UpdateCenterTab({
       <div className="rounded-md border border-vj-border bg-vj-canvas p-3 text-[11px] leading-relaxed text-vj-text-muted">
         <div className="mb-1 font-medium text-vj-text-secondary">Security &amp; data preservation</div>
         <p>
-          Desktop updates are cryptographically verified against the embedded Tauri minisign public key before installation and downloaded strictly over HTTPS. Your projects, media paths, shortcuts, and preferences remain untouched outside the application binary directory.
+          Desktop updates are cryptographically verified against the embedded signing public key before installation and downloaded strictly over HTTPS. Your projects, media paths, shortcuts, and preferences remain untouched outside the application binary directory.
         </p>
         {updaterStatus && !updaterStatus.configured && (
           <p className="mt-1.5 text-vj-warning-text">

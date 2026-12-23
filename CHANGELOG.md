@@ -3,6 +3,19 @@
 All notable changes to VJexa are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-23 (Pre-1.0 Development Release)
+
+### Improvements
+- **All-release update notifications**: Update checks now query `/releases?per_page=10` to notify users about every published release including stable versions, semver pre-releases, and rolling `nightly` builds (keeping in-app auto-install strictly limited to signed desktop manifests).
+- **Complete studio UI/UX polish**: Standardized design tokens from the VJexa logo palette (`#15171b`, `#2fc4d9`, `#f0a43a`), shared `DialogFrame` modal primitive, uniform button/control heights, pinned Preview Monitor, custom dark checkboxes and color pickers, and `color-scheme: dark`.
+- **Workspace defaults**: Changed defaults to **Single layer** mode and **Loop unchecked** for newly imported video clips.
+
+### Bug Fixes
+- Fixed `Import`, `Folder`, `Text`, and `Camera` buttons to share identical sizing and styling in a uniform 2×2 grid.
+- Fixed clip card status text clipping (`Playi`) in **Compact** mode and aligned status labels across all grid sizes.
+- Fixed narrow-inspector wrapping on `Blackout` / `Flash` / `Audio`, `Transition style`, `Tap BPM` / `Audio React`, and Layer metadata truncation.
+- Fixed `ContextMenu` submenu ellipsis truncation, empty-deck button styles, top-bar project rename button height, and narrow-dialog footer/diagnostics wrapping.
+
 ## [0.2.0] - 2026-12-22 (Pre-1.0 Development Release)
 
 ### New Features

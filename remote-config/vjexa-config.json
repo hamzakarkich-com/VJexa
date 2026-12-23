@@ -1,25 +1,30 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-22T12:00:00Z",
+  "updatedAt": "2026-12-23T12:00:00Z",
   "updatePolicy": {
-    "recommendedVersion": "0.2.0",
+    "recommendedVersion": "0.2.1",
     "minimumSafeVersion": null,
     "disabledVersions": [],
     "criticalVersions": [],
     "releaseNotesOverrides": {
+      "0.2.1": {
+        "title": "VJexa 0.2.1 — UI Polish & All-Release Notifications",
+        "severity": "recommended",
+        "notes": "Complete UI/UX polish using the VJexa brand palette, uniform control sizing, dark native checkboxes and color swatches, compact clip-card overflow fix, Single-layer and Loop-off defaults, and notifications for all published releases including Nightly pre-releases."
+      },
       "0.2.0": {
         "title": "VJexa 0.2.0 — Pre-1.0 Production Hardening",
         "severity": "recommended",
-        "notes": "Adds Master Volume, per-layer blend modes (Normal, Screen, Add, Multiply), smooth outgoing/incoming crossfades, project templates, recent projects, autosave & crash recovery, Media Engine diagnostics, and native Tauri v2 updater & remote announcement support."
+        "notes": "Adds Master Volume, per-layer blend modes (Normal, Screen, Add, Multiply), smooth outgoing/incoming crossfades, project templates, recent projects, autosave & crash recovery, Media Engine diagnostics, and signed updater & remote announcement support."
       }
     }
   },
   "announcements": [
     {
-      "id": "vjexa-0-2-0-welcome",
-      "title": "VJexa 0.2.0 Pre-1.0 Release",
-      "message": "Includes blend modes, master volume, crash recovery, and the new Update Center. Automated Windows signed installers require repository signing secrets before auto-updates activate.",
-      "date": "2026-12-22",
+      "id": "vjexa-0-2-1-release",
+      "title": "VJexa 0.2.1",
+      "message": "Refined studio UI, Single-layer & Loop-off defaults, and update alerts for all releases including Nightly builds.",
+      "date": "2026-12-23",
       "severity": "feature",
       "active": true,
       "linkUrl": "https://github.com/hamzakarkich-com/VJexa/releases",

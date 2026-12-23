@@ -84,7 +84,7 @@ describe('media helpers', () => {
     expect(videoClip.volume).toBe(100);
     expect(videoClip.opacity).toBe(100);
     expect(videoClip.blendMode).toBe('normal');
-    expect(videoClip.loop).toBe(true);
+    expect(videoClip.loop).toBe(false);
 
     const imageClip = assetToClip(makeAsset({ mediaType: 'image', extension: '.png' }));
     expect(imageClip.volume).toBe(0);

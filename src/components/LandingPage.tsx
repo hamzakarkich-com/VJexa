@@ -56,7 +56,7 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
   {
     question: 'How do software updates work?',
     answer:
-      'VJexa integrates the Tauri v2 updater with minisign cryptographic signature verification. Stable tagged releases publish signed update manifests over HTTPS, while ongoing development builds are published under the rolling nightly pre-release on GitHub.',
+      'VJexa includes a built-in desktop updater with cryptographic signature verification. Stable tagged releases publish signed update manifests over HTTPS, while ongoing development builds are published under the rolling nightly pre-release on GitHub.',
   },
 ];
 
@@ -67,7 +67,7 @@ const SPECS: Array<{ label: string; value: string }> = [
   { label: 'Image formats', value: 'JPG, PNG (alpha), WebP, BMP, GIF' },
   { label: 'Simultaneous layers', value: 'Up to 8 default (configurable up to 16)' },
   { label: 'Blend modes', value: 'Normal, Screen, Add, Multiply' },
-  { label: 'Transitions', value: 'Cut, 0.5 s, 1.0 s, 2.0 s crossfades' },
+  { label: 'Transitions', value: 'Cut, Crossfade, Dip to Black, Additive, Wipe' },
   { label: 'Audio mixing', value: 'Per-layer volume & mute, master volume & mute (F6)' },
   { label: 'Runtime dependency', value: 'Microsoft Edge WebView2 (preinstalled on Windows 11)' },
   { label: 'Optional tools', value: 'FFmpeg & ffprobe on PATH for faster native thumbnails' },
@@ -162,7 +162,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
           <div className="flex shrink-0 items-center">
             <a
               href="#download"
-              className="inline-flex items-center gap-2 rounded-md bg-vj-primary px-4 py-2 text-[13px] font-semibold text-vj-on-brand whitespace-nowrap shrink-0 transition-colors hover:bg-vj-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vj-primary focus-visible:ring-offset-2 focus-visible:ring-offset-vj-canvas"
+              className="vj-btn vj-btn-primary vj-btn-lg text-[13px]"
             >
               <Download className="h-3.5 w-3.5" />
               Download
@@ -184,10 +184,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <span>Free &amp; open source</span>
               </div>
 
-              <h1
-                className="text-[clamp(2.25rem,4vw,3.5rem)] font-bold leading-[1.08] tracking-tight text-vj-text"
-                style={{ textWrap: 'balance' }}
-              >
+              <h1 className="text-[clamp(2.25rem,4vw,3.5rem)] font-bold leading-[1.08] tracking-tight text-vj-text text-balance">
                 Live multi-layer VJ control built for real shows.
               </h1>
 
@@ -282,10 +279,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
         <section id="features" className="border-t border-vj-border bg-vj-surface-dim py-20 lg:py-24">
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
             <div className="max-w-[65ch]">
-              <h2
-                className="text-[clamp(1.75rem,3vw,2.25rem)] font-bold tracking-tight text-vj-text"
-                style={{ textWrap: 'balance' }}
-              >
+              <h2 className="text-[clamp(1.75rem,3vw,2.25rem)] font-bold tracking-tight text-vj-text text-balance">
                 Practical tools for live visual sets
               </h2>
               <p className="mt-3 text-[16px] leading-[1.6] text-vj-text-secondary">
@@ -430,7 +424,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     Signed updates &amp; privacy
                   </h3>
                   <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                    Uses Tauri v2 minisign-verified HTTPS updates and optional remote notices. No
+                    Uses cryptographically signed HTTPS updates and optional remote notices. No
                     accounts, no cloud lock-in, and no personal telemetry collected.
                   </p>
                 </div>
@@ -445,10 +439,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
         {/* Workflow Steps */}
         <section id="workflow" className="border-t border-vj-border py-20 lg:py-24">
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
-            <h2
-              className="text-[clamp(1.75rem,3vw,2.25rem)] font-bold tracking-tight text-vj-text"
-              style={{ textWrap: 'balance' }}
-            >
+            <h2 className="text-[clamp(1.75rem,3vw,2.25rem)] font-bold tracking-tight text-vj-text text-balance">
               From media folder to stage screen in three steps
             </h2>
 
@@ -494,15 +485,12 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
             <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
               <div className="lg:col-span-4">
-                <h2
-                  className="text-[clamp(1.75rem,3vw,2.15rem)] font-bold tracking-tight text-vj-text"
-                  style={{ textWrap: 'balance' }}
-                >
+                <h2 className="text-[clamp(1.75rem,3vw,2.15rem)] font-bold tracking-tight text-vj-text text-balance">
                   Specifications
                 </h2>
                 <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Built with Tauri v2, React, TypeScript, and Rust. Transparent about what the
-                  current pre-1.0 build supports on Windows today.
+                  Engineered for responsive, reliable live performance on Windows. Transparent about
+                  what the current pre-1.0 build supports today.
                 </p>
               </div>
 
@@ -546,16 +534,19 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                       <span aria-hidden="true">·</span>
                       <span>Direct GitHub Releases</span>
                     </div>
-                    <h2
-                      className="text-[clamp(1.75rem,3vw,2.5rem)] font-bold tracking-tight text-vj-text"
-                      style={{ textWrap: 'balance' }}
-                    >
+                    <h2 className="text-[clamp(1.75rem,3vw,2.5rem)] font-bold tracking-tight text-vj-text text-balance">
                       Download VJexa for Windows
                     </h2>
                     <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
                       Choose the standard installer, enterprise MSI package, or standalone portable
                       executable. Every package uses clean <span className="font-mono text-[13px]">VJexa-*</span> naming
                       and SHA-256 verification checksums.
+                    </p>
+                    <p className="mt-2.5 text-[12px] leading-relaxed text-vj-text-muted">
+                      Windows SmartScreen note: because free open-source builds are not yet EV code-signed,
+                      Windows may display &ldquo;Unknown publisher&rdquo;. Verify your download against{' '}
+                      <span className="font-mono text-vj-text-secondary">SHA256SUMS.txt</span> on the
+                      release page, then click <strong>More info &rarr; Run anyway</strong>.
                     </p>
                   </div>
 
@@ -681,10 +672,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
         {/* FAQ Section (matches FAQPage JSON-LD schema verbatim) */}
         <section id="faq" className="border-t border-vj-border bg-vj-surface-dim py-20 lg:py-24">
           <div className="mx-auto max-w-[900px] px-4 sm:px-6 lg:px-8">
-            <h2
-              className="text-[clamp(1.75rem,3vw,2.25rem)] font-bold tracking-tight text-vj-text"
-              style={{ textWrap: 'balance' }}
-            >
+            <h2 className="text-[clamp(1.75rem,3vw,2.25rem)] font-bold tracking-tight text-vj-text text-balance">
               Frequently asked questions
             </h2>
             <p className="mt-3 text-[15px] text-vj-text-secondary">

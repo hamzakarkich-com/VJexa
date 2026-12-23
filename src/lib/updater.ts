@@ -10,11 +10,12 @@ import type {
 } from '../types';
 import { APP_VERSION } from './media';
 import {
-  DEFAULT_GITHUB_RELEASES_API,
+  DEFAULT_GITHUB_RELEASES_LIST_API,
   DEFAULT_GITHUB_RELEASES_PAGE,
   compareSemver,
   fetchRemoteConfig,
   isSafeHttpsUrl,
+  parseSemver,
 } from './remoteConfig';
 import { isTauriRuntime } from './tauriBridge';
 
@@ -94,7 +95,7 @@ export async function getNativeUpdaterStatus(): Promise<UpdaterStatusInfo> {
       configured: false,
       endpoint: null,
       currentVersion: APP_VERSION,
-      reason: 'In-app binary updates are available only in the signed Tauri v2 Windows desktop app.',
+      reason: 'In-app binary updates are available only in the signed Windows desktop app.',
     };
   }
   try {
@@ -197,6 +198,130 @@ function isLikelyOfflineError(err: unknown): boolean {
   );
 }
 
+interface GitHubReleaseItem {
+  tag_name?: string;
+  name?: string;
+  body?: string;
+  published_at?: string;
+  html_url?: string;
+  prerelease?: boolean;
+  draft?: boolean;
+}
+
+function resolveNightlyVersionLabel(release: GitHubReleaseItem, fallbackBase: string): string {
+  const fromName = release.name?.match(
+    /(\d+\.\d+\.\d+-(?:build|nightly|alpha|beta|rc)[0-9A-Za-z.-]*)/i
+  );
+  if (fromName?.[1]) return fromName[1];
+  const buildNum = release.name?.match(/Auto Build #(\d+)/i);
+  if (buildNum?.[1]) return `${fallbackBase}-build.${buildNum[1]}`;
+  if (release.published_at) {
+    const day = release.published_at.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(day)) return `nightly-${day}`;
+  }
+  return 'nightly';
+}
+
+function pickBestReleaseUpdate(
+  payload: unknown,
+  currentVersion: string,
+  config: RemoteConfig | null
+): { blocked: boolean; info: AvailableUpdateInfo; isNightly: boolean } | null {
+  const list: GitHubReleaseItem[] = Array.isArray(payload)
+    ? (payload as GitHubReleaseItem[])
+    : payload && typeof payload === 'object' && 'tag_name' in payload
+    ? [payload as GitHubReleaseItem]
+    : [];
+
+  const published = list.filter((r) => r && !r.draft && typeof r.tag_name === 'string');
+  if (published.length === 0) return null;
+
+  // 1) Prefer the highest semver-tagged release (stable OR pre-release) strictly newer than currentVersion
+  let bestSemver: { release: GitHubReleaseItem; version: string } | null = null;
+  for (const rel of published) {
+    const cleanTag = (rel.tag_name || '').replace(/^v/, '');
+    if (!parseSemver(cleanTag)) continue;
+    if (compareSemver(cleanTag, currentVersion) > 0) {
+      if (!bestSemver || compareSemver(cleanTag, bestSemver.version) > 0) {
+        bestSemver = { release: rel, version: cleanTag };
+      }
+    }
+  }
+  if (bestSemver) {
+    const { blocked, info } = applyUpdatePolicy(
+      bestSemver.version,
+      currentVersion,
+      bestSemver.release.body || '',
+      config,
+      bestSemver.release.published_at,
+      false,
+      bestSemver.release.html_url
+    );
+    return { blocked, info, isNightly: false };
+  }
+
+  // 2) Otherwise surface the most recent rolling Nightly / non-semver pre-release
+  const rolling = published
+    .filter((rel) => {
+      const cleanTag = (rel.tag_name || '').replace(/^v/, '');
+      return !parseSemver(cleanTag) && (rel.tag_name === 'nightly' || Boolean(rel.prerelease));
+    })
+    .sort((a, b) => Date.parse(b.published_at || '') - Date.parse(a.published_at || ''));
+
+  if (rolling.length > 0) {
+    const latest = rolling[0];
+    const label = resolveNightlyVersionLabel(latest, currentVersion);
+    const labelSemver = parseSemver(label);
+    const currentSemver = parseSemver(currentVersion);
+    if (labelSemver && currentSemver) {
+      const baseCmp = compareSemver(
+        `${labelSemver.major}.${labelSemver.minor}.${labelSemver.patch}`,
+        `${currentSemver.major}.${currentSemver.minor}.${currentSemver.patch}`
+      );
+      if (baseCmp < 0) {
+        return null;
+      }
+    }
+    const { blocked, info } = applyUpdatePolicy(
+      label,
+      currentVersion,
+      latest.body || latest.name || 'New nightly build available on GitHub Releases.',
+      config,
+      latest.published_at,
+      false,
+      latest.html_url
+    );
+    return { blocked, info, isNightly: true };
+  }
+
+  return null;
+}
+
+async function fetchGitHubReleasesRaw(): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    return await fetch(DEFAULT_GITHUB_RELEASES_LIST_API, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+      headers: { Accept: 'application/vnd.github+json' },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchAllReleasesUpdate(
+  currentVersion: string,
+  config: RemoteConfig | null
+): Promise<{ blocked: boolean; info: AvailableUpdateInfo; isNightly: boolean } | null> {
+  const res = await fetchGitHubReleasesRaw();
+  if (!res.ok) return null;
+  const payload: unknown = await res.json();
+  return pickBestReleaseUpdate(payload, currentVersion, config);
+}
+
 /**
  * Checks for updates via the official Tauri v2 updater plugin in desktop builds,
  * or read-only GitHub Releases API in browser preview mode.
@@ -218,6 +343,26 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     try {
       const update = await tauriCheck({ timeout: 15000 });
       if (!update) {
+        // Signed stable updater returned no update; still surface newer pre-release or nightly builds read-only.
+        const fallbackUpdate = await fetchAllReleasesUpdate(
+          updaterStatus.currentVersion || APP_VERSION,
+          remoteConfig
+        ).catch(() => null);
+        if (fallbackUpdate) {
+          return {
+            status: fallbackUpdate.blocked ? 'disabled-by-policy' : 'available',
+            availableUpdate: fallbackUpdate.info,
+            remoteConfig,
+            updaterStatus,
+            checkedAt,
+            message: fallbackUpdate.blocked
+              ? `Version ${fallbackUpdate.info.version} has been disabled by the maintainer.`
+              : fallbackUpdate.isNightly
+              ? `New nightly build (${fallbackUpdate.info.version}) is available on GitHub Releases.`
+              : `Pre-release ${fallbackUpdate.info.version} is available on GitHub Releases.`,
+            rawUpdate: null,
+          };
+        }
         return {
           status: 'up-to-date',
           availableUpdate: null,
@@ -276,17 +421,9 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     }
   }
 
-  // Honest fallback when running in browser preview OR unconfigured desktop signing key:
-  // perform a read-only HTTPS check against GitHub Releases latest metadata (no auto-install).
+  // Read-only HTTPS check across ALL published GitHub releases (stable, pre-releases, and Nightly).
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    const res = await fetch(DEFAULT_GITHUB_RELEASES_API, {
-      method: 'GET',
-      cache: 'no-store',
-      signal: controller.signal,
-      headers: { Accept: 'application/vnd.github+json' },
-    }).finally(() => clearTimeout(timer));
+    const res = await fetchGitHubReleasesRaw();
 
     if (res.status === 404) {
       return {
@@ -306,32 +443,20 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       throw new Error(`HTTP ${res.status}`);
     }
 
-    const release = (await res.json()) as {
-      tag_name?: string;
-      body?: string;
-      published_at?: string;
-      html_url?: string;
-    };
-    const latestTag = (release.tag_name || '').replace(/^v/, '');
-    if (latestTag && compareSemver(latestTag, APP_VERSION) > 0) {
-      const { blocked, info } = applyUpdatePolicy(
-        latestTag,
-        APP_VERSION,
-        release.body || '',
-        remoteConfig,
-        release.published_at,
-        false,
-        release.html_url
-      );
+    const payload: unknown = await res.json();
+    const candidate = pickBestReleaseUpdate(payload, APP_VERSION, remoteConfig);
+    if (candidate) {
       return {
-        status: blocked ? 'disabled-by-policy' : 'available',
-        availableUpdate: info,
+        status: candidate.blocked ? 'disabled-by-policy' : 'available',
+        availableUpdate: candidate.info,
         remoteConfig,
         updaterStatus,
         checkedAt,
-        message: blocked
-          ? `Version ${info.version} has been disabled by the maintainer.`
-          : `Version ${info.version} is published on GitHub Releases (manual download — signed in-app updater not active in this build).`,
+        message: candidate.blocked
+          ? `Version ${candidate.info.version} has been disabled by the maintainer.`
+          : candidate.isNightly
+          ? `Nightly build ${candidate.info.version} is available on GitHub Releases (manual download).`
+          : `Version ${candidate.info.version} is published on GitHub Releases (manual download).`,
         rawUpdate: null,
       };
     }

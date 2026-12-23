@@ -261,7 +261,6 @@ fn open_output_window(
             let _ = existing.set_fullscreen(true);
         }
         let _ = existing.show();
-        let _ = existing.set_focus();
         return Ok(());
     }
 
@@ -276,7 +275,8 @@ fn open_output_window(
     .skip_taskbar(true)
     .resizable(false);
 
-    if let Some(mon) = target {
+    let app_handle = app.clone();
+    let win = if let Some(mon) = target {
         let pos = mon.position();
         let size = mon.size();
         let scale = mon.scale_factor().max(0.5);
@@ -293,6 +293,7 @@ fn open_output_window(
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
+        win
     } else {
         let win = builder
             .inner_size(width.max(320) as f64, height.max(180) as f64)
@@ -301,7 +302,19 @@ fn open_output_window(
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
-    }
+        win
+    };
+
+    // Keep main window outputOpen state synced even if closed via Alt+F4 or Task Manager
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let _ = tauri::Emitter::emit(
+                &app_handle,
+                SCENE_SYNC_EVENT,
+                serde_json::json!({ "type": "OUTPUT_CLOSED" }),
+            );
+        }
+    });
 
     Ok(())
 }

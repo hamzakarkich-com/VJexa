@@ -10,7 +10,8 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import type { Clip, Deck } from '../types';
+import type { Clip, ColorTag, Deck } from '../types';
+import { COLOR_TAGS } from '../lib/media';
 
 interface ContextMenuProps {
   x: number;
@@ -29,6 +30,7 @@ interface ContextMenuProps {
   onDuplicate: () => void;
   onMoveToDeck: (targetDeckId: string) => void;
   onCopyToDeck: (targetDeckId: string) => void;
+  onSetColorTag: (tag: ColorTag) => void;
   onClose: () => void;
 }
 
@@ -49,6 +51,7 @@ export function ContextMenu({
   onDuplicate,
   onMoveToDeck,
   onCopyToDeck,
+  onSetColorTag,
   onClose,
 }: ContextMenuProps) {
   const [subMenu, setSubMenu] = useState<'move' | 'copy' | null>(null);
@@ -69,9 +72,9 @@ export function ContextMenu({
     };
   }, [onClose]);
 
-  const left = Math.max(8, Math.min(x, window.innerWidth - 224));
-  const top = Math.max(8, Math.min(y, window.innerHeight - 320));
-  const openSubLeft = left + 208 + 160 > window.innerWidth;
+  const left = Math.max(8, Math.min(x, window.innerWidth - 228));
+  const top = Math.max(8, Math.min(y, window.innerHeight - 360));
+  const openSubLeft = left + 220 + 164 > window.innerWidth;
 
   return (
     <div
@@ -80,7 +83,7 @@ export function ContextMenu({
       style={{ left, top }}
       onMouseDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
-      className="vj-panel-in fixed z-50 w-[212px] rounded-md border border-vj-border-strong bg-vj-surface py-1.5 shadow-2xl text-[12px]"
+      className="vj-panel-in vj-menu-surface fixed z-50 w-[220px] py-1.5 text-[12px]"
     >
       {isMissing && (
         <button
@@ -90,9 +93,9 @@ export function ContextMenu({
             onRelink();
             onClose();
           }}
-          className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-vj-secondary-text transition-colors hover:bg-vj-secondary-soft cursor-pointer"
+          className="flex h-8 w-full items-center gap-2.5 px-3 text-left text-vj-secondary-text transition-colors hover:bg-vj-secondary-soft cursor-pointer"
         >
-          <Link2 className="h-3.5 w-3.5 text-vj-secondary" />
+          <Link2 className="h-3.5 w-3.5 shrink-0 text-vj-secondary" />
           Relink missing file
         </button>
       )}
@@ -103,9 +106,9 @@ export function ContextMenu({
           onPlayNewLayer();
           onClose();
         }}
-        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-vj-text transition-colors hover:bg-vj-primary-soft cursor-pointer"
+        className="flex h-8 w-full items-center gap-2.5 px-3 text-left text-vj-text transition-colors hover:bg-vj-primary-soft cursor-pointer"
       >
-        <Layers className="h-3.5 w-3.5 text-vj-primary" />
+        <Layers className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
         Play on new layer
       </button>
       {isActive && (
@@ -116,9 +119,9 @@ export function ContextMenu({
             onStopClip();
             onClose();
           }}
-          className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
+          className="flex h-8 w-full items-center gap-2.5 px-3 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
         >
-          <Square className="h-3.5 w-3.5 text-vj-text-muted" />
+          <Square className="h-3.5 w-3.5 shrink-0 text-vj-text-muted" />
           Stop active layer
         </button>
       )}
@@ -129,9 +132,9 @@ export function ContextMenu({
           onRename();
           onClose();
         }}
-        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
+        className="flex h-8 w-full items-center gap-2.5 px-3 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
       >
-        <Edit3 className="h-3.5 w-3.5 text-vj-text-muted" />
+        <Edit3 className="h-3.5 w-3.5 shrink-0 text-vj-text-muted" />
         Rename clip
       </button>
       <button
@@ -141,10 +144,10 @@ export function ContextMenu({
           onToggleFav();
           onClose();
         }}
-        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
+        className="flex h-8 w-full items-center gap-2.5 px-3 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
       >
         <Star
-          className={`h-3.5 w-3.5 ${clip.fav ? 'fill-vj-secondary text-vj-secondary' : 'text-vj-text-muted'}`}
+          className={`h-3.5 w-3.5 shrink-0 ${clip.fav ? 'fill-vj-secondary text-vj-secondary' : 'text-vj-text-muted'}`}
         />
         {clip.fav ? 'Remove favorite' : 'Add favorite'}
       </button>
@@ -155,13 +158,42 @@ export function ContextMenu({
           onDuplicate();
           onClose();
         }}
-        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
+        className="flex h-8 w-full items-center gap-2.5 px-3 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated cursor-pointer"
       >
-        <Copy className="h-3.5 w-3.5 text-vj-text-muted" />
+        <Copy className="h-3.5 w-3.5 shrink-0 text-vj-text-muted" />
         Duplicate
       </button>
 
-      <div className="my-1 border-t border-vj-border" />
+      <div className="my-1.5 border-t border-vj-border" />
+
+      <div className="px-3 py-1.5">
+        <div className="mb-1.5 text-[11px] font-medium text-vj-text-muted">Color tag</div>
+        <div className="flex items-center gap-2">
+          {COLOR_TAGS.map((tag) => {
+            const active = (clip.colorTag ?? 'none') === tag.value;
+            return (
+              <button
+                key={tag.value}
+                type="button"
+                title={tag.label}
+                aria-label={`Set color tag to ${tag.label}`}
+                onClick={() => {
+                  onSetColorTag(tag.value);
+                  onClose();
+                }}
+                style={{
+                  backgroundColor: tag.value === 'none' ? 'var(--vj-surface-hover)' : tag.swatch,
+                }}
+                className={`h-4 w-4 rounded-full border transition-transform hover:scale-110 cursor-pointer ${
+                  active ? 'border-vj-text ring-2 ring-vj-primary/60' : 'border-vj-border-strong'
+                }`}
+              />
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="my-1.5 border-t border-vj-border" />
 
       {(['move', 'copy'] as const).map((verb) => (
         <div
@@ -175,20 +207,20 @@ export function ContextMenu({
             role="menuitem"
             aria-haspopup="menu"
             disabled={otherDecks.length === 0}
-            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            className="flex h-8 w-full items-center justify-between px-3 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
           >
             <span className="flex items-center gap-2.5">
-              <FolderOutput className="h-3.5 w-3.5 text-vj-text-muted" />
+              <FolderOutput className="h-3.5 w-3.5 shrink-0 text-vj-text-muted" />
               {verb === 'move' ? 'Move to deck' : 'Copy to deck'}
             </span>
-            <ChevronRight className="h-3.5 w-3.5 text-vj-text-muted" />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-vj-text-muted" />
           </button>
 
           {subMenu === verb && otherDecks.length > 0 && (
             <div
               role="menu"
-              className={`vj-panel-in absolute top-0 z-50 min-w-[156px] rounded-md border border-vj-border-strong bg-vj-surface py-1 shadow-2xl ${
-                openSubLeft ? 'right-full' : 'left-full'
+              className={`vj-panel-in vj-menu-surface absolute top-0 z-50 min-w-[164px] py-1 ${
+                openSubLeft ? 'right-full mr-1' : 'left-full ml-1'
               }`}
             >
               {otherDecks.map((d) => (
@@ -201,9 +233,9 @@ export function ContextMenu({
                     else onCopyToDeck(d.id);
                     onClose();
                   }}
-                  className="block w-full truncate px-3 py-1.5 text-left text-vj-text transition-colors hover:bg-vj-primary-soft hover:text-vj-primary-text cursor-pointer"
+                  className="flex h-8 w-full min-w-0 items-center px-3 text-left text-vj-text transition-colors hover:bg-vj-primary-soft hover:text-vj-primary-text cursor-pointer"
                 >
-                  {d.name}
+                  <span className="truncate">{d.name}</span>
                 </button>
               ))}
             </div>
@@ -211,7 +243,7 @@ export function ContextMenu({
         </div>
       ))}
 
-      <div className="my-1 border-t border-vj-border" />
+      <div className="my-1.5 border-t border-vj-border" />
 
       <button
         type="button"
@@ -220,9 +252,9 @@ export function ContextMenu({
           onRemove();
           onClose();
         }}
-        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-vj-danger-text transition-colors hover:bg-vj-danger-soft cursor-pointer"
+        className="flex h-8 w-full items-center gap-2.5 px-3 text-left text-vj-danger-text transition-colors hover:bg-vj-danger-soft cursor-pointer"
       >
-        <Trash2 className="h-3.5 w-3.5" />
+        <Trash2 className="h-3.5 w-3.5 shrink-0" />
         Remove clip
       </button>
     </div>

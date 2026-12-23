@@ -8,7 +8,7 @@
 - Latest Automated Nightly Build: https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly
 - Source Code: https://github.com/hamzakarkich-com/VJexa
 - Creator: Hamza Karkich (https://hamzakarkich.com)
-- Current Version: 0.2.0 (Pre-1.0 development release)
+- Current Version: 0.2.1 (Pre-1.0 development release)
 - Price: Free ($0)
 
 ## What is VJexa?
@@ -46,7 +46,7 @@ Download from: https://github.com/hamzakarkich-com/VJexa/releases
 
 ## Technical Notes & Transparency
 
-VJexa 0.2.0 is a pre-1.0 development release using WebView2 HTML5 Canvas2D multi-layer compositing with optional FFmpeg/ffprobe metadata helpers. Dedicated native FFmpeg/libmpv GPU decoding is planned for a future release.
+VJexa 0.2.1 is a pre-1.0 development release using WebView2 HTML5 Canvas2D multi-layer compositing with optional FFmpeg/ffprobe metadata helpers. Dedicated native FFmpeg/libmpv GPU decoding is planned for a future release.
 
 ## Frequently Asked Questions
 

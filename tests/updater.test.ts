@@ -424,4 +424,95 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
     expect(res.availableUpdate?.canInstallInApp).toBe(false);
     expect(res.rawUpdate).toBeNull();
   });
+
+  it('notifies on prerelease tags and ignores draft releases', async () => {
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.includes('vjexa-config.json')) {
+        return new Response(JSON.stringify(makeSampleConfig()), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'v9.9.0',
+            draft: true,
+            prerelease: false,
+            body: 'Unpublished draft',
+          },
+          {
+            tag_name: 'v0.3.0-beta.1',
+            prerelease: true,
+            draft: false,
+            body: 'Beta release notes',
+            published_at: '2026-12-23T00:00:00Z',
+            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/v0.3.0-beta.1',
+          },
+        ]),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const res = await checkForUpdates();
+    expect(res.status).toBe('available');
+    expect(res.availableUpdate?.version).toBe('0.3.0-beta.1');
+    expect(res.availableUpdate?.canInstallInApp).toBe(false);
+  });
+
+  it('notifies on rolling nightly pre-release builds even when signed updater returns null', async () => {
+    enableMockTauriRuntime(true);
+    mockTauriCheck.mockResolvedValue(null);
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.includes('vjexa-config.json')) {
+        return new Response(JSON.stringify(makeSampleConfig()), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'nightly',
+            name: 'VJexa 0.2.1-build.14 (Auto Build #14)',
+            prerelease: true,
+            draft: false,
+            body: 'Automatic Windows build from main',
+            published_at: '2026-12-23T12:00:00Z',
+            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly',
+          },
+        ]),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const res = await checkForUpdates();
+    expect(res.status).toBe('available');
+    expect(res.availableUpdate?.version).toBe('0.2.1-build.14');
+    expect(res.availableUpdate?.canInstallInApp).toBe(false);
+    expect(res.rawUpdate).toBeNull();
+  });
+
+  it('ignores nightly builds whose base version is older than the installed version', async () => {
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.includes('vjexa-config.json')) {
+        return new Response(JSON.stringify(makeSampleConfig()), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'nightly',
+            name: 'VJexa 0.2.0-build.14 (Auto Build #14)',
+            prerelease: true,
+            draft: false,
+            body: 'Older base build',
+            published_at: '2026-12-23T12:00:00Z',
+            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly',
+          },
+        ]),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const res = await checkForUpdates();
+    expect(res.status).toBe('up-to-date');
+    expect(res.availableUpdate).toBeNull();
+  });
 });
