@@ -5,6 +5,7 @@ use playback::{EngineSnapshot, PlaybackState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -576,6 +577,88 @@ fn check_files_exist(paths: Vec<String>) -> HashMap<String, bool> {
         .collect()
 }
 
+fn write_temp_file_synced(tmp: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|e| format!("Write failed: {}", e))?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(tmp);
+        return Err(format!("Write failed: {}", e));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn sync_parent_dir(target: &Path) {
+    if let Some(parent) = target.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = fs::File::open(dir_path) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn sync_parent_dir(_target: &Path) {
+    // Directory fsync is not generally supported via File::open on Windows NTFS;
+    // the temporary file itself is flushed via file.sync_all() before rename.
+}
+
+/// Replaces `target` with `tmp` using a backup file so existing data is never
+/// silently lost if the final rename fails. Separated for deterministic testing
+/// across both Linux and Windows.
+#[cfg(any(windows, test))]
+fn replace_with_backup<F>(
+    tmp: &Path,
+    target: &Path,
+    backup: &Path,
+    mut rename_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    if let Err(bak_err) = rename_fn(target, backup) {
+        let _ = fs::remove_file(tmp);
+        return Err(format!("Atomic backup failed: {}", bak_err));
+    }
+
+    match rename_fn(tmp, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(backup);
+            Ok(())
+        }
+        Err(retry_err) => {
+            let _ = fs::remove_file(tmp);
+            match rename_fn(backup, target) {
+                Ok(()) => Err(format!(
+                    "Atomic rename failed (original file restored): {}",
+                    retry_err
+                )),
+                Err(restore_err) => Err(format!(
+                    "Atomic rename failed ({}) and backup restoration failed ({}). Original data is preserved at: {}",
+                    retry_err,
+                    restore_err,
+                    backup.display()
+                )),
+            }
+        }
+    }
+}
+
 fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -592,10 +675,7 @@ fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
     let pid = std::process::id();
     let tmp = target.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, seq));
 
-    if let Err(e) = fs::write(&tmp, contents.as_bytes()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Write failed: {}", e));
-    }
+    write_temp_file_synced(&tmp, contents.as_bytes())?;
 
     if let Err(_err) = fs::rename(&tmp, target) {
         // Backup-preserving Windows rename fallback so the original file is never lost on failure
@@ -603,20 +683,7 @@ fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
         {
             if target.exists() {
                 let backup = target.with_file_name(format!(".{}.{}.{}.bak", file_name, pid, seq));
-                if let Err(bak_err) = fs::rename(target, &backup) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!("Atomic backup failed: {}", bak_err));
-                }
-                match fs::rename(&tmp, target) {
-                    Ok(()) => {
-                        let _ = fs::remove_file(&backup);
-                    }
-                    Err(retry_err) => {
-                        let _ = fs::rename(&backup, target);
-                        let _ = fs::remove_file(&tmp);
-                        return Err(format!("Atomic rename failed: {}", retry_err));
-                    }
-                }
+                replace_with_backup(&tmp, target, &backup, fs::rename)?;
             } else if let Err(retry_err) = fs::rename(&tmp, target) {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("Atomic rename failed: {}", retry_err));
@@ -629,6 +696,7 @@ fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
         }
     }
 
+    sync_parent_dir(target);
     Ok(())
 }
 
@@ -763,9 +831,38 @@ mod tests {
         assert!(validate_json_path("C:\\shows\\live.JSON").is_ok());
     }
 
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vjexa_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("failed to create test dir");
+        dir
+    }
+
+    fn count_tmp_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .map(|n| n.ends_with(".tmp"))
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     #[test]
     fn save_project_file_atomic_creates_and_overwrites() {
-        let dir = std::env::temp_dir().join(format!("vjexa_test_{}", std::process::id()));
+        let dir = unique_test_dir("atomic_create");
         let file = dir.join("nested").join("show.json");
         let path_str = file.to_string_lossy().to_string();
 
@@ -778,6 +875,151 @@ mod tests {
             fs::read_to_string(&file).unwrap(),
             "{\"version\":2,\"updated\":true}"
         );
+        assert_eq!(count_tmp_files(file.parent().unwrap()), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_file_atomic_cleans_temp_file_on_rename_failure_and_preserves_dir() {
+        let dir = unique_test_dir("atomic_dir_target");
+        // Using a directory path as target forces fs::rename(file, dir) to fail on Windows & Unix
+        let target_dir = dir.join("locked.json");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let err = save_file_atomic(&target_dir, "{\"new\":true}").unwrap_err();
+        assert!(
+            err.contains("Atomic rename failed") || err.contains("Atomic backup failed"),
+            "unexpected error: {}",
+            err
+        );
+        assert_eq!(count_tmp_files(&dir), 0);
+        assert!(target_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_temp_file_synced_removes_temp_on_create_new_collision() {
+        let dir = unique_test_dir("atomic_write_fail");
+        let existing_dir_as_tmp = dir.join("collision.tmp");
+        fs::create_dir_all(&existing_dir_as_tmp).unwrap();
+
+        let err = write_temp_file_synced(&existing_dir_as_tmp, b"data").unwrap_err();
+        assert!(err.contains("Write failed"), "unexpected error: {}", err);
+
+        let missing_parent_tmp = dir.join("no_such_dir").join("file.tmp");
+        let err2 = write_temp_file_synced(&missing_parent_tmp, b"data").unwrap_err();
+        assert!(err2.contains("Write failed"), "unexpected error: {}", err2);
+        assert!(!missing_parent_tmp.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_with_backup_swaps_and_cleans_backup_on_success() {
+        let dir = unique_test_dir("bak_ok");
+        let target = dir.join("show.json");
+        let tmp = dir.join(".show.json.tmp");
+        let backup = dir.join(".show.json.bak");
+        fs::write(&target, "old").unwrap();
+        fs::write(&tmp, "new").unwrap();
+
+        replace_with_backup(&tmp, &target, &backup, fs::rename).expect("swap should succeed");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(!tmp.exists());
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_with_backup_cleans_tmp_when_backup_rename_fails() {
+        let dir = unique_test_dir("bak_fail");
+        let target = dir.join("show.json");
+        let tmp = dir.join(".show.json.tmp");
+        let backup = dir.join(".show.json.bak");
+        fs::write(&target, "original").unwrap();
+        fs::write(&tmp, "new").unwrap();
+
+        let err = replace_with_backup(&tmp, &target, &backup, |_from, _to| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "file locked",
+            ))
+        })
+        .unwrap_err();
+
+        assert!(err.contains("Atomic backup failed"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert!(!tmp.exists());
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_with_backup_restores_original_when_replacement_fails() {
+        let dir = unique_test_dir("bak_restore");
+        let target = dir.join("show.json");
+        let tmp = dir.join(".show.json.tmp");
+        let backup = dir.join(".show.json.bak");
+        fs::write(&target, "original").unwrap();
+        fs::write(&tmp, "new").unwrap();
+
+        let mut call = 0usize;
+        let err = replace_with_backup(&tmp, &target, &backup, |from, to| {
+            call += 1;
+            if call == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated replace failure",
+                ));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+
+        assert!(err.contains("original file restored"), "unexpected: {}", err);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert!(!tmp.exists());
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_with_backup_reports_backup_path_when_restore_fails() {
+        let dir = unique_test_dir("bak_restore_fail");
+        let target = dir.join("show.json");
+        let tmp = dir.join(".show.json.tmp");
+        let backup = dir.join(".show.json.bak");
+        fs::write(&target, "original").unwrap();
+        fs::write(&tmp, "new").unwrap();
+
+        let mut call = 0usize;
+        let err = replace_with_backup(&tmp, &target, &backup, |from, to| {
+            call += 1;
+            if call == 1 {
+                return fs::rename(from, to);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated locked target",
+            ))
+        })
+        .unwrap_err();
+
+        let backup_str = backup.display().to_string();
+        assert!(
+            err.contains(&backup_str),
+            "error must report backup path '{}', got: {}",
+            backup_str,
+            err
+        );
+        assert!(!tmp.exists());
+        assert!(backup.exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
 
         let _ = fs::remove_dir_all(&dir);
     }

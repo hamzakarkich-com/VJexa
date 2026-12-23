@@ -14,7 +14,16 @@ import {
 } from '../src/lib/media';
 import { AudioReactiveEngine, TapBpmTracker } from '../src/lib/audioReactive';
 import { loadMidiMappings } from '../src/lib/midi';
-import { crc32, createZipBlob, sanitizeArchiveFilename } from '../src/lib/zipExport';
+import {
+  DEFAULT_MAX_ZIP_BYTES,
+  ZIP_WARN_TOTAL_BYTES,
+  crc32,
+  createZipBlob,
+  estimateZipArchiveSize,
+  preflightZipExport,
+  sanitizeArchiveFilename,
+} from '../src/lib/zipExport';
+import { OutputTransitionController } from '../src/lib/outputController';
 import { PlaybackEngine } from '../src/engine/PlaybackEngine';
 
 describe('effects, transitions, tags, and speed helpers', () => {
@@ -284,5 +293,177 @@ describe('audit regression tests', () => {
         value: origMediaDevices,
       });
     }
+  });
+});
+
+describe('ZIP export preflight and safety limits', () => {
+  it('estimates exact STORE-mode ZIP32 archive byte size', () => {
+    const data = new Uint8Array([1, 2, 3, 4, 5]);
+    const estimate = estimateZipArchiveSize([{ name: 'media/a.bin', sizeBytes: data.byteLength }]);
+    const blob = createZipBlob([{ name: 'media/a.bin', data }]);
+    expect(estimate.payloadBytes).toBe(5);
+    expect(estimate.estimatedTotalBytes).toBe(blob.size);
+  });
+
+  it('warns on large bundles and unknown sizes while blocking over-limit archives', () => {
+    const ok = preflightZipExport([{ name: 'a.mp4', sizeBytes: 1024 }]);
+    expect(ok.ok).toBe(true);
+    expect(ok.warning).toBeUndefined();
+
+    const warnLarge = preflightZipExport([
+      { name: 'big.mp4', sizeBytes: ZIP_WARN_TOTAL_BYTES + 1024 },
+    ]);
+    expect(warnLarge.ok).toBe(true);
+    expect(warnLarge.warning).toMatch(/Large bundle/i);
+
+    const warnUnknown = preflightZipExport([{ name: 'mystery.mp4' }]);
+    expect(warnUnknown.ok).toBe(true);
+    expect(warnUnknown.unknownSizeCount).toBe(1);
+    expect(warnUnknown.warning).toMatch(/unknown size/i);
+
+    const overCap = preflightZipExport([
+      { name: 'huge.mp4', sizeBytes: DEFAULT_MAX_ZIP_BYTES + 1024 },
+    ]);
+    expect(overCap.ok).toBe(false);
+    expect(overCap.error).toMatch(/safety limit/i);
+
+    const overZip32 = preflightZipExport(
+      [{ name: 'massive.mp4', sizeBytes: 0xffffffff + 1 }],
+      { maxBytes: 0xffffffff }
+    );
+    expect(overZip32.ok).toBe(false);
+    expect(overZip32.error).toMatch(/4 GiB ZIP32/i);
+
+    const tooMany = preflightZipExport(
+      Array.from({ length: 65534 }, (_, i) => ({ name: `c${i}.png`, sizeBytes: 1 }))
+    );
+    expect(tooMany.ok).toBe(false);
+    expect(tooMany.error).toMatch(/entry count/i);
+  });
+
+  it('enforces configurable maxBytes inside createZipBlob', () => {
+    const payload = new Uint8Array(2048);
+    expect(() => createZipBlob([{ name: 'clip.bin', data: payload }], { maxBytes: 1024 })).toThrow(
+      RangeError
+    );
+  });
+});
+
+describe('OutputTransitionController', () => {
+  it('coalesces duplicate open clicks and never drops a close requested mid-open', async () => {
+    const ctrl = new OutputTransitionController();
+    const log: string[] = [];
+    let isOpen = false;
+    let resolveOpen: ((v: boolean) => void) | null = null;
+
+    const handlers = {
+      open: () => {
+        log.push('open:start');
+        return new Promise<boolean>((resolve) => {
+          resolveOpen = (ok) => {
+            if (ok) isOpen = true;
+            log.push('open:end');
+            resolve(ok);
+          };
+        });
+      },
+      close: async () => {
+        log.push('close');
+        isOpen = false;
+        return true;
+      },
+      isCurrentlyOpen: () => isOpen,
+    };
+
+    const first = ctrl.request('open', handlers);
+    expect(ctrl.isBusy()).toBe(true);
+
+    // Duplicate open should not trigger a second open call
+    await ctrl.request('open', handlers);
+    expect(ctrl.getPendingAction()).toBe('open');
+
+    // Close requested while open is still running must overwrite pending and execute after open finishes
+    await ctrl.request('close', handlers);
+    expect(ctrl.getPendingAction()).toBe('close');
+
+    resolveOpen!(true);
+    await first;
+
+    expect(log).toEqual(['open:start', 'open:end', 'close']);
+    expect(isOpen).toBe(false);
+    expect(ctrl.isBusy()).toBe(false);
+    expect(ctrl.getPendingAction()).toBeNull();
+  });
+
+  it('ignores redundant duplicate open once the first open succeeds', async () => {
+    const ctrl = new OutputTransitionController();
+    let openCalls = 0;
+    let isOpen = false;
+    let resolveOpen: ((v: boolean) => void) | null = null;
+
+    const handlers = {
+      open: () => {
+        openCalls += 1;
+        return new Promise<boolean>((resolve) => {
+          resolveOpen = (ok) => {
+            if (ok) isOpen = true;
+            resolve(ok);
+          };
+        });
+      },
+      close: async () => {
+        isOpen = false;
+        return true;
+      },
+      isCurrentlyOpen: () => isOpen,
+    };
+
+    const first = ctrl.request('open', handlers);
+    await ctrl.request('open', handlers);
+    resolveOpen!(true);
+    await first;
+
+    expect(openCalls).toBe(1);
+    expect(isOpen).toBe(true);
+  });
+
+  it('clears pending action on external OUTPUT_CLOSED and allows retry after error', async () => {
+    const ctrl = new OutputTransitionController();
+    let attempts = 0;
+    let isOpen = false;
+    let resolveOpen: ((v: boolean) => void) | null = null;
+
+    const handlers = {
+      open: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Promise<boolean>((resolve) => {
+            resolveOpen = resolve;
+          });
+        }
+        isOpen = true;
+        return Promise.resolve(true);
+      },
+      close: async () => {
+        isOpen = false;
+        return true;
+      },
+      isCurrentlyOpen: () => isOpen,
+    };
+
+    const failed = ctrl.request('open', handlers);
+    await ctrl.request('close', handlers);
+    // External destruction happens mid-transition
+    ctrl.clearPending();
+    resolveOpen!(false);
+    await failed;
+
+    expect(ctrl.isBusy()).toBe(false);
+    expect(isOpen).toBe(false);
+
+    // Retry succeeds cleanly
+    await ctrl.request('open', handlers);
+    expect(attempts).toBe(2);
+    expect(isOpen).toBe(true);
   });
 });

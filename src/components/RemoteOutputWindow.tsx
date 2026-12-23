@@ -87,7 +87,11 @@ export function RemoteOutputWindow() {
         }
       }
 
-      // Create or update active layers (always muted in secondary window to prevent double audio)
+      // Create or update active layers (always muted in secondary window to prevent double audio).
+      // Note: 'text' layers are drawn directly on canvas. 'camera' layers are intentionally
+      // skipped in the secondary native WebView2 window because MediaStream objects cannot be
+      // transferred over JSON IPC / BroadcastChannel, and reopening getUserMedia in a second
+      // window causes duplicate captures or exclusive-lock failures on Windows capture devices.
       for (const l of snapshot.layers || []) {
         if (l.mediaType === 'text' || l.mediaType === 'camera') continue;
         let el = elementsRef.current.get(l.id);

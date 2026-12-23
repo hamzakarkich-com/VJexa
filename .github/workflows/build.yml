@@ -102,7 +102,14 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: src-tauri
-        run: cargo test --locked || cargo test
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.lock") {
+            cargo test --locked
+          } else {
+            Write-Warning "src-tauri/Cargo.lock is missing — falling back to unlocked Cargo resolution. Run 'cargo generate-lockfile' inside src-tauri/ and commit Cargo.lock for reproducible builds."
+            cargo test
+          }
 
       - name: Build Windows installers (NSIS, MSI) & binary with Tauri v2
         shell: pwsh

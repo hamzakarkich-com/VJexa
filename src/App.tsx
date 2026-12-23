@@ -81,6 +81,7 @@ import {
   createDeck,
   detectMediaType,
   downloadJsonFile,
+  formatBytes,
   formatTimeMs,
   formatTimeSec,
   getExtension,
@@ -150,7 +151,14 @@ import {
   loadMidiMappings,
   saveMidiMappings,
 } from './lib/midi';
-import { createZipBlob, sanitizeArchiveFilename, triggerBlobDownload } from './lib/zipExport';
+import {
+  DEFAULT_MAX_ZIP_BYTES,
+  createZipBlob,
+  preflightZipExport,
+  sanitizeArchiveFilename,
+  triggerBlobDownload,
+} from './lib/zipExport';
+import { OutputTransitionController } from './lib/outputController';
 import {
   dismissAnnouncementId,
   filterActiveAnnouncements,
@@ -323,8 +331,11 @@ function VJexaStudio() {
   // Refs
   const rawUpdateRef = useRef<TauriUpdate | null>(null);
   const updatingRef = useRef(false);
-  const outputBusyRef = useRef(false);
+  const outputControllerRef = useRef<OutputTransitionController>(new OutputTransitionController());
+  const outputOpenRef = useRef(false);
   const nativeOutputActiveRef = useRef(false);
+  const exportInProgressRef = useRef(false);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const loadTokenRef = useRef(0);
   const monitorsRef = useRef<MonitorInfo[]>([]);
   const layersRef = useRef<LayerState[]>([]);
@@ -344,6 +355,10 @@ function VJexaStudio() {
   useEffect(() => {
     nativeOutputActiveRef.current = nativeOutputActive;
   }, [nativeOutputActive]);
+
+  useEffect(() => {
+    outputOpenRef.current = outputOpen;
+  }, [outputOpen]);
 
   useEffect(() => {
     monitorsRef.current = monitors;
@@ -503,6 +518,9 @@ function VJexaStudio() {
       if (msg.type === 'REQUEST_SNAPSHOT') {
         engine.pushSyncSnapshot();
       } else if (msg.type === 'OUTPUT_CLOSED') {
+        outputControllerRef.current.clearPending();
+        nativeOutputActiveRef.current = false;
+        outputOpenRef.current = false;
         setNativeOutputActive(false);
         setOutputOpen(false);
         showStatus('Output window closed', 2500);
@@ -517,9 +535,11 @@ function VJexaStudio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine]);
 
-  // Revoke object URLs and clear status timer on unmount
+  // Revoke object URLs, abort pending ZIP export, and clear status timer on unmount
   useEffect(() => {
     return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
       if (statusTimerRef.current !== null) {
         window.clearTimeout(statusTimerRef.current);
       }
@@ -530,13 +550,14 @@ function VJexaStudio() {
   // Sync fullscreenchange listener so exiting browser fullscreen via browser UI updates state
   useEffect(() => {
     const onFsChange = () => {
-      if (!document.fullscreenElement && !nativeOutputActive) {
+      if (!document.fullscreenElement && !nativeOutputActiveRef.current) {
+        outputOpenRef.current = false;
         setOutputOpen(false);
       }
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, [nativeOutputActive]);
+  }, []);
 
   // Load monitors and native preferences on mount
   useEffect(() => {
@@ -1660,67 +1681,132 @@ function VJexaStudio() {
     [applyProjectData]
   );
 
-  const openOutput = useCallback(async () => {
-    if (outputBusyRef.current) return;
-    outputBusyRef.current = true;
-    try {
-      if (isTauriRuntime()) {
-        try {
-          const opened = await nativeOpenOutputWindow(
-            settings.selectedMonitorId,
-            settings.width,
-            settings.height,
-            true
-          );
-          if (opened) {
-            nativeOutputActiveRef.current = true;
-            setNativeOutputActive(true);
-            setOutputOpen(true);
-            engine.pushSyncSnapshot();
-            showStatus('Output opened on selected display (press Esc to close)', 3500);
-            return;
+  const performOpenOutput = useCallback(async (): Promise<boolean> => {
+    if (isTauriRuntime()) {
+      let targetMonitorId = settings.selectedMonitorId;
+      let fellBackToPrimary = false;
+      try {
+        // Refresh display topology before opening so disconnected monitors are detected immediately
+        const liveMonitors = await nativeListMonitors();
+        if (liveMonitors.length > 0) {
+          setMonitors(liveMonitors);
+          monitorsRef.current = liveMonitors;
+          if (!liveMonitors.some((m) => m.id === targetMonitorId)) {
+            const fallback = liveMonitors.find((m) => !m.isPrimary) ?? liveMonitors[0];
+            targetMonitorId = fallback.id;
+            fellBackToPrimary = true;
+            setSettings((prev) =>
+              prev.selectedMonitorId === targetMonitorId
+                ? prev
+                : { ...prev, selectedMonitorId: targetMonitorId }
+            );
           }
-        } catch (err) {
-          showStatus(
-            err instanceof Error ? `Output window error: ${err.message}` : 'Failed to open output window',
-            5000
-          );
-          return;
         }
+      } catch {
+        // Proceed with last known monitor id; Rust falls back to primary if missing
       }
 
-      setOutputOpen(true);
-      window.setTimeout(() => {
-        outputOverlayRef.current?.requestFullscreen?.().catch(() => {});
-      }, 30);
-      showStatus('Fullscreen output active (press Esc to exit)', 3000);
-    } finally {
-      outputBusyRef.current = false;
+      try {
+        const opened = await nativeOpenOutputWindow(
+          targetMonitorId,
+          settings.width,
+          settings.height,
+          true
+        );
+        if (opened) {
+          nativeOutputActiveRef.current = true;
+          outputOpenRef.current = true;
+          setNativeOutputActive(true);
+          setOutputOpen(true);
+          engine.pushSyncSnapshot();
+          const hasCamera = engine.getLayers().some((l) => l.mediaType === 'camera' && l.enabled);
+          if (hasCamera) {
+            showStatus(
+              'Output opened — note: live camera layers display in Preview only on multi-window Output',
+              6000
+            );
+          } else if (fellBackToPrimary) {
+            showStatus(
+              'Selected display unavailable — Output opened on available display (press Esc to close)',
+              4500
+            );
+          } else {
+            showStatus('Output opened on selected display (press Esc to close)', 3500);
+          }
+          return true;
+        }
+      } catch (err) {
+        showStatus(
+          err instanceof Error
+            ? `Output window error: ${err.message} (click Open Output to retry)`
+            : 'Failed to open output window (click Open Output to retry)',
+          5000
+        );
+        return false;
+      }
     }
+
+    outputOpenRef.current = true;
+    setOutputOpen(true);
+    window.setTimeout(() => {
+      outputOverlayRef.current?.requestFullscreen?.().catch(() => {});
+    }, 30);
+    showStatus('Fullscreen output active (press Esc to exit)', 3000);
+    return true;
   }, [settings, engine, showStatus]);
 
-  const closeOutput = useCallback(async () => {
-    if (outputBusyRef.current) return;
-    outputBusyRef.current = true;
-    try {
-      if (nativeOutputActiveRef.current) {
-        await nativeCloseOutputWindow().catch(() => {});
+  const performCloseOutput = useCallback(async (): Promise<boolean> => {
+    let closeFailed = false;
+    if (nativeOutputActiveRef.current) {
+      try {
+        await nativeCloseOutputWindow();
         nativeOutputActiveRef.current = false;
         setNativeOutputActive(false);
+      } catch (err) {
+        closeFailed = true;
+        showStatus(
+          err instanceof Error
+            ? `Could not close output window: ${err.message} (press Esc in Output or retry)`
+            : 'Could not close output window (press Esc in Output or retry)',
+          5000
+        );
       }
-      if (document.fullscreenElement) {
-        document.exitFullscreen?.().catch(() => {});
-      }
-      setOutputOpen(false);
-    } finally {
-      outputBusyRef.current = false;
     }
-  }, []);
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen?.();
+      } catch {
+        // Ignore browser fullscreen exit rejection when already detached
+      }
+    }
+    if (closeFailed) {
+      return false;
+    }
+    outputOpenRef.current = false;
+    setOutputOpen(false);
+    return true;
+  }, [showStatus]);
+
+  const openOutput = useCallback(async () => {
+    await outputControllerRef.current.request('open', {
+      open: performOpenOutput,
+      close: performCloseOutput,
+      isCurrentlyOpen: () => outputOpenRef.current,
+    });
+  }, [performOpenOutput, performCloseOutput]);
+
+  const closeOutput = useCallback(async () => {
+    await outputControllerRef.current.request('close', {
+      open: performOpenOutput,
+      close: performCloseOutput,
+      isCurrentlyOpen: () => outputOpenRef.current,
+    });
+  }, [performOpenOutput, performCloseOutput]);
 
   const toggleOutput = useCallback(() => {
-    if (outputOpen) void closeOutput();
+    if (outputOpenRef.current) void closeOutput();
     else void openOutput();
-  }, [outputOpen, closeOutput, openOutput]);
+  }, [closeOutput, openOutput]);
 
   const handleSaveSettings = useCallback(
     (rawNext: OutputSettings) => {
@@ -1945,27 +2031,82 @@ function VJexaStudio() {
     );
   }, [midiLearningTarget, midiMappings, selectedLayerId, activeDeck, engine, triggerClip, showStatus]);
 
-  // Export portable Collect Media ZIP bundle (show.json + available media files + README)
+  // Export portable Collect Media ZIP bundle (show.json + available media files + README).
+  // Note: built in memory as a STORE-mode ZIP32 archive (not disk-streaming) with strict
+  // preflight size estimation, a cumulative running byte cap, progress updates, and cleanup.
   const handleExportShowZip = useCallback(async () => {
+    if (exportInProgressRef.current) {
+      showStatus('An export is already in progress…', 2500);
+      return;
+    }
+
+    const preflight = preflightZipExport(
+      media.map((m) => ({ name: getFileName(m.path), sizeBytes: m.sizeBytes })),
+      { maxBytes: DEFAULT_MAX_ZIP_BYTES }
+    );
+    if (!preflight.ok) {
+      const msg = preflight.error ?? 'Show bundle exceeds the safe in-memory ZIP export limit.';
+      showStatus(`Export blocked: ${msg}`, 6000);
+      setDialog({
+        kind: 'notice',
+        title: 'Show bundle too large for in-memory ZIP',
+        message: msg,
+      });
+      return;
+    }
+
+    if (preflight.warning) {
+      showStatus(preflight.warning, 4000);
+    } else {
+      showStatus('Preparing show archive…', 0);
+    }
+
+    exportInProgressRef.current = true;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
     const encoder = new TextEncoder();
     const entries: Array<{ name: string; data: Uint8Array }> = [];
     const usedNames = new Set<string>();
     const pathRewrite = new Map<string, string>();
     let skipped = 0;
+    let runningBytes = 0;
+    const maxBytes = preflight.maxBytes;
 
-    showStatus('Preparing show archive…', 0);
     try {
-      for (const asset of media) {
+      for (let idx = 0; idx < media.length; idx += 1) {
+        if (controller.signal.aborted) {
+          throw new Error('Show export was cancelled.');
+        }
+        const asset = media[idx];
         const url = mediaUrlMapRef.current.get(asset.path) || asset.url;
         if (!url) {
           skipped += 1;
           continue;
         }
+        const fileLabel = getFileName(asset.path);
+        showStatus(
+          `Packing ${idx + 1}/${media.length}: ${fileLabel} (${formatBytes(runningBytes)} used)…`,
+          0
+        );
         try {
-          const res = await fetch(url);
+          const res = await fetch(url, { signal: controller.signal });
           if (!res.ok) throw new Error('fetch failed');
+          const headerLen = Number(res.headers.get('content-length') || '0');
+          if (Number.isFinite(headerLen) && headerLen > 0 && runningBytes + headerLen > maxBytes) {
+            controller.abort();
+            throw new RangeError(
+              `Bundle would exceed the ${formatBytes(maxBytes)} in-memory safety limit while packing "${fileLabel}". Save show.json next to your media folder instead.`
+            );
+          }
           const buf = new Uint8Array(await res.arrayBuffer());
-          const safeName = sanitizeArchiveFilename(getFileName(asset.path));
+          if (runningBytes + buf.byteLength > maxBytes) {
+            controller.abort();
+            throw new RangeError(
+              `Bundle exceeded the ${formatBytes(maxBytes)} in-memory safety limit while packing "${fileLabel}". Save show.json next to your media folder instead.`
+            );
+          }
+          const safeName = sanitizeArchiveFilename(fileLabel);
           let entryName = `media/${safeName}`;
           let counter = 1;
           while (usedNames.has(entryName)) {
@@ -1976,10 +2117,18 @@ function VJexaStudio() {
           }
           usedNames.add(entryName);
           entries.push({ name: entryName, data: buf });
+          runningBytes += buf.byteLength;
           pathRewrite.set(asset.path, entryName);
-        } catch {
+        } catch (fileErr) {
+          if (fileErr instanceof RangeError || controller.signal.aborted) {
+            throw fileErr;
+          }
           skipped += 1;
         }
+      }
+
+      if (controller.signal.aborted) {
+        throw new Error('Show export was cancelled.');
       }
 
       const baseData = serializeProject(
@@ -1997,20 +2146,17 @@ function VJexaStudio() {
         fadeMs,
         settings
       );
-      entries.unshift({
-        name: 'show.json',
-        data: encoder.encode(JSON.stringify(baseData, null, 2)),
-      });
-      entries.push({
-        name: 'README.txt',
-        data: encoder.encode(
-          `VJexa Show Bundle (${projectName})\n` +
-            `Generated with VJexa v${APP_VERSION}\n\n` +
-            `Extract this ZIP on any Windows PC, open show.json in VJexa, and relink any file inside ./media if prompted.\n`
-        ),
-      });
+      const showJsonBytes = encoder.encode(JSON.stringify(baseData, null, 2));
+      const readmeBytes = encoder.encode(
+        `VJexa Show Bundle (${projectName})\n` +
+          `Generated with VJexa v${APP_VERSION}\n\n` +
+          `Extract this ZIP on any Windows PC, open show.json in VJexa, and relink any file inside ./media if prompted.\n`
+      );
+      entries.unshift({ name: 'show.json', data: showJsonBytes });
+      entries.push({ name: 'README.txt', data: readmeBytes });
 
-      const blob = createZipBlob(entries);
+      showStatus(`Finalizing ZIP (${entries.length - 2} media files, ${formatBytes(runningBytes)})…`, 0);
+      const blob = createZipBlob(entries, { maxBytes });
       const zipBase = projectName.replace(/\.json$/i, '') || 'vjexa-show';
       triggerBlobDownload(blob, `${sanitizeArchiveFilename(zipBase)}-bundle.zip`);
       showStatus(
@@ -2022,11 +2168,22 @@ function VJexaStudio() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to build show archive.';
       showStatus(`Export failed: ${msg}`, 6000);
-      setDialog({
-        kind: 'notice',
-        title: 'Export failed',
-        message: msg,
-      });
+      if (!controller.signal.aborted || err instanceof RangeError) {
+        setDialog({
+          kind: 'notice',
+          title: 'Export failed',
+          message: msg,
+        });
+      }
+    } finally {
+      // Release buffered file arrays immediately after download handoff, failure, or cancellation
+      entries.length = 0;
+      usedNames.clear();
+      pathRewrite.clear();
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+      }
+      exportInProgressRef.current = false;
     }
   }, [
     media,
@@ -3924,7 +4081,14 @@ function VJexaStudio() {
           onAddCamera={(name, stream) => {
             const created = engine.addCameraLayer(name, stream);
             setSelectedLayerId(created.id);
-            showStatus(`Live camera "${name}" active`, 3000);
+            if (nativeOutputActiveRef.current) {
+              showStatus(
+                `Live camera "${name}" active in Preview (secondary native Output does not receive camera streams)`,
+                6000
+              );
+            } else {
+              showStatus(`Live camera "${name}" active`, 3000);
+            }
           }}
           onClose={() => setCameraDialogOpen(false)}
         />
