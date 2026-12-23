@@ -664,6 +664,10 @@ where
 }
 
 fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
+    if target.is_dir() {
+        return Err("Atomic rename failed: target path is a directory.".into());
+    }
+
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)
@@ -685,9 +689,12 @@ fn save_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
         // Backup-preserving Windows rename fallback so the original file is never lost on failure
         #[cfg(windows)]
         {
-            if target.exists() {
+            if target.is_file() {
                 let backup = target.with_file_name(format!(".{}.{}.{}.bak", file_name, pid, seq));
                 replace_with_backup(&tmp, target, &backup, |from, to| fs::rename(from, to))?;
+            } else if target.is_dir() {
+                let _ = fs::remove_file(&tmp);
+                return Err("Atomic rename failed: target path is a directory.".into());
             } else if let Err(retry_err) = fs::rename(&tmp, target) {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("Atomic rename failed: {}", retry_err));
