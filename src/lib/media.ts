@@ -8,22 +8,28 @@ import type {
   LayerEffects,
   LayerState,
   MediaAsset,
+  MediaPermissions,
   MediaType,
   OutputSettings,
+  PermissionChoice,
   ProjectData,
   ProjectTemplate,
   RecentProject,
   TextLayerConfig,
   TransitionType,
+  VisualizerConfig,
+  VisualizerMode,
+  VisualizerSource,
 } from '../types';
 
 export const APP_VERSION = '0.2.2';
 
 export const VIDEO_EXTS = new Set(['.mp4', '.mov', '.avi', '.mkv', '.webm', '.wmv', '.m4v']);
 export const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif']);
-export const ALL_MEDIA_EXTS = new Set([...VIDEO_EXTS, ...IMAGE_EXTS]);
+export const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac']);
+export const ALL_MEDIA_EXTS = new Set([...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS]);
 
-export const ACCEPT_MEDIA_ATTR = [...ALL_MEDIA_EXTS].join(',') + ',video/*,image/*';
+export const ACCEPT_MEDIA_ATTR = [...ALL_MEDIA_EXTS].join(',') + ',video/*,image/*,audio/*';
 
 export const BLEND_MODES: Array<{ value: BlendMode; label: string; compositeOp: GlobalCompositeOperation }> = [
   { value: 'normal', label: 'Normal', compositeOp: 'source-over' },
@@ -66,6 +72,22 @@ export const DEFAULT_TEXT_CONFIG: TextLayerConfig = {
   bgOpacity: 55,
   align: 'center',
   position: 'bottom',
+};
+
+export const DEFAULT_VISUALIZER_CONFIG: VisualizerConfig = {
+  mode: 'bars',
+  source: 'clip',
+  primaryColor: '#2fc4d9',
+  secondaryColor: '#a78bfa',
+  sensitivity: 1.0,
+  smoothing: 0.72,
+  thickness: 3,
+  glow: true,
+};
+
+export const DEFAULT_PERMISSIONS: MediaPermissions = {
+  mic: 'ask',
+  camera: 'ask',
 };
 
 export const RESOLUTION_PRESETS: Array<{ label: string; width: number; height: number }> = [
@@ -123,6 +145,7 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   gridSize: 'normal',
   autosaveEnabled: true,
   outputEngine: 'webview2',
+  permissions: { ...DEFAULT_PERMISSIONS },
 };
 
 const PREFS_KEY = 'vjexa_preferences_v2';
@@ -174,6 +197,63 @@ export function normalizeLayerEffects(input?: Partial<LayerEffects> | null): Lay
     blur: Math.round(clamp(Number(e.blur ?? 0), 0, 20) * 10) / 10,
     invert: Boolean(e.invert),
     mirror: Boolean(e.mirror),
+  };
+}
+
+function normalizePermissionChoice(value: unknown): PermissionChoice {
+  if (value === 'allow' || value === 'deny') return value;
+  return 'ask';
+}
+
+export function normalizePermissions(input?: Partial<MediaPermissions> | null): MediaPermissions {
+  return {
+    mic: normalizePermissionChoice(input?.mic),
+    camera: normalizePermissionChoice(input?.camera),
+  };
+}
+
+function normalizeHexColor(value: unknown, fallback: string): string {
+  if (typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value.trim())) {
+    return value.trim().toLowerCase();
+  }
+  return fallback;
+}
+
+export function normalizeVisualizerConfig(
+  input?: Partial<VisualizerConfig> | null
+): VisualizerConfig {
+  const rawMode = input?.mode;
+  const mode: VisualizerMode =
+    rawMode === 'waveform' || rawMode === 'circle' || rawMode === 'mirror-bars' ? rawMode : 'bars';
+  const source: VisualizerSource = input?.source === 'mic' ? 'mic' : 'clip';
+  return {
+    mode,
+    source,
+    primaryColor: normalizeHexColor(input?.primaryColor, DEFAULT_VISUALIZER_CONFIG.primaryColor),
+    secondaryColor: normalizeHexColor(
+      input?.secondaryColor,
+      DEFAULT_VISUALIZER_CONFIG.secondaryColor
+    ),
+    sensitivity: clamp(
+      typeof input?.sensitivity === 'number'
+        ? input.sensitivity
+        : DEFAULT_VISUALIZER_CONFIG.sensitivity,
+      0.2,
+      3.0
+    ),
+    smoothing: clamp(
+      typeof input?.smoothing === 'number' ? input.smoothing : DEFAULT_VISUALIZER_CONFIG.smoothing,
+      0.1,
+      0.95
+    ),
+    thickness: Math.round(
+      clamp(
+        typeof input?.thickness === 'number' ? input.thickness : DEFAULT_VISUALIZER_CONFIG.thickness,
+        1,
+        8
+      )
+    ),
+    glow: typeof input?.glow === 'boolean' ? input.glow : DEFAULT_VISUALIZER_CONFIG.glow,
   };
 }
 
@@ -381,6 +461,7 @@ export function detectMediaType(pathOrName: string): MediaType | null {
   const ext = getExtension(pathOrName);
   if (VIDEO_EXTS.has(ext)) return 'video';
   if (IMAGE_EXTS.has(ext)) return 'image';
+  if (AUDIO_EXTS.has(ext)) return 'audio';
   return null;
 }
 
@@ -423,7 +504,7 @@ export function assetToClip(asset: MediaAsset): Clip {
     hasAudio: asset.hasAudio,
     duration: asset.duration,
     durationSec: asset.durationSec,
-    volume: asset.mediaType === 'video' ? 100 : 0,
+    volume: asset.mediaType === 'video' || asset.mediaType === 'audio' ? 100 : 0,
     opacity: 100,
     blendMode: 'normal',
     loop: false,
@@ -431,6 +512,10 @@ export function assetToClip(asset: MediaAsset): Clip {
     speed: 1,
     colorTag: 'none',
     effects: { ...DEFAULT_LAYER_EFFECTS },
+    visualizerConfig:
+      asset.mediaType === 'audio'
+        ? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' }
+        : undefined,
     fav: Boolean(asset.fav),
     thumbnail: asset.thumbnail,
   };
@@ -522,6 +607,39 @@ export function probeAndThumbnail(
       img.onload = () => finish(true);
       img.onerror = () => finish(false);
       img.src = url;
+    });
+  }
+
+  if (mediaType === 'audio') {
+    return new Promise((resolve) => {
+      let settled = false;
+      const audio = document.createElement('audio');
+      audio.preload = 'metadata';
+      if (isCrossOriginHttpUrl(url)) {
+        audio.crossOrigin = 'anonymous';
+      }
+      const timeout = setTimeout(() => finish(0, 'Audio probe timed out'), 8000);
+      const finish = (durationSec: number, errorMsg?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        audio.onloadedmetadata = null;
+        audio.onerror = null;
+        audio.removeAttribute('src');
+        audio.load();
+        resolve({
+          thumbnail: '',
+          duration: durationSec > 0 ? formatTimeSec(durationSec) : '',
+          durationSec,
+          error: errorMsg,
+        });
+      };
+      audio.onloadedmetadata = () => {
+        const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+        finish(dur);
+      };
+      audio.onerror = () => finish(0, 'Audio file failed to load');
+      audio.src = url;
     });
   }
 
@@ -621,6 +739,7 @@ export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): 
     gridSize: normalizeGridSize(s.gridSize),
     autosaveEnabled: typeof s.autosaveEnabled === 'boolean' ? s.autosaveEnabled : true,
     outputEngine: s.outputEngine === 'd3d11' ? 'd3d11' : 'webview2',
+    permissions: normalizePermissions(s.permissions),
   };
 }
 
@@ -794,6 +913,9 @@ export function serializeProject(
         effects: c.effects ? normalizeLayerEffects(c.effects) : undefined,
         colorTag: c.colorTag && c.colorTag !== 'none' ? c.colorTag : undefined,
         textConfig: c.textConfig ? normalizeTextConfig(c.textConfig) : undefined,
+        visualizerConfig: c.visualizerConfig
+          ? normalizeVisualizerConfig(c.visualizerConfig)
+          : undefined,
         fav: Boolean(c.fav),
       })),
     })),
@@ -813,6 +935,9 @@ export function serializeProject(
       speed: normalizeSpeed(l.speed),
       effects: l.effects ? normalizeLayerEffects(l.effects) : undefined,
       textConfig: l.textConfig ? normalizeTextConfig(l.textConfig) : undefined,
+      visualizerConfig: l.visualizerConfig
+        ? normalizeVisualizerConfig(l.visualizerConfig)
+        : undefined,
     })),
   };
 }
@@ -890,8 +1015,13 @@ export function parseProjectJson(text: string): ProjectData {
     name: typeof d.name === 'string' && d.name.trim() ? d.name : `Deck ${dIdx + 1}`,
     clips: (Array.isArray(d.clips) ? d.clips : []).map((c) => {
       const path = String(c.path || '');
+      const detected = detectMediaType(path);
       const inferredType: MediaType =
-        c.mediaType === 'image' || detectMediaType(path) === 'image' ? 'image' : 'video';
+        c.mediaType === 'audio' || detected === 'audio'
+          ? 'audio'
+          : c.mediaType === 'image' || detected === 'image'
+            ? 'image'
+            : 'video';
       return {
         id: String(c.id || uid()),
         assetId: String(c.assetId || uid()),
@@ -903,10 +1033,18 @@ export function parseProjectJson(text: string): ProjectData {
         width: typeof c.width === 'number' && c.width > 0 ? c.width : undefined,
         height: typeof c.height === 'number' && c.height > 0 ? c.height : undefined,
         codec: typeof c.codec === 'string' ? c.codec : undefined,
-        hasAudio: typeof c.hasAudio === 'boolean' ? c.hasAudio : undefined,
+        hasAudio: typeof c.hasAudio === 'boolean' ? c.hasAudio : inferredType === 'audio' ? true : undefined,
         duration: String(c.duration || (inferredType === 'image' ? 'Still' : '')),
         durationSec: typeof c.durationSec === 'number' && c.durationSec >= 0 ? c.durationSec : 0,
-        volume: clamp(typeof c.volume === 'number' ? c.volume : inferredType === 'video' ? 100 : 0, 0, 100),
+        volume: clamp(
+          typeof c.volume === 'number'
+            ? c.volume
+            : inferredType === 'video' || inferredType === 'audio'
+              ? 100
+              : 0,
+          0,
+          100
+        ),
         opacity: clamp(typeof c.opacity === 'number' ? c.opacity : 100, 0, 100),
         blendMode: normalizeBlendMode(c.blendMode),
         loop: typeof c.loop === 'boolean' ? c.loop : false,
@@ -925,30 +1063,47 @@ export function parseProjectJson(text: string): ProjectData {
         textConfig: c.textConfig
           ? normalizeTextConfig(c.textConfig as Partial<TextLayerConfig>)
           : undefined,
+        visualizerConfig: c.visualizerConfig
+          ? normalizeVisualizerConfig(c.visualizerConfig as Partial<VisualizerConfig>)
+          : inferredType === 'audio'
+            ? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' }
+            : undefined,
         fav: Boolean(c.fav),
       };
     }),
   }));
 
   const media: ProjectData['media'] = Array.isArray(raw.media)
-    ? raw.media.map((m) => ({
-        id: String(m.id || uid()),
-        path: String(m.path || ''),
-        name: String(m.name || stripExtension(getFileName(String(m.path || '')))),
-        folder: String(m.folder || getFolderName(String(m.path || ''))),
-        mediaType:
-          m.mediaType === 'image' || detectMediaType(String(m.path || '')) === 'image'
-            ? 'image'
-            : 'video',
-        extension: String(m.extension || getExtension(String(m.path || ''))),
-        width: typeof m.width === 'number' && m.width > 0 ? m.width : undefined,
-        height: typeof m.height === 'number' && m.height > 0 ? m.height : undefined,
-        codec: typeof m.codec === 'string' ? m.codec : undefined,
-        hasAudio: typeof m.hasAudio === 'boolean' ? m.hasAudio : undefined,
-        duration: String(m.duration || ''),
-        durationSec: typeof m.durationSec === 'number' && m.durationSec >= 0 ? m.durationSec : 0,
-        fav: Boolean(m.fav),
-      }))
+    ? raw.media.map((m) => {
+        const mPath = String(m.path || '');
+        const detected = detectMediaType(mPath);
+        const inferredType: MediaType =
+          m.mediaType === 'audio' || detected === 'audio'
+            ? 'audio'
+            : m.mediaType === 'image' || detected === 'image'
+              ? 'image'
+              : 'video';
+        return {
+          id: String(m.id || uid()),
+          path: mPath,
+          name: String(m.name || stripExtension(getFileName(mPath))),
+          folder: String(m.folder || getFolderName(mPath)),
+          mediaType: inferredType,
+          extension: String(m.extension || getExtension(mPath)),
+          width: typeof m.width === 'number' && m.width > 0 ? m.width : undefined,
+          height: typeof m.height === 'number' && m.height > 0 ? m.height : undefined,
+          codec: typeof m.codec === 'string' ? m.codec : undefined,
+          hasAudio:
+            typeof m.hasAudio === 'boolean'
+              ? m.hasAudio
+              : inferredType === 'audio'
+                ? true
+                : undefined,
+          duration: String(m.duration || ''),
+          durationSec: typeof m.durationSec === 'number' && m.durationSec >= 0 ? m.durationSec : 0,
+          fav: Boolean(m.fav),
+        };
+      })
     : decks.flatMap((d) =>
         d.clips.map((c) => ({
           id: c.assetId,

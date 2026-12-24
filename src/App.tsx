@@ -19,6 +19,7 @@ import {
   Link2,
   Monitor,
   MonitorOff,
+  Music,
   OctagonX,
   PanelLeft,
   PanelRight,
@@ -67,6 +68,7 @@ import type {
   UpdatePreferences,
   UpdateStatus,
   UpdaterStatusInfo,
+  VisualizerConfig,
 } from './types';
 import {
   ACCEPT_MEDIA_ATTR,
@@ -92,6 +94,7 @@ import {
   loadLocalPreferences,
   loadRecentProjects,
   normalizeLayerEffects,
+  normalizePermissions,
   normalizeSpeed,
   parseProjectJson,
   probeAndThumbnail,
@@ -147,7 +150,7 @@ import {
   planD3d11Sync,
   type D3d11SyncCache,
 } from './lib/d3d11Sync';
-import { hasVisibleImageLayer } from './lib/imageOutput';
+import { hasVisibleAudioLayer, hasVisibleImageLayer } from './lib/imageOutput';
 import { PlaybackEngine } from './engine/PlaybackEngine';
 import { SceneCanvas } from './components/SceneCanvas';
 import { RemoteOutputWindow } from './components/RemoteOutputWindow';
@@ -155,8 +158,23 @@ import { SettingsDialog } from './components/SettingsDialog';
 import { ContextMenu } from './components/ContextMenu';
 import { ConfirmDialog, TemplatesDialog, TextInputDialog } from './components/Dialogs';
 import { AnnouncementBar } from './components/UpdateCenter';
-import { CameraLayerDialog, MidiDialog, TextLayerDialog } from './components/StudioPanels';
-import { AudioReactiveEngine, TapBpmTracker } from './lib/audioReactive';
+import {
+  CameraLayerDialog,
+  MidiDialog,
+  TextLayerDialog,
+  VisualizerLayerDialog,
+} from './components/StudioPanels';
+import {
+  PermissionDialog,
+  evaluateStoredPermission,
+  resolvePermissionAction,
+  type MediaPermissionKind,
+} from './components/PermissionDialog';
+import {
+  AudioReactiveEngine,
+  TapBpmTracker,
+  buildVisualizerSyncFrame,
+} from './lib/audioReactive';
 import {
   MIDI_TARGETS,
   MidiController,
@@ -287,6 +305,12 @@ function VJexaStudio() {
   const [textDialogOpen, setTextDialogOpen] = useState(false);
   const [editingTextLayerId, setEditingTextLayerId] = useState<string | null>(null);
   const [cameraDialogOpen, setCameraDialogOpen] = useState(false);
+  const [visualizerDialogOpen, setVisualizerDialogOpen] = useState(false);
+  const [editingVisualizerLayerId, setEditingVisualizerLayerId] = useState<string | null>(null);
+  const [pendingPermission, setPendingPermission] = useState<{
+    kind: MediaPermissionKind;
+    resolve: (allowed: boolean) => void;
+  } | null>(null);
   const [midiDialogOpen, setMidiDialogOpen] = useState(false);
   const [midiConnected, setMidiConnected] = useState(false);
   const [midiInputs, setMidiInputs] = useState<MidiInputInfo[]>([]);
@@ -302,7 +326,7 @@ function VJexaStudio() {
 
   // Filters & navigation
   const [sidebarSearch, setSidebarSearch] = useState('');
-  const [mediaTypeFilter, setMediaTypeFilter] = useState<'all' | 'video' | 'image'>('all');
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<'all' | 'video' | 'image' | 'audio'>('all');
   const [selectedFolder, setSelectedFolder] = useState<string>('__ALL__');
   const [cleanSnapshot, setCleanSnapshot] = useState(() =>
     snapshotProjectState([], [initialDeck], initialSettings, {
@@ -352,6 +376,12 @@ function VJexaStudio() {
   const nativeOutputActiveRef = useRef(false);
   const d3d11OutputActiveRef = useRef(false);
   const d3d11ImageFallbackRef = useRef(false);
+  const settingsRef = useRef<OutputSettings>(initialSettings);
+  settingsRef.current = settings;
+  const pendingPermissionRef = useRef<{
+    kind: MediaPermissionKind;
+    resolve: (allowed: boolean) => void;
+  } | null>(null);
   const d3d11SyncCacheRef = useRef<D3d11SyncCache>(createD3d11SyncCache());
   const exportInProgressRef = useRef(false);
   const exportAbortRef = useRef<AbortController | null>(null);
@@ -449,11 +479,70 @@ function VJexaStudio() {
     showStatus('Redid deck edit', 2200);
   }, [redoStack, decks, showStatus]);
 
-  // Audio-reactive live sampling loop
+  // Resolve any pending custom permission dialog request on unmount
+  useEffect(() => {
+    return () => {
+      if (pendingPermissionRef.current) {
+        pendingPermissionRef.current.resolve(false);
+        pendingPermissionRef.current = null;
+      }
+    };
+  }, []);
+
+  const requestMediaPermission = useCallback(
+    (kind: MediaPermissionKind): Promise<boolean> => {
+      const currentPerms = normalizePermissions(settingsRef.current.permissions);
+      const decision = evaluateStoredPermission(currentPerms[kind]);
+      if (decision === 'allow') return Promise.resolve(true);
+      if (decision === 'deny') {
+        showStatus(
+          kind === 'mic'
+            ? 'Microphone access is blocked in Settings → Preferences'
+            : 'Camera access is blocked in Settings → Preferences',
+          5000
+        );
+        return Promise.resolve(false);
+      }
+      if (pendingPermissionRef.current) {
+        pendingPermissionRef.current.resolve(false);
+        pendingPermissionRef.current = null;
+      }
+      return new Promise<boolean>((resolve) => {
+        const entry = { kind, resolve };
+        pendingPermissionRef.current = entry;
+        setPendingPermission(entry);
+      });
+    },
+    [showStatus]
+  );
+
+  const settlePermissionDialog = useCallback((decision: 'accept' | 'deny', remember: boolean) => {
+    const pending = pendingPermissionRef.current;
+    pendingPermissionRef.current = null;
+    setPendingPermission(null);
+    if (!pending) return;
+    if (remember) {
+      const prev = settingsRef.current;
+      const perms = normalizePermissions(prev.permissions);
+      const nextChoice = resolvePermissionAction(decision, true, perms[pending.kind]);
+      const nextSettings: OutputSettings = sanitizeOutputSettings({
+        ...prev,
+        permissions: { ...perms, [pending.kind]: nextChoice },
+      });
+      settingsRef.current = nextSettings;
+      setSettings(nextSettings);
+      saveLocalPreferences(nextSettings);
+      void nativeSavePreferences(nextSettings);
+    }
+    pending.resolve(decision === 'accept');
+  }, []);
+
+  // Audio-reactive live sampling loop (also drives mic-backed visualizer layers)
   useEffect(() => {
     if (!audioReactOn) {
       audioReactRef.current.stop();
       engine.setAudioPulse(0);
+      engine.setMicVisualizerFrame(null);
       setAudioEnergy(0);
       return;
     }
@@ -461,9 +550,10 @@ function VJexaStudio() {
     let active = true;
     const tick = () => {
       if (!active) return;
-      const energy = audioReactRef.current.sampleEnergy();
-      setAudioEnergy(energy);
-      engine.setAudioPulse(energy);
+      const spectrum = audioReactRef.current.sampleSpectrum();
+      setAudioEnergy(spectrum.energy);
+      engine.setAudioPulse(spectrum.energy);
+      engine.setMicVisualizerFrame(buildVisualizerSyncFrame(spectrum));
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -471,8 +561,28 @@ function VJexaStudio() {
       active = false;
       cancelAnimationFrame(raf);
       engine.setAudioPulse(0);
+      engine.setMicVisualizerFrame(null);
     };
   }, [audioReactOn, engine]);
+
+  const startMicAudioReact = useCallback(async (): Promise<boolean> => {
+    const allowed = await requestMediaPermission('mic');
+    if (!allowed) return false;
+    try {
+      await audioReactRef.current.start();
+      setAudioReactOn(true);
+      showStatus('Audio-reactive listening (mic / line-in)', 3000);
+      return true;
+    } catch (err) {
+      showStatus(
+        err instanceof Error
+          ? `Audio input error: ${err.message}`
+          : 'Microphone permission denied. Check Windows Settings → Privacy & security → Microphone.',
+        5500
+      );
+      return false;
+    }
+  }, [requestMediaPermission, showStatus]);
 
   const toggleAudioReact = useCallback(async () => {
     if (audioReactOn) {
@@ -480,17 +590,8 @@ function VJexaStudio() {
       showStatus('Audio-reactive disabled', 2000);
       return;
     }
-    try {
-      await audioReactRef.current.start();
-      setAudioReactOn(true);
-      showStatus('Audio-reactive listening (mic / line-in)', 3000);
-    } catch (err) {
-      showStatus(
-        err instanceof Error ? `Audio input error: ${err.message}` : 'Microphone permission denied',
-        5000
-      );
-    }
-  }, [audioReactOn, showStatus]);
+    await startMicAudioReact();
+  }, [audioReactOn, startMicAudioReact, showStatus]);
 
   const handleTapBpm = useCallback(() => {
     const next = tapBpmRef.current.tap();
@@ -578,6 +679,65 @@ function VJexaStudio() {
     };
   }, [revokeAllBlobUrls]);
 
+  // Lightweight health monitor while experimental D3D11 Output is open:
+  // if the GPU device/swapchain is lost permanently (e.g., driver reset or sleep/resume),
+  // fall back cleanly to WebView2 Output instead of leaving a black screen.
+  useEffect(() => {
+    if (!d3d11OutputActive) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || !d3d11OutputActiveRef.current || d3d11ImageFallbackRef.current) return;
+      void nativeGetRendererStatus()
+        .then(async (rStatus) => {
+          if (cancelled || !d3d11OutputActiveRef.current || d3d11ImageFallbackRef.current) return;
+          if (!rStatus) return;
+          const fatalLoss = !rStatus.swapchainActive && Boolean(rStatus.lastError);
+          if (!fatalLoss) return;
+          d3d11ImageFallbackRef.current = true;
+          try {
+            await nativeRendererCloseOutput().catch(() => {});
+            await nativeEngineControl({ type: 'stop' });
+            d3d11SyncCacheRef.current = createD3d11SyncCache();
+            d3d11OutputActiveRef.current = false;
+            setD3d11OutputActive(false);
+            const opened = await nativeOpenOutputWindow(
+              settingsRef.current.selectedMonitorId,
+              settingsRef.current.width,
+              settingsRef.current.height,
+              true
+            );
+            if (opened) {
+              nativeOutputActiveRef.current = true;
+              outputOpenRef.current = true;
+              setNativeOutputActive(true);
+              setOutputOpen(true);
+              engine.pushSyncSnapshot(true);
+              showStatus(
+                `Direct3D 11 stopped (${rStatus.lastError}) — switched to WebView2 Output`,
+                6500
+              );
+            } else {
+              nativeOutputActiveRef.current = false;
+              outputOpenRef.current = false;
+              setNativeOutputActive(false);
+              setOutputOpen(false);
+              showStatus(
+                `Direct3D 11 stopped (${rStatus.lastError}) — output closed`,
+                6500
+              );
+            }
+          } finally {
+            d3d11ImageFallbackRef.current = false;
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [d3d11OutputActive, engine, showStatus]);
+
   // Sync active video layer, effects, blackout, scaling mode, and master audio clock
   // to native D3D11 output with strict IPC deduplication (no spam on positionMs ticks).
   useEffect(() => {
@@ -587,12 +747,16 @@ function VJexaStudio() {
     }
 
     // Native D3D11 experimental output currently decodes single video layers only.
-    // When an image layer becomes visible (alone or over a video), cleanly switch to
-    // WebView2 Output (direct <img> fast-path + pre-scaled image cache) instead of
-    // showing a blank/black screen.
-    if (hasVisibleImageLayer(layers)) {
+    // When an image or audio visualizer layer becomes visible, cleanly switch to
+    // WebView2 Output (direct <img> fast-path + pre-scaled image cache + Canvas2D
+    // visualizer) instead of showing a blank/black screen.
+    const needsWebViewOutput = hasVisibleImageLayer(layers) || hasVisibleAudioLayer(layers);
+    if (needsWebViewOutput) {
       if (d3d11ImageFallbackRef.current) return;
       d3d11ImageFallbackRef.current = true;
+      const reasonLabel = hasVisibleAudioLayer(layers)
+        ? 'audio visualizer layers'
+        : 'image layers';
       const targetMonitorId = settings.selectedMonitorId;
       const outW = settings.width;
       const outH = settings.height;
@@ -614,7 +778,7 @@ function VJexaStudio() {
               if (nativeOutputActiveRef.current) engine.pushSyncSnapshot(true);
             }, 250);
             showStatus(
-              'Direct3D 11 does not support image layers yet — switched to WebView2 Output',
+              `Direct3D 11 does not support ${reasonLabel} yet — switched to WebView2 Output`,
               6000
             );
           } else {
@@ -623,7 +787,7 @@ function VJexaStudio() {
             setNativeOutputActive(false);
             setOutputOpen(false);
             showStatus(
-              'Direct3D 11 does not support image layers yet — could not open WebView2 Output',
+              `Direct3D 11 does not support ${reasonLabel} yet — could not open WebView2 Output`,
               6000
             );
           }
@@ -1143,7 +1307,7 @@ function VJexaStudio() {
           let codec: string | undefined;
           let hasAudio: boolean | undefined;
 
-          if (asset.mediaType === 'video') {
+          if (asset.mediaType === 'video' || asset.mediaType === 'audio') {
             const probe = await nativeProbeMedia(asset.path);
             if (probe) {
               width = probe.width || undefined;
@@ -1153,17 +1317,23 @@ function VJexaStudio() {
               codec = probe.codec;
               hasAudio = probe.has_audio;
             }
-            const nativeThumb = await nativeGenerateThumbnail(asset.path);
-            if (nativeThumb) thumb = nativeThumb;
+            if (asset.mediaType === 'video') {
+              const nativeThumb = await nativeGenerateThumbnail(asset.path);
+              if (nativeThumb) thumb = nativeThumb;
+            }
           }
 
-          if (!thumb && asset.url) {
+          if (!thumb && asset.mediaType !== 'audio' && asset.url) {
             const fallback = await probeAndThumbnail(asset.url, asset.mediaType);
             thumb = fallback.thumbnail || thumb;
             duration = duration || fallback.duration;
             durationSec = durationSec || fallback.durationSec;
             width = width ?? fallback.width;
             height = height ?? fallback.height;
+          } else if (asset.mediaType === 'audio' && !durationSec && asset.url) {
+            const fallback = await probeAndThumbnail(asset.url, asset.mediaType);
+            duration = duration || fallback.duration;
+            durationSec = durationSec || fallback.durationSec;
           }
 
           updateAssetMetadata(asset.path, {
@@ -1599,7 +1769,7 @@ function VJexaStudio() {
               let codec = asset.codec;
               let hasAudio = asset.hasAudio;
 
-              if (tauri && asset.mediaType === 'video') {
+              if (tauri && (asset.mediaType === 'video' || asset.mediaType === 'audio')) {
                 const probe = await nativeProbeMedia(asset.path);
                 if (token !== loadTokenRef.current) return;
                 if (probe) {
@@ -1610,12 +1780,17 @@ function VJexaStudio() {
                   codec = probe.codec ?? codec;
                   hasAudio = probe.has_audio ?? hasAudio;
                 }
-                const nativeThumb = await nativeGenerateThumbnail(asset.path);
-                if (token !== loadTokenRef.current) return;
-                if (nativeThumb) thumb = nativeThumb;
+                if (asset.mediaType === 'video') {
+                  const nativeThumb = await nativeGenerateThumbnail(asset.path);
+                  if (token !== loadTokenRef.current) return;
+                  if (nativeThumb) thumb = nativeThumb;
+                }
               }
 
-              if (!thumb || (asset.mediaType === 'image' && thumb === asset.url)) {
+              if (
+                asset.mediaType !== 'audio' &&
+                (!thumb || (asset.mediaType === 'image' && thumb === asset.url))
+              ) {
                 const info = await probeAndThumbnail(asset.url, asset.mediaType);
                 if (token !== loadTokenRef.current) return;
                 thumb = info.thumbnail || thumb;
@@ -1623,11 +1798,16 @@ function VJexaStudio() {
                 durationSec = durationSec || info.durationSec;
                 width = width ?? info.width;
                 height = height ?? info.height;
+              } else if (asset.mediaType === 'audio' && !durationSec) {
+                const info = await probeAndThumbnail(asset.url, asset.mediaType);
+                if (token !== loadTokenRef.current) return;
+                duration = duration || info.duration;
+                durationSec = durationSec || info.durationSec;
               }
 
-              if (thumb && token === loadTokenRef.current) {
+              if ((thumb || asset.mediaType === 'audio') && token === loadTokenRef.current) {
                 updateAssetMetadata(asset.path, {
-                  thumbnail: thumb,
+                  thumbnail: thumb || undefined,
                   duration,
                   durationSec,
                   width,
@@ -1891,11 +2071,16 @@ function VJexaStudio() {
       }
 
       // Try experimental native Direct3D 11 output when explicitly selected; fall back cleanly
-      // to WebView2 on any failure or when image layers are visible (no flicker / black screen).
+      // to WebView2 on any failure or when image / audio visualizer layers are visible.
       let d3d11FallbackReason: string | null = null;
-      const imageLayerVisible = hasVisibleImageLayer(engine.getLayers());
-      if (settings.outputEngine === 'd3d11' && imageLayerVisible) {
-        d3d11FallbackReason = 'image layers use WebView2 Output for crisp zero-lag display';
+      const activeLayers = engine.getLayers();
+      const imageLayerVisible = hasVisibleImageLayer(activeLayers);
+      const audioLayerVisible = hasVisibleAudioLayer(activeLayers);
+      const webViewRequired = imageLayerVisible || audioLayerVisible;
+      if (settings.outputEngine === 'd3d11' && webViewRequired) {
+        d3d11FallbackReason = audioLayerVisible
+          ? 'audio visualizer layers use WebView2 Output'
+          : 'image layers use WebView2 Output for crisp zero-lag display';
       } else if (settings.outputEngine === 'd3d11') {
         try {
           await nativeRendererOpenOutput(targetMonitorId, settings.width, settings.height, true);
@@ -1953,7 +2138,7 @@ function VJexaStudio() {
           const hasCamera = engine.getLayers().some((l) => l.mediaType === 'camera' && l.enabled);
           if (d3d11FallbackReason) {
             showStatus(
-              imageLayerVisible
+              webViewRequired
                 ? `Direct3D 11 skipped (${d3d11FallbackReason})`
                 : `Direct3D 11 unavailable (${d3d11FallbackReason}) — fell back to WebView2 Output`,
               6500
@@ -2075,9 +2260,12 @@ function VJexaStudio() {
       engine.setFadeMs(next.defaultTransitionMs);
       saveLocalPreferences(next);
       void nativeSavePreferences(next);
+      if (normalizePermissions(next.permissions).mic === 'deny' && audioReactOn) {
+        setAudioReactOn(false);
+      }
       showStatus('Settings saved', 2500);
     },
-    [engine, showStatus]
+    [audioReactOn, engine, showStatus]
   );
 
   const handleSaveShortcuts = useCallback((next: Record<ShortcutActionName, string>) => {
@@ -2813,6 +3001,17 @@ function VJexaStudio() {
                 <Video className="h-3.5 w-3.5 shrink-0 text-vj-secondary" />
                 Camera
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingVisualizerLayerId(null);
+                  setVisualizerDialogOpen(true);
+                }}
+                className="vj-btn vj-btn-secondary col-span-2 w-full hover:border-vj-primary hover:bg-vj-primary-soft"
+              >
+                <Activity className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
+                Live Visualizer
+              </button>
             </div>
           </div>
 
@@ -2839,8 +3038,8 @@ function VJexaStudio() {
               )}
             </div>
 
-            <div className="grid grid-cols-3 gap-1 rounded-md border border-vj-border bg-vj-canvas p-1">
-              {(['all', 'video', 'image'] as const).map((mode) => (
+            <div className="grid grid-cols-4 gap-1 rounded-md border border-vj-border bg-vj-canvas p-1">
+              {(['all', 'video', 'image', 'audio'] as const).map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -2950,6 +3149,8 @@ function VJexaStudio() {
                         />
                       ) : asset.mediaType === 'image' ? (
                         <ImageIcon className="h-4 w-4 text-vj-text-faint" />
+                      ) : asset.mediaType === 'audio' ? (
+                        <Music className="h-4 w-4 text-vj-primary" />
                       ) : (
                         <Film className="h-4 w-4 text-vj-text-faint" />
                       )}
@@ -3208,6 +3409,13 @@ function VJexaStudio() {
                           />
                         ) : clip.mediaType === 'image' ? (
                           <ImageIcon className="h-6 w-6 text-vj-text-faint" />
+                        ) : clip.mediaType === 'audio' ? (
+                          <div className="flex flex-col items-center gap-1.5 text-vj-primary">
+                            <Music className="h-7 w-7" />
+                            <span className="font-mono text-[10px] uppercase tracking-wider text-vj-text-muted">
+                              Audio
+                            </span>
+                          </div>
                         ) : (
                           <Film className="h-6 w-6 text-vj-text-faint" />
                         )}
@@ -3296,7 +3504,14 @@ function VJexaStudio() {
                 min={0}
                 max={Math.max(0, seekMaxMs)}
                 value={Math.min(seekDisplayMs, Math.max(0, seekMaxMs))}
-                disabled={!selectedLayer || selectedLayer.mediaType !== 'video'}
+                disabled={
+                  !selectedLayer ||
+                  (selectedLayer.mediaType !== 'video' &&
+                    !(
+                      selectedLayer.mediaType === 'audio' &&
+                      selectedLayer.visualizerConfig?.source !== 'mic'
+                    ))
+                }
                 onMouseDown={() => setSeekDraftMs(selectedLayer?.positionMs ?? 0)}
                 onTouchStart={() => setSeekDraftMs(selectedLayer?.positionMs ?? 0)}
                 onChange={(e) => {
@@ -3311,6 +3526,9 @@ function VJexaStudio() {
               <span className="min-w-[82px] shrink-0 whitespace-nowrap text-right font-mono text-[11px] tabular-nums text-vj-text-secondary sm:min-w-[96px]">
                 {selectedLayer?.mediaType === 'image'
                   ? 'Still image'
+                  : selectedLayer?.mediaType === 'audio' &&
+                    selectedLayer.visualizerConfig?.source === 'mic'
+                  ? 'Live input'
                   : `${formatTimeMs(seekDisplayMs)} / ${formatTimeMs(seekMaxMs)}`}
               </span>
             </div>
@@ -3319,7 +3537,14 @@ function VJexaStudio() {
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={!selectedLayer || selectedLayer.mediaType !== 'video'}
+                  disabled={
+                    !selectedLayer ||
+                    (selectedLayer.mediaType !== 'video' &&
+                      !(
+                        selectedLayer.mediaType === 'audio' &&
+                        selectedLayer.visualizerConfig?.source !== 'mic'
+                      ))
+                  }
                   onClick={() => selectedLayerId && engine.togglePlayPause(selectedLayerId)}
                   className="vj-btn vj-btn-secondary hover:border-vj-primary hover:bg-vj-primary-soft"
                 >
@@ -3697,6 +3922,12 @@ function VJexaStudio() {
                           <Type className="h-3.5 w-3.5 text-vj-primary" />
                         ) : l.mediaType === 'camera' ? (
                           <Video className="h-3.5 w-3.5 text-vj-secondary" />
+                        ) : l.mediaType === 'audio' ? (
+                          l.visualizerConfig?.source === 'mic' ? (
+                            <Activity className="h-3.5 w-3.5 text-vj-primary" />
+                          ) : (
+                            <Music className="h-3.5 w-3.5 text-vj-primary" />
+                          )
                         ) : (
                           <Film className="h-3.5 w-3.5 text-vj-text-faint" />
                         )}
@@ -3710,7 +3941,8 @@ function VJexaStudio() {
                           title={`${l.mediaType} · ${l.opacity}%${
                             l.blendMode !== 'normal' ? ` · ${l.blendMode}` : ''
                           }${
-                            l.mediaType === 'video'
+                            l.mediaType === 'video' ||
+                            (l.mediaType === 'audio' && l.visualizerConfig?.source !== 'mic')
                               ? ` · ${
                                   l.fadingOut
                                     ? 'Fading out'
@@ -3724,7 +3956,11 @@ function VJexaStudio() {
                           }`}
                           className="truncate font-mono text-[11px] tabular-nums text-vj-text-muted"
                         >
-                          <span className="capitalize">{l.mediaType}</span>
+                          <span className="capitalize">
+                            {l.mediaType === 'audio' && l.visualizerConfig?.source === 'mic'
+                              ? 'Visualizer'
+                              : l.mediaType}
+                          </span>
                           <span aria-hidden="true"> · </span>
                           <span>{l.opacity}%</span>
                           {l.blendMode !== 'normal' && (
@@ -3733,7 +3969,8 @@ function VJexaStudio() {
                               <span className="capitalize text-vj-secondary-text">{l.blendMode}</span>
                             </>
                           )}
-                          {l.mediaType === 'video' && (
+                          {(l.mediaType === 'video' ||
+                            (l.mediaType === 'audio' && l.visualizerConfig?.source !== 'mic')) && (
                             <>
                               <span aria-hidden="true"> · </span>
                               <span className={l.ended ? 'text-vj-secondary-text' : ''}>
@@ -3868,7 +4105,9 @@ function VJexaStudio() {
                   />
                 </div>
 
-                {selectedLayer.mediaType === 'video' && (
+                {(selectedLayer.mediaType === 'video' ||
+                  (selectedLayer.mediaType === 'audio' &&
+                    selectedLayer.visualizerConfig?.source !== 'mic')) && (
                   <>
                     <div>
                       <div className="mb-1 flex items-center justify-between text-[11px]">
@@ -4039,6 +4278,20 @@ function VJexaStudio() {
                   >
                     <Type className="h-3.5 w-3.5 text-vj-primary" />
                     Edit text overlay
+                  </button>
+                )}
+
+                {selectedLayer.mediaType === 'audio' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingVisualizerLayerId(selectedLayer.id);
+                      setVisualizerDialogOpen(true);
+                    }}
+                    className="vj-btn vj-btn-secondary w-full hover:border-vj-primary"
+                  >
+                    <Activity className="h-3.5 w-3.5 text-vj-primary" />
+                    Edit visualizer style
                   </button>
                 )}
 
@@ -4335,6 +4588,7 @@ function VJexaStudio() {
       {/* Live Camera / Capture Card Dialog */}
       {cameraDialogOpen && (
         <CameraLayerDialog
+          onRequestPermission={() => requestMediaPermission('camera')}
           onAddCamera={(name, stream) => {
             const created = engine.addCameraLayer(name, stream);
             setSelectedLayerId(created.id);
@@ -4348,6 +4602,68 @@ function VJexaStudio() {
             }
           }}
           onClose={() => setCameraDialogOpen(false)}
+        />
+      )}
+
+      {/* Real-Time Audio Visualizer Dialog */}
+      {visualizerDialogOpen && (
+        <VisualizerLayerDialog
+          title={editingVisualizerLayerId ? 'Edit Audio Visualizer' : 'Add Live Audio Visualizer'}
+          initialName={
+            editingVisualizerLayerId
+              ? layers.find((l) => l.id === editingVisualizerLayerId)?.name ?? 'Audio Visualizer'
+              : 'Live Audio Waves'
+          }
+          initialConfig={
+            editingVisualizerLayerId
+              ? layers.find((l) => l.id === editingVisualizerLayerId)?.visualizerConfig
+              : undefined
+          }
+          onConfirm={(name: string, config: VisualizerConfig) => {
+            if (editingVisualizerLayerId) {
+              const target = layers.find((l) => l.id === editingVisualizerLayerId);
+              engine.updateLayer(editingVisualizerLayerId, { name, visualizerConfig: config });
+              if (target?.clipId) {
+                setDecks((prev) =>
+                  prev.map((d) => ({
+                    ...d,
+                    clips: d.clips.map((c) =>
+                      c.id === target.clipId ? { ...c, visualizerConfig: config } : c
+                    ),
+                  }))
+                );
+              }
+              showStatus(`Updated visualizer "${name}"`, 2200);
+            } else {
+              const created = engine.addVisualizerLayer(name, config);
+              setSelectedLayerId(created.id);
+              if (config.source === 'mic' && !audioReactOn) {
+                void startMicAudioReact().then((started) => {
+                  if (!started) {
+                    showStatus(
+                      `Added visualizer "${name}" — allow microphone to animate live input`,
+                      5000
+                    );
+                  }
+                });
+              } else {
+                showStatus(`Added live visualizer "${name}"`, 2500);
+              }
+            }
+          }}
+          onClose={() => {
+            setVisualizerDialogOpen(false);
+            setEditingVisualizerLayerId(null);
+          }}
+        />
+      )}
+
+      {/* Custom Dark Accept / Deny Permission Dialog (Mic / Camera) */}
+      {pendingPermission && (
+        <PermissionDialog
+          kind={pendingPermission.kind}
+          onAccept={(remember) => settlePermissionDialog('accept', remember)}
+          onDeny={(remember) => settlePermissionDialog('deny', remember)}
         />
       )}
 

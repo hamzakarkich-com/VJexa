@@ -50,8 +50,25 @@ export function hasVisibleImageLayer(
 }
 
 /**
+ * Returns true when an enabled audio / visualizer layer is visible so D3D11
+ * single-video output cleanly falls back to WebView2 Canvas2D output.
+ */
+export function hasVisibleAudioLayer(
+  layers: ReadonlyArray<{
+    enabled: boolean;
+    mediaType: string;
+    opacity: number;
+    fadeFactor: number;
+  }>
+): boolean {
+  return layers.some(
+    (l) => l.enabled && l.mediaType === 'audio' && l.opacity > 0.001 && l.fadeFactor > 0.001
+  );
+}
+
+/**
  * Returns true when the scene has no active animation source (no playing video,
- * camera, active fade, flash, or audio pulse).
+ * camera, audio visualizer, active fade, flash, or audio pulse).
  */
 export function isStaticScene(snapshot: SceneSyncMessage): boolean {
   if (snapshot.blackout) return true;
@@ -60,6 +77,7 @@ export function isStaticScene(snapshot: SceneSyncMessage): boolean {
     if (!l.enabled) continue;
     if (l.fadingOut || l.fadeFactor < 0.999) return false;
     if (l.mediaType === 'camera') return false;
+    if (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')) return false;
     if (l.mediaType === 'video' && l.playing && !l.ended) return false;
   }
   return true;
@@ -134,6 +152,9 @@ export function computeSceneVisualSignature(snapshot: SceneSyncMessage): string 
       l.fadingOut ? 1 : 0,
       serializeEffects(l.effects),
       l.mediaType === 'text' ? serializeText(l.textConfig) : '',
+      l.mediaType === 'audio' && l.visualizerConfig
+        ? `${l.visualizerConfig.mode},${l.visualizerConfig.source},${l.visualizerConfig.primaryColor},${l.visualizerConfig.secondaryColor},${l.visualizerConfig.sensitivity},${l.visualizerConfig.thickness},${l.visualizerConfig.glow ? 1 : 0}`
+        : '',
     ].join(':')
   );
 

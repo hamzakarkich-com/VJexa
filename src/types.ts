@@ -1,4 +1,39 @@
-export type MediaType = 'video' | 'image' | 'text' | 'camera';
+export type MediaType = 'video' | 'image' | 'text' | 'camera' | 'audio';
+
+export type VisualizerMode = 'waveform' | 'bars' | 'circle' | 'mirror-bars';
+
+export type VisualizerSource = 'clip' | 'mic';
+
+export type PermissionChoice = 'ask' | 'allow' | 'deny';
+
+export interface MediaPermissions {
+  mic: PermissionChoice;
+  camera: PermissionChoice;
+}
+
+export interface VisualizerConfig {
+  mode: VisualizerMode;
+  source: VisualizerSource;
+  primaryColor: string;
+  secondaryColor: string;
+  /** 0.2..3.0 (default 1.0) */
+  sensitivity: number;
+  /** 0.1..0.95 (default 0.72) */
+  smoothing: number;
+  /** 1..8 (default 3) */
+  thickness: number;
+  glow: boolean;
+}
+
+export interface VisualizerSyncFrame {
+  /** Downsampled frequency bins (0..255, typically 32 elements) */
+  bins: number[];
+  /** Downsampled time-domain waveform (0..255, 128 = silence, typically 32 elements) */
+  wave: number[];
+  bass: number;
+  mid: number;
+  high: number;
+}
 
 export type FitMode = 'contain' | 'cover';
 
@@ -114,6 +149,7 @@ export interface Clip {
   effects?: LayerEffects;
   colorTag?: ColorTag;
   textConfig?: TextLayerConfig;
+  visualizerConfig?: VisualizerConfig;
   fav?: boolean;
   thumbnail?: string;
 }
@@ -151,6 +187,7 @@ export interface LayerState {
   outPointSec?: number;
   effects?: LayerEffects;
   textConfig?: TextLayerConfig;
+  visualizerConfig?: VisualizerConfig;
   positionMs: number;
   durationMs: number;
   error?: string;
@@ -167,6 +204,7 @@ export interface OutputSettings {
   gridSize: GridSize;
   autosaveEnabled: boolean;
   outputEngine?: OutputEngineMode;
+  permissions?: MediaPermissions;
 }
 
 export interface MonitorInfo {
@@ -305,6 +343,7 @@ export interface ProjectData {
       effects?: LayerEffects;
       colorTag?: ColorTag;
       textConfig?: TextLayerConfig;
+      visualizerConfig?: VisualizerConfig;
       fav?: boolean;
     }>;
   }>;
@@ -324,6 +363,7 @@ export interface ProjectData {
     speed?: number;
     effects?: LayerEffects;
     textConfig?: TextLayerConfig;
+    visualizerConfig?: VisualizerConfig;
   }>;
 }
 
@@ -353,9 +393,11 @@ export interface SceneSyncMessage {
     speed?: number;
     effects?: LayerEffects;
     textConfig?: TextLayerConfig;
+    visualizerConfig?: VisualizerConfig;
     positionMs: number;
     seekSeq?: number;
   }>;
+  visualizerFrames?: Record<string, VisualizerSyncFrame>;
   blackout?: boolean;
   flashActive?: boolean;
   audioPulse?: number;

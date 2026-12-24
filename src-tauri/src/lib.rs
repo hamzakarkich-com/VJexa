@@ -25,6 +25,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "avi", "mkv", "webm", "wmv", "m4v"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
+const AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "ogg", "m4a", "aac"];
 const SCENE_SYNC_EVENT: &str = "vjexa-scene-sync";
 const FFMPEG_INSTALL_PROGRESS_EVENT: &str = "vjexa-ffmpeg-install-progress";
 const MAX_PROJECT_BYTES: u64 = 50 * 1024 * 1024;
@@ -213,6 +214,8 @@ fn classify_extension(path: &Path) -> Option<(&'static str, String)> {
         Some(("video", format!(".{}", ext)))
     } else if IMAGE_EXTS.contains(&ext.as_str()) {
         Some(("image", format!(".{}", ext)))
+    } else if AUDIO_EXTS.contains(&ext.as_str()) {
+        Some(("audio", format!(".{}", ext)))
     } else {
         None
     }
@@ -516,6 +519,42 @@ fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
     Ok(result)
 }
 
+fn resolve_target_monitor_index(
+    monitor_count: usize,
+    selected_idx: usize,
+    primary_idx: Option<usize>,
+) -> Option<usize> {
+    if monitor_count == 0 {
+        return None;
+    }
+    if selected_idx < monitor_count {
+        return Some(selected_idx);
+    }
+    if let Some(p) = primary_idx {
+        if p < monitor_count {
+            return Some(p);
+        }
+    }
+    Some(0)
+}
+
+fn find_primary_monitor_index(
+    app: &AppHandle,
+    monitors: &[tauri::Monitor],
+) -> Option<usize> {
+    let primary = app.primary_monitor().ok().flatten()?;
+    let p_pos = primary.position();
+    let p_size = primary.size();
+    let p_name = primary.name();
+    monitors.iter().position(|m| {
+        m.position().x == p_pos.x
+            && m.position().y == p_pos.y
+            && m.size().width == p_size.width
+            && m.size().height == p_size.height
+            && m.name() == p_name
+    })
+}
+
 #[tauri::command]
 async fn open_output_window(
     app: AppHandle,
@@ -532,8 +571,9 @@ async fn open_output_window(
         .strip_prefix("monitor_")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-
-    let target = monitors.get(selected_idx).or_else(|| monitors.first());
+    let primary_idx = find_primary_monitor_index(&app, &monitors);
+    let target = resolve_target_monitor_index(monitors.len(), selected_idx, primary_idx)
+        .and_then(|i| monitors.get(i));
 
     // Reuse existing output window cleanly instead of racing destroy/create in WebView2
     if let Some(existing) = app.get_webview_window("output") {
@@ -744,7 +784,15 @@ async fn probe_media(app: AppHandle, file_path: String) -> Result<NativeProbeRes
                         height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                         codec = s.get("codec_name").and_then(|v| v.as_str()).map(|x| x.to_string());
                     }
-                    Some("audio") => has_audio = true,
+                    Some("audio") => {
+                        has_audio = true;
+                        if codec.is_none() {
+                            codec = s
+                                .get("codec_name")
+                                .and_then(|v| v.as_str())
+                                .map(|x| x.to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1112,7 +1160,9 @@ fn native_renderer_open_output(
         .strip_prefix("monitor_")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let target = monitors.get(selected_idx).or_else(|| monitors.first());
+    let primary_idx = find_primary_monitor_index(&app, &monitors);
+    let target = resolve_target_monitor_index(monitors.len(), selected_idx, primary_idx)
+        .and_then(|i| monitors.get(i));
     let (x, y, w, h) = if let Some(mon) = target {
         let pos = mon.position();
         let size = mon.size();
@@ -1261,6 +1311,19 @@ mod tests {
             classify_extension(Path::new("still.PNG")),
             Some(("image", ".png".to_string()))
         );
+        for (file, expected_ext) in [
+            ("track.MP3", ".mp3"),
+            ("beat.wav", ".wav"),
+            ("master.FLAC", ".flac"),
+            ("loop.ogg", ".ogg"),
+            ("song.m4a", ".m4a"),
+            ("fx.aac", ".aac"),
+        ] {
+            assert_eq!(
+                classify_extension(Path::new(file)),
+                Some(("audio", expected_ext.to_string()))
+            );
+        }
         assert_eq!(classify_extension(Path::new("notes.txt")), None);
         assert_eq!(classify_extension(Path::new("noext")), None);
     }
@@ -1486,5 +1549,14 @@ mod tests {
         assert_eq!(normalize_cli_media_arg("-clip.mp4"), "./-clip.mp4");
         assert_eq!(normalize_cli_media_arg("clip.mp4"), "clip.mp4");
         assert_eq!(normalize_cli_media_arg("/tmp/-clip.mp4"), "/tmp/-clip.mp4");
+    }
+
+    #[test]
+    fn resolve_target_monitor_index_falls_back_to_primary() {
+        assert_eq!(resolve_target_monitor_index(0, 0, None), None);
+        assert_eq!(resolve_target_monitor_index(2, 1, Some(0)), Some(1));
+        assert_eq!(resolve_target_monitor_index(2, 5, Some(1)), Some(1));
+        assert_eq!(resolve_target_monitor_index(2, 5, None), Some(0));
+        assert_eq!(resolve_target_monitor_index(1, 3, Some(4)), Some(0));
     }
 }

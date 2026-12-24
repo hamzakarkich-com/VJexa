@@ -1179,9 +1179,26 @@ mod win_impl {
                                     );
                                 }
                                 if let Some(p) = pipeline.as_mut() {
-                                    if let Err(err) = p.resize(width, height) {
-                                        if let Ok(mut s) = status.lock() {
-                                            s.last_error = Some(err);
+                                    let res = if p.swap_chain.is_none() {
+                                        p.attach_hwnd(existing, width, height)
+                                    } else {
+                                        p.resize(width, height)
+                                    };
+                                    match res {
+                                        Ok(()) => {
+                                            if let Ok(mut s) = status.lock() {
+                                                s.swapchain_active = p.swap_chain.is_some();
+                                                s.output_hwnd_active = true;
+                                                s.width = p.width;
+                                                s.height = p.height;
+                                                s.last_error = None;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Ok(mut s) = status.lock() {
+                                                s.swapchain_active = false;
+                                                s.last_error = Some(err);
+                                            }
                                         }
                                     }
                                 }
@@ -1336,6 +1353,7 @@ mod win_impl {
                             if let Ok(mut s) = status.lock() {
                                 s.swapchain_active = false;
                                 s.output_hwnd_active = false;
+                                s.presented_fps = 0.0;
                             }
                             dirty = false;
                         }
@@ -1372,7 +1390,7 @@ mod win_impl {
                 // PTS-paced frame selection: peeks metadata without popping future frames,
                 // holds current GPU texture until due, drops only genuinely late frames,
                 // and recycles frame buffers back into the bounded queue pool.
-                let mut sleep_ms = if hwnd.is_some() { 4u64 } else { 16u64 };
+                let mut sleep_ms = 16u64;
                 if let Some(q) = frame_source.as_ref() {
                     let poll = poll_next_frame_paced(q, &mut clock);
                     sleep_ms = poll.wait_ms.clamp(1, 16);
@@ -1442,24 +1460,86 @@ mod win_impl {
                                     }
                                     p.detach_swapchain();
                                     pipeline = None;
+                                    let mut cancelled_during_backoff = false;
                                     let wake = Instant::now() + delay;
                                     while Instant::now() < wake {
                                         pump_window_messages();
+                                        match rx.try_recv() {
+                                            Ok(PresenterCommand::Shutdown) => {
+                                                if let Some(h) = hwnd.take() {
+                                                    unsafe {
+                                                        let _ = DestroyWindow(h);
+                                                    }
+                                                }
+                                                if let Ok(mut s) = status.lock() {
+                                                    s.swapchain_active = false;
+                                                    s.output_hwnd_active = false;
+                                                    s.device_created = false;
+                                                    s.presented_fps = 0.0;
+                                                }
+                                                return;
+                                            }
+                                            Ok(PresenterCommand::CloseOutput) => {
+                                                if let Some(h) = hwnd.take() {
+                                                    unsafe {
+                                                        let _ = DestroyWindow(h);
+                                                    }
+                                                }
+                                                if let Ok(mut s) = status.lock() {
+                                                    s.swapchain_active = false;
+                                                    s.output_hwnd_active = false;
+                                                    s.device_created = false;
+                                                    s.presented_fps = 0.0;
+                                                }
+                                                dirty = false;
+                                                cancelled_during_backoff = true;
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
                                         thread::sleep(Duration::from_millis(16));
                                     }
-                                    if let (Some(h), Ok(mut new_p)) = (hwnd, D3d11Pipeline::new()) {
-                                        let w = status.lock().map(|s| s.width).unwrap_or(1920);
-                                        let hh = status.lock().map(|s| s.height).unwrap_or(1080);
-                                        if new_p.attach_hwnd(h, w, hh).is_ok() {
-                                            if let Ok(mut s) = status.lock() {
-                                                s.device_created = true;
-                                                s.swapchain_active = true;
-                                                s.adapter_name = Some(new_p.adapter_name.clone());
-                                                s.is_hardware_adapter = new_p.is_hardware;
-                                                s.last_error = None;
+                                    if !cancelled_during_backoff {
+                                        let mut recovered = false;
+                                        let mut recover_err: Option<String> = None;
+                                        if let Some(h) = hwnd {
+                                            match D3d11Pipeline::new() {
+                                                Ok(mut new_p) => {
+                                                    let w = status.lock().map(|s| s.width).unwrap_or(1920);
+                                                    let hh = status.lock().map(|s| s.height).unwrap_or(1080);
+                                                    match new_p.attach_hwnd(h, w, hh) {
+                                                        Ok(()) => {
+                                                            if let Ok(mut s) = status.lock() {
+                                                                s.device_created = true;
+                                                                s.swapchain_active = true;
+                                                                s.adapter_name = Some(new_p.adapter_name.clone());
+                                                                s.gpu_class = Some(new_p.gpu_class);
+                                                                s.is_hardware_adapter = new_p.is_hardware;
+                                                                s.nv12_srv_supported = new_p.nv12_srv_supported;
+                                                                s.last_error = None;
+                                                            }
+                                                            pipeline = Some(new_p);
+                                                            dirty = true;
+                                                            recovered = true;
+                                                        }
+                                                        Err(e) => recover_err = Some(e),
+                                                    }
+                                                }
+                                                Err(e) => recover_err = Some(e),
                                             }
-                                            pipeline = Some(new_p);
-                                            dirty = true;
+                                        }
+                                        if !recovered {
+                                            dirty = false;
+                                            if let Ok(mut s) = status.lock() {
+                                                s.device_created = false;
+                                                s.swapchain_active = false;
+                                                s.presented_fps = 0.0;
+                                                s.last_error = Some(
+                                                    recover_err.unwrap_or_else(|| {
+                                                        format!("{} (device recovery failed)", err)
+                                                    }),
+                                                );
+                                            }
                                         }
                                     }
                                 } else {

@@ -25,7 +25,12 @@ import type {
   UpdaterStatusInfo,
 } from '../types';
 import type { DownloadProgress } from '../lib/updater';
-import { APP_VERSION, RESOLUTION_PRESETS } from '../lib/media';
+import {
+  APP_VERSION,
+  DEFAULT_PERMISSIONS,
+  RESOLUTION_PRESETS,
+  normalizePermissions,
+} from '../lib/media';
 import {
   DEFAULT_SHORTCUTS,
   SHORTCUT_NAMES,
@@ -554,6 +559,61 @@ export function SettingsDialog({
                 </div>
               </div>
             </label>
+
+            <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12px] font-medium text-vj-text">
+                    Device permissions
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-vj-text-muted">
+                    Control remembered choices for Microphone / Line-In and Camera prompts.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraftSettings((s) => ({ ...s, permissions: { ...DEFAULT_PERMISSIONS } }))
+                  }
+                  className="vj-btn vj-btn-secondary h-7 px-2.5 text-[11px]"
+                >
+                  Reset
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {(['mic', 'camera'] as const).map((kind) => {
+                  const perms = normalizePermissions(draftSettings.permissions);
+                  return (
+                    <div key={kind}>
+                      <label
+                        htmlFor={`settings-perm-${kind}`}
+                        className="mb-1 block text-[11px] font-medium text-vj-text-secondary"
+                      >
+                        {kind === 'mic' ? 'Microphone / Line-In' : 'Camera / Capture'}
+                      </label>
+                      <select
+                        id={`settings-perm-${kind}`}
+                        value={perms[kind]}
+                        onChange={(e) =>
+                          setDraftSettings((s) => ({
+                            ...s,
+                            permissions: {
+                              ...normalizePermissions(s.permissions),
+                              [kind]: e.target.value as 'ask' | 'allow' | 'deny',
+                            },
+                          }))
+                        }
+                        className="vj-select vj-select-lg"
+                      >
+                        <option value="ask">Ask every time</option>
+                        <option value="allow">Allow (pre-approved)</option>
+                        <option value="deny">Deny (blocked)</option>
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         </div>
       )}

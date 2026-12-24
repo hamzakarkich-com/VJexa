@@ -7,10 +7,13 @@ import type {
   SceneSyncMessage,
   TextLayerConfig,
   TransitionType,
+  VisualizerConfig,
+  VisualizerSyncFrame,
 } from '../types';
 import {
   DEFAULT_LAYER_EFFECTS,
   DEFAULT_TEXT_CONFIG,
+  DEFAULT_VISUALIZER_CONFIG,
   blendModeToCompositeOp,
   buildCanvasFilter,
   captureLiveThumbnail,
@@ -23,9 +26,15 @@ import {
   normalizeSpeed,
   normalizeTextConfig,
   normalizeTransitionType,
+  normalizeVisualizerConfig,
   uid,
 } from '../lib/media';
 import { broadcastSceneSync } from '../lib/tauriBridge';
+import {
+  MediaElementAudioAnalyser,
+  buildVisualizerSyncFrame,
+} from '../lib/audioReactive';
+import { drawAudioVisualizer } from '../lib/visualizerRenderer';
 import {
   PreScaledImageCache,
   computeSceneVisualSignature,
@@ -54,7 +63,7 @@ function smoothstep(t: number): number {
  */
 export class PlaybackEngine {
   private layers: LayerState[] = [];
-  private elements = new Map<string, HTMLVideoElement | HTMLImageElement>();
+  private elements = new Map<string, HTMLVideoElement | HTMLImageElement | HTMLAudioElement>();
   private cameraStreams = new Map<string, MediaStream>();
   private abortControllers = new Map<string, AbortController>();
   private fadeRafs = new Map<string, number>();
@@ -83,6 +92,7 @@ export class PlaybackEngine {
   private lastSyncBroadcastAt = 0;
   private lastClockEmitAt = 0;
   private lastClockBroadcastAt = 0;
+  private lastVisualizerBroadcastAt = 0;
   private totalErrors = 0;
   private lastRenderMs = 0;
   private canvasCtxCache = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
@@ -94,6 +104,8 @@ export class PlaybackEngine {
   private reloadingLayerIds = new Set<string>();
   private lastBroadcastSignature = '';
   private filterCache = new Map<string, { key: string; value: string }>();
+  private audioAnalyser = new MediaElementAudioAnalyser();
+  private micVisualizerFrame: VisualizerSyncFrame | null = null;
   private imageCache = new PreScaledImageCache({
     onBitmapReady: () => {
       this.listeners.forEach((fn) => fn());
@@ -126,18 +138,36 @@ export class PlaybackEngine {
     return () => this.listeners.delete(listener);
   }
 
+  public setMicVisualizerFrame(frame: VisualizerSyncFrame | null): void {
+    this.micVisualizerFrame = frame;
+    if (frame && this.hasActiveMicVisualizer()) {
+      this.listeners.forEach((fn) => fn());
+      this.throttledVisualizerSync();
+    }
+  }
+
+  private hasActiveMicVisualizer(): boolean {
+    return this.layers.some(
+      (l) => l.enabled && l.mediaType === 'audio' && l.visualizerConfig?.source === 'mic'
+    );
+  }
+
   public hasActiveMotion(): boolean {
     if (this.blackout) return false;
     if (this.flashActive || this.audioPulse > 0.01) return true;
     if (this.fadeRafs.size > 0) return true;
     return this.layers.some(
-      (l) => l.enabled && ((l.mediaType === 'video' && l.playing) || l.mediaType === 'camera')
+      (l) =>
+        l.enabled &&
+        ((l.mediaType === 'video' && l.playing) ||
+          l.mediaType === 'camera' ||
+          (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')))
     );
   }
 
   /**
    * Returns active, playing HTMLVideoElement instances when video decoding is the only
-   * source of frame updates (no active fades, flash, audio pulse, or live camera).
+   * source of frame updates (no active fades, flash, audio pulse, audio visualizer, or live camera).
    * Allows SceneCanvas to pace repaints with requestVideoFrameCallback instead of
    * redrawing duplicate frames on high-refresh (120Hz/144Hz) Windows displays.
    */
@@ -150,6 +180,9 @@ export class PlaybackEngine {
     for (const layer of this.layers) {
       if (!layer.enabled) continue;
       if (layer.mediaType === 'camera') return null;
+      if (layer.mediaType === 'audio' && (layer.playing || layer.visualizerConfig?.source === 'mic')) {
+        return null;
+      }
       if (layer.mediaType === 'video' && layer.playing) {
         const el = this.elements.get(layer.id);
         if (el instanceof HTMLVideoElement) {
@@ -185,9 +218,10 @@ export class PlaybackEngine {
       let stateChanged = false;
       const tickNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       for (const layer of this.layers) {
-        if (layer.mediaType !== 'video') continue;
+        if (layer.mediaType !== 'video' && layer.mediaType !== 'audio') continue;
+        if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') continue;
         const el = this.elements.get(layer.id);
-        if (!el || typeof HTMLVideoElement === 'undefined' || !(el instanceof HTMLVideoElement)) {
+        if (!el || typeof HTMLMediaElement === 'undefined' || !(el instanceof HTMLMediaElement)) {
           continue;
         }
         if (this.reloadingLayerIds.has(layer.id)) {
@@ -226,7 +260,12 @@ export class PlaybackEngine {
         const playing = !el.paused && !el.ended;
         const ended = !layer.loop && el.ended;
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        if (playing && (el.readyState >= 2 || el.currentTime > 0.05) && !this.blackout) {
+        if (
+          layer.mediaType === 'video' &&
+          playing &&
+          (el.readyState >= 2 || el.currentTime > 0.05) &&
+          !this.blackout
+        ) {
           const tracker = this.videoProgress.get(layer.id);
           if (!tracker) {
             this.videoProgress.set(layer.id, {
@@ -386,10 +425,44 @@ export class PlaybackEngine {
         speed: normalizeSpeed(l.speed),
         effects: l.effects ? normalizeLayerEffects(l.effects) : undefined,
         textConfig: l.textConfig ? normalizeTextConfig(l.textConfig) : undefined,
+        visualizerConfig: l.visualizerConfig
+          ? normalizeVisualizerConfig(l.visualizerConfig)
+          : undefined,
         positionMs: l.positionMs,
         seekSeq: this.layerSeekSeq.get(l.id) ?? 0,
       })),
+      visualizerFrames: this.collectVisualizerFrames(),
     };
+  }
+
+  private collectVisualizerFrames(): Record<string, VisualizerSyncFrame> | undefined {
+    let result: Record<string, VisualizerSyncFrame> | undefined;
+    for (const l of this.layers) {
+      if (!l.enabled || l.mediaType !== 'audio') continue;
+      const cfg = l.visualizerConfig;
+      if (cfg?.source === 'mic') {
+        if (this.micVisualizerFrame) {
+          if (!result) result = {};
+          result[l.id] = this.micVisualizerFrame;
+        }
+      } else if (l.playing) {
+        const sample = this.audioAnalyser.sample(l.id, cfg?.smoothing);
+        if (sample) {
+          if (!result) result = {};
+          result[l.id] = buildVisualizerSyncFrame(sample);
+        }
+      }
+    }
+    return result;
+  }
+
+  private throttledVisualizerSync(): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // ~25 Hz compact frequency-bin sync for smooth low-CPU output waves.
+    if (now - this.lastVisualizerBroadcastAt >= 40) {
+      this.lastVisualizerBroadcastAt = now;
+      broadcastSceneSync(this.getSnapshot());
+    }
   }
 
   public getVisualSignature(): string {
@@ -533,7 +606,7 @@ export class PlaybackEngine {
   }
 
   public computeEffectiveVolume(layer: Pick<LayerState, 'volume' | 'mute' | 'enabled' | 'fadeFactor' | 'mediaType'>): number {
-    if (layer.mediaType !== 'video') return 0;
+    if (layer.mediaType !== 'video' && layer.mediaType !== 'audio') return 0;
     if (layer.mute || !layer.enabled || this.masterMute || this.blackout) return 0;
     const layerVol = clamp(layer.volume, 0, 100) / 100;
     const masterVol = clamp(this.masterVolume, 0, 100) / 100;
@@ -543,8 +616,8 @@ export class PlaybackEngine {
 
   private applyMediaProps(layer: LayerState): void {
     const el = this.elements.get(layer.id);
-    if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
-      if (layer.mediaType === 'video') {
+    if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
+      if (layer.mediaType === 'video' || layer.mediaType === 'audio') {
         el.volume = this.computeEffectiveVolume(layer);
         el.muted = layer.mute || !layer.enabled || this.masterMute || this.blackout || this.masterVolume <= 0;
         el.loop = layer.loop && typeof layer.outPointSec !== 'number';
@@ -636,9 +709,9 @@ export class PlaybackEngine {
       sourceUrl,
       zIndex: this.zCounter,
       enabled: true,
-      playing: clip.mediaType === 'video' && !this.blackout,
+      playing: (clip.mediaType === 'video' || clip.mediaType === 'audio') && !this.blackout,
       ended: false,
-      volume: clip.mediaType === 'video' ? clamp(clip.volume, 0, 100) : 0,
+      volume: clip.mediaType === 'video' || clip.mediaType === 'audio' ? clamp(clip.volume, 0, 100) : 0,
       opacity: clamp(clip.opacity, 0, 100),
       blendMode: normalizeBlendMode(clip.blendMode),
       fadeFactor: useFade ? 0 : 1,
@@ -650,6 +723,10 @@ export class PlaybackEngine {
       outPointSec: clip.outPointSec,
       effects: clip.effects ? normalizeLayerEffects(clip.effects) : { ...DEFAULT_LAYER_EFFECTS },
       textConfig: clip.textConfig ? normalizeTextConfig(clip.textConfig) : undefined,
+      visualizerConfig:
+        clip.mediaType === 'audio'
+          ? normalizeVisualizerConfig(clip.visualizerConfig ?? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' })
+          : undefined,
       positionMs: clip.inPointSec ? Math.floor(clip.inPointSec * 1000) : 0,
       durationMs: clip.durationSec > 0 ? Math.floor(clip.durationSec * 1000) : 0,
     };
@@ -830,6 +907,102 @@ export class PlaybackEngine {
             });
           }
         }
+      } else if (clip.mediaType === 'audio') {
+        const audio = document.createElement('audio');
+        audio.preload = 'auto';
+        if (isCrossOriginHttpUrl(sourceUrl)) {
+          audio.crossOrigin = 'anonymous';
+        }
+        audio.loop = clip.loop && typeof clip.outPointSec !== 'number';
+        audio.playbackRate = normalizeSpeed(clip.speed);
+        audio.src = sourceUrl;
+
+        audio.addEventListener(
+          'play',
+          () => {
+            this.audioAnalyser.resume();
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur) {
+              cur.playing = true;
+              cur.ended = false;
+              this.emit();
+            }
+          },
+          { signal }
+        );
+        audio.addEventListener(
+          'pause',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur) {
+              cur.playing = false;
+              this.emit();
+            }
+          },
+          { signal }
+        );
+        audio.addEventListener(
+          'ended',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur && !cur.loop) {
+              cur.playing = false;
+              cur.ended = true;
+              if (Number.isFinite(audio.duration) && audio.duration > 0) {
+                cur.durationMs = Math.floor(audio.duration * 1000);
+                cur.positionMs = cur.durationMs;
+              }
+              this.emit();
+            }
+          },
+          { signal }
+        );
+        audio.addEventListener(
+          'loadedmetadata',
+          () => {
+            const cur = this.layers.find((l) => l.id === layerId);
+            if (cur && Number.isFinite(audio.duration)) {
+              cur.durationMs = Math.floor(audio.duration * 1000);
+              this.emit();
+            }
+          },
+          { signal }
+        );
+        audio.addEventListener(
+          'error',
+          () => {
+            if (!this.elements.has(layerId)) return;
+            this.totalErrors += 1;
+            this.stopLayer(layerId);
+            this.onErrorCb?.(`Cannot play audio "${clip.name}" — unsupported format or missing file.`);
+          },
+          { signal }
+        );
+
+        this.hostContainer?.appendChild(audio);
+        this.elements.set(layerId, audio);
+        this.audioAnalyser.attach(layerId, audio, layer.visualizerConfig?.smoothing ?? 0.72);
+        this.applyMediaProps(layer);
+        if (!this.blackout && typeof audio.play === 'function') {
+          audio.play().catch((err: unknown) => {
+            if (!this.elements.has(layerId)) return;
+            const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+            if (name === 'NotAllowedError') {
+              const cur = this.layers.find((l) => l.id === layerId);
+              if (cur) {
+                cur.playing = false;
+                this.emit();
+              }
+              this.onErrorCb?.(`Browser blocked auto-play for "${clip.name}" — click Play to start audio.`);
+            } else if (name !== 'AbortError') {
+              const cur = this.layers.find((l) => l.id === layerId);
+              if (cur) {
+                cur.playing = false;
+                this.emit();
+              }
+            }
+          });
+        }
       } else {
         const img = document.createElement('img');
         img.decoding = 'async';
@@ -986,6 +1159,54 @@ export class PlaybackEngine {
     return { ...layer };
   }
 
+  /**
+   * Adds a real-time audio visualizer overlay layer (defaults to live Mic / Line-In).
+   */
+  public addVisualizerLayer(
+    name: string,
+    config?: Partial<VisualizerConfig>
+  ): LayerState {
+    while (this.layers.length >= this.maxLayers) {
+      const ordered = this.getOrderedLayers();
+      const victim = ordered.find((l) => l.fadingOut) ?? ordered[0];
+      if (!victim) break;
+      this.stopLayerInternal(victim.id);
+    }
+    const layerId = uid();
+    this.zCounter += 1;
+    const normalized = normalizeVisualizerConfig(
+      config ?? { ...DEFAULT_VISUALIZER_CONFIG, source: 'mic' }
+    );
+    const layer: LayerState = {
+      id: layerId,
+      name: name.trim() || 'Audio Visualizer',
+      clipId: null,
+      assetId: null,
+      path: `visualizer://${layerId}`,
+      mediaType: 'audio',
+      sourceUrl: '',
+      zIndex: this.zCounter,
+      enabled: true,
+      playing: normalized.source === 'mic',
+      ended: false,
+      volume: 0,
+      opacity: 100,
+      blendMode: 'screen',
+      fadeFactor: 1,
+      fadingOut: false,
+      loop: false,
+      mute: true,
+      speed: 1,
+      effects: { ...DEFAULT_LAYER_EFFECTS },
+      visualizerConfig: normalized,
+      positionMs: 0,
+      durationMs: 0,
+    };
+    this.layers.push(layer);
+    this.emit();
+    return { ...layer };
+  }
+
   public updateLayer(
     layerId: string,
     patch: Partial<
@@ -1003,6 +1224,7 @@ export class PlaybackEngine {
         | 'outPointSec'
         | 'effects'
         | 'textConfig'
+        | 'visualizerConfig'
       >
     >
   ): void {
@@ -1024,6 +1246,10 @@ export class PlaybackEngine {
     if (patch.textConfig !== undefined) {
       layer.textConfig = normalizeTextConfig(patch.textConfig);
     }
+    if (patch.visualizerConfig !== undefined) {
+      layer.visualizerConfig = normalizeVisualizerConfig(patch.visualizerConfig);
+      this.audioAnalyser.setSmoothing(layerId, layer.visualizerConfig.smoothing);
+    }
     this.applyMediaProps(layer);
     this.emit();
   }
@@ -1044,9 +1270,10 @@ export class PlaybackEngine {
 
   public togglePlayPause(layerId: string): void {
     const layer = this.layers.find((l) => l.id === layerId);
-    if (!layer || layer.mediaType !== 'video') return;
+    if (!layer || (layer.mediaType !== 'video' && layer.mediaType !== 'audio')) return;
+    if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') return;
     const el = this.elements.get(layerId);
-    if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+    if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
       if (el.paused || el.ended || layer.ended) {
         if (el.ended || layer.ended) {
           try {
@@ -1077,10 +1304,11 @@ export class PlaybackEngine {
 
   public seek(layerId: string, positionMs: number): void {
     const layer = this.layers.find((l) => l.id === layerId);
-    if (!layer || layer.mediaType !== 'video') return;
+    if (!layer || (layer.mediaType !== 'video' && layer.mediaType !== 'audio')) return;
+    if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') return;
     const clampedMs = Math.max(0, layer.durationMs > 0 ? Math.min(positionMs, layer.durationMs) : positionMs);
     const el = this.elements.get(layerId);
-    if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+    if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
       try {
         el.currentTime = clampedMs / 1000;
       } catch {
@@ -1102,9 +1330,10 @@ export class PlaybackEngine {
   public pauseAll(shouldEmit = true): string[] {
     const pausedIds: string[] = [];
     for (const layer of this.layers) {
-      if (layer.mediaType !== 'video') continue;
+      if (layer.mediaType !== 'video' && layer.mediaType !== 'audio') continue;
+      if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') continue;
       const el = this.elements.get(layer.id);
-      if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
         if (!el.paused) {
           el.pause();
           layer.playing = false;
@@ -1122,9 +1351,10 @@ export class PlaybackEngine {
   public resumeByIds(ids: string[]): void {
     for (const id of ids) {
       const layer = this.layers.find((l) => l.id === id);
-      if (!layer || layer.mediaType !== 'video') continue;
+      if (!layer || (layer.mediaType !== 'video' && layer.mediaType !== 'audio')) continue;
+      if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') continue;
       const el = this.elements.get(id);
-      if (el && typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
         el.play?.()?.catch?.(() => {});
       }
       layer.playing = true;
@@ -1138,6 +1368,7 @@ export class PlaybackEngine {
 
   private stopLayerInternal(layerId: string): void {
     this.cancelFade(layerId);
+    this.audioAnalyser.detach(layerId);
     const controller = this.abortControllers.get(layerId);
     if (controller) {
       controller.abort();
@@ -1151,11 +1382,15 @@ export class PlaybackEngine {
     const el = this.elements.get(layerId);
     if (el) {
       this.elements.delete(layerId);
-      if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      if (typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
         el.pause();
-        el.srcObject = null;
+        if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+          el.srcObject = null;
+        }
         el.removeAttribute('src');
         el.load();
+      } else if (typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement) {
+        el.removeAttribute('src');
       }
       el.remove();
     }
@@ -1246,14 +1481,49 @@ export class PlaybackEngine {
         continue;
       }
 
+      if (layer.mediaType === 'audio') {
+        const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
+        let vizData: { bins: ArrayLike<number>; wave: ArrayLike<number>; bass: number; mid: number; high: number } | null = null;
+        if (cfg.source === 'mic') {
+          vizData = this.micVisualizerFrame;
+        } else {
+          const sample = this.audioAnalyser.sample(layer.id, cfg.smoothing);
+          if (sample) {
+            vizData = {
+              bins: sample.bins,
+              wave: sample.waveform,
+              bass: sample.bass,
+              mid: sample.mid,
+              high: sample.high,
+            };
+          }
+          if (layer.playing) {
+            this.throttledVisualizerSync();
+          }
+        }
+        ctx.save();
+        const needsWipeClip = this.transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut;
+        if (needsWipeClip) {
+          ctx.beginPath();
+          ctx.rect(0, 0, cw * rawFade, ch);
+          ctx.clip();
+        }
+        ctx.globalCompositeOperation = blendModeToCompositeOp(layer.blendMode);
+        ctx.globalAlpha = clamp(alpha, 0, 1);
+        drawAudioVisualizer(ctx, cw, ch, cfg, vizData);
+        ctx.restore();
+        continue;
+      }
+
       const el = this.elements.get(layer.id);
       if (!el) continue;
 
-      let drawSource: CanvasImageSource = el;
+      let drawSource: CanvasImageSource;
       let mediaW = 0;
       let mediaH = 0;
       if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
         if (el.readyState < 2 || el.videoWidth === 0) continue;
+        drawSource = el;
         mediaW = el.videoWidth;
         mediaH = el.videoHeight;
       } else if (typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement) {
@@ -1345,6 +1615,11 @@ export class PlaybackEngine {
   public dispose(): void {
     this.stopClock();
     this.stopAll();
+    this.micVisualizerFrame = null;
+    this.videoProgress.clear();
+    this.reloadingLayerIds.clear();
+    this.layerSeekSeq.clear();
+    this.audioAnalyser.dispose();
     this.imageCache.clear();
     this.filterCache.clear();
     this.listeners.clear();

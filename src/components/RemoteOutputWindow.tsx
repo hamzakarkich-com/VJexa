@@ -20,6 +20,7 @@ import {
   getDirectMediaLayerId,
   isStaticScene,
 } from '../lib/imageOutput';
+import { drawAudioVisualizer } from '../lib/visualizerRenderer';
 
 type VideoWithRVFC = HTMLVideoElement & {
   requestVideoFrameCallback?: (cb: () => void) => number;
@@ -105,6 +106,8 @@ export function RemoteOutputWindow() {
           el.pause();
           el.removeAttribute('src');
           el.load();
+        } else if (el instanceof HTMLImageElement) {
+          el.removeAttribute('src');
         }
         el.remove();
       }
@@ -156,7 +159,7 @@ export function RemoteOutputWindow() {
       // transferred over JSON IPC / BroadcastChannel, and reopening getUserMedia in a second
       // window causes duplicate captures or exclusive-lock failures on Windows capture devices.
       for (const l of snapshot.layers || []) {
-        if (l.mediaType === 'text' || l.mediaType === 'camera') continue;
+        if (l.mediaType === 'text' || l.mediaType === 'camera' || l.mediaType === 'audio') continue;
         let el = elementsRef.current.get(l.id);
         if (!el) {
           const controller = new AbortController();
@@ -208,6 +211,13 @@ export function RemoteOutputWindow() {
             v.addEventListener('loadeddata', resumeIfNeeded, { once: true, signal: controller.signal });
             v.addEventListener('canplay', resumeIfNeeded, { signal: controller.signal });
             v.addEventListener('seeked', () => scheduleRenderRef.current(), { signal: controller.signal });
+            v.addEventListener(
+              'error',
+              () => {
+                if (!directMediaIdRef.current) scheduleRenderRef.current();
+              },
+              { signal: controller.signal }
+            );
             v.src = l.sourceUrl;
             hostRef.current?.appendChild(v);
             el = v;
@@ -232,6 +242,16 @@ export function RemoteOutputWindow() {
               },
               { signal: controller.signal }
             );
+            img.addEventListener(
+              'error',
+              () => {
+                imageCacheRef.current?.invalidate(l.id);
+                if (!directMediaIdRef.current) {
+                  scheduleRenderRef.current();
+                }
+              },
+              { signal: controller.signal }
+            );
             img.src = l.sourceUrl;
             hostRef.current?.appendChild(img);
             el = img;
@@ -242,10 +262,22 @@ export function RemoteOutputWindow() {
             imageCacheRef.current?.invalidate(l.id);
             if (isCrossOriginHttpUrl(l.sourceUrl)) {
               el.crossOrigin = 'anonymous';
+            } else {
+              el.removeAttribute('crossorigin');
             }
             el.src = l.sourceUrl;
           }
         } else if (el instanceof HTMLVideoElement) {
+          if (el.getAttribute('src') !== l.sourceUrl) {
+            if (isCrossOriginHttpUrl(l.sourceUrl)) {
+              el.crossOrigin = 'anonymous';
+            } else {
+              el.removeAttribute('crossorigin');
+            }
+            el.src = l.sourceUrl;
+            lastSeekSeqRef.current.set(l.id, l.seekSeq ?? 0);
+            lastDriftSeekAtRef.current.delete(l.id);
+          }
           el.loop = l.loop;
           const nextSpeed = normalizeSpeed(l.speed);
           if (Math.abs(el.playbackRate - nextSpeed) > 0.001) {
@@ -444,6 +476,21 @@ export function RemoteOutputWindow() {
               ctx.globalCompositeOperation = blendModeToCompositeOp(l.blendMode);
               ctx.globalAlpha = clamp(alpha, 0, 1);
               drawTextOverlay(ctx, cw, ch, l.textConfig);
+              ctx.restore();
+              continue;
+            }
+
+            if (l.mediaType === 'audio') {
+              ctx.save();
+              const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
+              if (needsWipeClip) {
+                ctx.beginPath();
+                ctx.rect(0, 0, cw * rawFade, ch);
+                ctx.clip();
+              }
+              ctx.globalCompositeOperation = blendModeToCompositeOp(l.blendMode);
+              ctx.globalAlpha = clamp(alpha, 0, 1);
+              drawAudioVisualizer(ctx, cw, ch, l.visualizerConfig, snap.visualizerFrames?.[l.id]);
               ctx.restore();
               continue;
             }

@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Sliders, Trash2, Type, Video } from 'lucide-react';
-import type { TextLayerConfig } from '../types';
-import { DEFAULT_TEXT_CONFIG, normalizeTextConfig } from '../lib/media';
+import { Activity, Sliders, Trash2, Type, Video } from 'lucide-react';
+import type { TextLayerConfig, VisualizerConfig, VisualizerMode, VisualizerSource } from '../types';
+import {
+  DEFAULT_TEXT_CONFIG,
+  DEFAULT_VISUALIZER_CONFIG,
+  normalizeTextConfig,
+  normalizeVisualizerConfig,
+} from '../lib/media';
 import {
   MIDI_TARGETS,
   type MidiActionTarget,
@@ -220,10 +225,15 @@ export function TextLayerDialog({
 
 interface CameraLayerDialogProps {
   onAddCamera: (name: string, stream: MediaStream) => void;
+  onRequestPermission?: () => Promise<boolean>;
   onClose: () => void;
 }
 
-export function CameraLayerDialog({ onAddCamera, onClose }: CameraLayerDialogProps) {
+export function CameraLayerDialog({
+  onAddCamera,
+  onRequestPermission,
+  onClose,
+}: CameraLayerDialogProps) {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -272,6 +282,17 @@ export function CameraLayerDialog({ onAddCamera, onClose }: CameraLayerDialogPro
     setStarting(true);
     setError(null);
     try {
+      if (onRequestPermission) {
+        const allowed = await onRequestPermission();
+        if (!allowed) {
+          if (mountedRef.current) {
+            setError(
+              'Camera access denied. Allow it when prompted, change it in Settings → Preferences, or check Windows Privacy Settings → Camera.'
+            );
+          }
+          return;
+        }
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: selectedId ? { deviceId: { exact: selectedId } } : true,
         audio: false,
@@ -532,6 +553,248 @@ export function MidiDialog({
               );
             })}
           </div>
+        </div>
+      </div>
+    </DialogFrame>
+  );
+}
+
+/* ============================================================================
+ * Real-Time Audio Visualizer Dialog
+ * ========================================================================== */
+
+interface VisualizerLayerDialogProps {
+  title?: string;
+  initialName?: string;
+  initialConfig?: Partial<VisualizerConfig>;
+  allowSourceSwitch?: boolean;
+  onConfirm: (name: string, config: VisualizerConfig) => void;
+  onClose: () => void;
+}
+
+const VISUALIZER_MODES: Array<{ value: VisualizerMode; label: string }> = [
+  { value: 'bars', label: 'Spectrum Bars' },
+  { value: 'mirror-bars', label: 'Mirror Bars' },
+  { value: 'waveform', label: 'Waveform' },
+  { value: 'circle', label: 'Radial Circle' },
+];
+
+export function VisualizerLayerDialog({
+  title = 'Add Audio Visualizer',
+  initialName = 'Live Audio Waves',
+  initialConfig,
+  allowSourceSwitch = false,
+  onConfirm,
+  onClose,
+}: VisualizerLayerDialogProps) {
+  const [name, setName] = useState(initialName);
+  const [cfg, setCfg] = useState<VisualizerConfig>(() =>
+    normalizeVisualizerConfig(initialConfig ?? { ...DEFAULT_VISUALIZER_CONFIG, source: 'mic' })
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const submit = () => {
+    const normalized = normalizeVisualizerConfig(cfg);
+    onConfirm(name.trim() || 'Audio Visualizer', normalized);
+    onClose();
+  };
+
+  return (
+    <DialogFrame
+      title={title}
+      titleId="visualizer-dialog-title"
+      widthClass="w-[460px]"
+      icon={<Activity className="h-4 w-4 text-vj-primary" />}
+      onClose={onClose}
+      footer={
+        <>
+          <span className="text-[11px] text-vj-text-muted">
+            {cfg.source === 'mic'
+              ? 'Uses live mic / line-in (never sent to speakers)'
+              : 'Synced directly to playing audio clip'}
+          </span>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={onClose} className="vj-btn vj-btn-secondary vj-btn-lg">
+              Cancel
+            </button>
+            <button type="button" onClick={submit} className="vj-btn vj-btn-primary vj-btn-lg">
+              {initialConfig ? 'Update' : 'Add Visualizer'}
+            </button>
+          </div>
+        </>
+      }
+    >
+      <div className="space-y-4 text-[12px]">
+        <div>
+          <label htmlFor="viz-layer-name" className="mb-1.5 block font-medium text-vj-text-secondary">
+            Layer name
+          </label>
+          <input
+            id="viz-layer-name"
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="vj-input vj-input-lg text-[13px]"
+          />
+        </div>
+
+        <div className={`grid grid-cols-1 gap-3 ${allowSourceSwitch ? 'sm:grid-cols-2' : ''}`}>
+          <div>
+            <label htmlFor="viz-layer-mode" className="mb-1.5 block font-medium text-vj-text-secondary">
+              Style
+            </label>
+            <select
+              id="viz-layer-mode"
+              value={cfg.mode}
+              onChange={(e) =>
+                setCfg((prev) => ({ ...prev, mode: e.target.value as VisualizerMode }))
+              }
+              className="vj-select vj-select-lg"
+            >
+              {VISUALIZER_MODES.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          {allowSourceSwitch && (
+            <div>
+              <label htmlFor="viz-layer-source" className="mb-1.5 block font-medium text-vj-text-secondary">
+                Input source
+              </label>
+              <select
+                id="viz-layer-source"
+                value={cfg.source}
+                onChange={(e) =>
+                  setCfg((prev) => ({ ...prev, source: e.target.value as VisualizerSource }))
+                }
+                className="vj-select vj-select-lg"
+              >
+                <option value="mic">Microphone / Line-In</option>
+                <option value="clip">Music Clip</option>
+              </select>
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label className="flex h-9 items-center justify-between gap-2 rounded-md border border-vj-border bg-vj-canvas px-3 text-vj-text-secondary cursor-pointer hover:border-vj-border-strong">
+            <span>Primary color</span>
+            <span className="flex items-center gap-2">
+              <span className="font-mono text-[11px] uppercase tabular-nums text-vj-text-muted">
+                {cfg.primaryColor}
+              </span>
+              <input
+                type="color"
+                value={cfg.primaryColor}
+                onChange={(e) => setCfg((prev) => ({ ...prev, primaryColor: e.target.value }))}
+                className="vj-color-input"
+              />
+            </span>
+          </label>
+          <label className="flex h-9 items-center justify-between gap-2 rounded-md border border-vj-border bg-vj-canvas px-3 text-vj-text-secondary cursor-pointer hover:border-vj-border-strong">
+            <span>Secondary color</span>
+            <span className="flex items-center gap-2">
+              <span className="font-mono text-[11px] uppercase tabular-nums text-vj-text-muted">
+                {cfg.secondaryColor}
+              </span>
+              <input
+                type="color"
+                value={cfg.secondaryColor}
+                onChange={(e) => setCfg((prev) => ({ ...prev, secondaryColor: e.target.value }))}
+                className="vj-color-input"
+              />
+            </span>
+          </label>
+        </div>
+
+        <div className="space-y-3 rounded-lg border border-vj-border bg-vj-canvas p-3.5">
+          <div>
+            <div className="mb-1 flex items-center justify-between">
+              <label htmlFor="viz-sensitivity" className="text-vj-text-secondary">
+                Sensitivity
+              </label>
+              <span className="font-mono text-[11px] tabular-nums text-vj-text">
+                {cfg.sensitivity.toFixed(2)}×
+              </span>
+            </div>
+            <input
+              id="viz-sensitivity"
+              type="range"
+              min={0.2}
+              max={3.0}
+              step={0.05}
+              value={cfg.sensitivity}
+              onChange={(e) =>
+                setCfg((prev) => ({ ...prev, sensitivity: Number(e.target.value) }))
+              }
+              className="vj-slider"
+            />
+          </div>
+
+          <div>
+            <div className="mb-1 flex items-center justify-between">
+              <label htmlFor="viz-smoothing" className="text-vj-text-secondary">
+                Smoothing
+              </label>
+              <span className="font-mono text-[11px] tabular-nums text-vj-text">
+                {Math.round(cfg.smoothing * 100)}%
+              </span>
+            </div>
+            <input
+              id="viz-smoothing"
+              type="range"
+              min={0.1}
+              max={0.95}
+              step={0.01}
+              value={cfg.smoothing}
+              onChange={(e) =>
+                setCfg((prev) => ({ ...prev, smoothing: Number(e.target.value) }))
+              }
+              className="vj-slider"
+            />
+          </div>
+
+          <div>
+            <div className="mb-1 flex items-center justify-between">
+              <label htmlFor="viz-thickness" className="text-vj-text-secondary">
+                Thickness
+              </label>
+              <span className="font-mono text-[11px] tabular-nums text-vj-text">
+                {cfg.thickness} px
+              </span>
+            </div>
+            <input
+              id="viz-thickness"
+              type="range"
+              min={1}
+              max={8}
+              step={1}
+              value={cfg.thickness}
+              onChange={(e) =>
+                setCfg((prev) => ({ ...prev, thickness: Number(e.target.value) }))
+              }
+              className="vj-slider"
+            />
+          </div>
+
+          <label className="flex items-center gap-2.5 pt-1 text-vj-text cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={cfg.glow}
+              onChange={(e) => setCfg((prev) => ({ ...prev, glow: e.target.checked }))}
+              className="vj-check shrink-0"
+            />
+            <span>Enable neon glow effect</span>
+          </label>
         </div>
       </div>
     </DialogFrame>
