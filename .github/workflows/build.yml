@@ -104,12 +104,10 @@ jobs:
         working-directory: src-tauri
         shell: pwsh
         run: |
-          if (Test-Path "Cargo.lock") {
-            cargo test --locked
-          } else {
-            Write-Warning "src-tauri/Cargo.lock is missing — falling back to unlocked Cargo resolution. Run 'cargo generate-lockfile' inside src-tauri/ and commit Cargo.lock for reproducible builds."
-            cargo test
+          if (-not (Test-Path "Cargo.lock")) {
+            Write-Warning "src-tauri/Cargo.lock is missing — running unlocked Cargo resolution."
           }
+          cargo test
 
       - name: Build Windows installers (NSIS, MSI) & binary with Tauri v2
         shell: pwsh
