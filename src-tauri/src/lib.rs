@@ -555,6 +555,48 @@ fn find_primary_monitor_index(
     })
 }
 
+#[cfg(windows)]
+fn apply_output_topmost_noactivate(
+    win: &tauri::WebviewWindow,
+    always_on_top: bool,
+    pos: Option<(i32, i32, u32, u32)>,
+) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW,
+    };
+
+    if let Ok(raw_hwnd) = win.hwnd() {
+        let hwnd = HWND(raw_hwnd.0 as usize as *mut std::ffi::c_void);
+        let insert_after = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let (x, y, w, h, flags) = if let Some((px, py, pw, ph)) = pos {
+            (
+                px,
+                py,
+                pw.max(320) as i32,
+                ph.max(180) as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        } else {
+            (
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+        };
+        unsafe {
+            let _ = SetWindowPos(hwnd, insert_after, x, y, w, h, flags);
+        }
+    }
+}
+
 #[tauri::command]
 async fn open_output_window(
     app: AppHandle,
@@ -562,7 +604,9 @@ async fn open_output_window(
     width: u32,
     height: u32,
     fullscreen: bool,
+    always_on_top: Option<bool>,
 ) -> Result<(), String> {
+    let topmost = always_on_top.unwrap_or(true);
     let monitors = app
         .available_monitors()
         .map_err(|e| format!("Could not read monitors: {}", e))?;
@@ -579,22 +623,26 @@ async fn open_output_window(
     if let Some(existing) = app.get_webview_window("output") {
         let _ = existing.unminimize();
         let _ = existing.set_fullscreen(false);
-        if let Some(mon) = target {
+        let target_rect = if let Some(mon) = target {
             let pos = mon.position();
             let size = mon.size();
             let _ = existing.set_position(PhysicalPosition::new(pos.x, pos.y));
             let _ = existing.set_size(PhysicalSize::new(size.width, size.height));
+            Some((pos.x, pos.y, size.width, size.height))
         } else {
             let _ = existing.set_size(PhysicalSize::new(width.max(320), height.max(180)));
-        }
+            None
+        };
         existing
             .show()
             .map_err(|e| format!("Failed to show output window: {}", e))?;
-        let _ = existing.set_focus();
         if fullscreen {
             let _ = existing.set_fullscreen(true);
         }
-        let _ = existing.set_always_on_top(true);
+        // Re-assert always-on-top AFTER fullscreen & show without stealing focus from Screen 1.
+        let _ = existing.set_always_on_top(topmost);
+        #[cfg(windows)]
+        apply_output_topmost_noactivate(&existing, topmost, target_rect);
         return Ok(());
     }
 
@@ -611,7 +659,7 @@ async fn open_output_window(
     .title("VJexa Output")
     .background_color(Color(0, 0, 0, 255))
     .decorations(false)
-    .always_on_top(true)
+    .always_on_top(topmost)
     .skip_taskbar(true)
     .resizable(true)
     .visible(false);
@@ -633,11 +681,13 @@ async fn open_output_window(
         let _ = win.set_size(PhysicalSize::new(size.width, size.height));
         win.show()
             .map_err(|e| format!("Failed to show output window: {}", e))?;
-        let _ = win.set_focus();
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
-        let _ = win.set_always_on_top(true);
+        // Re-assert always-on-top AFTER fullscreen & show without stealing focus from Screen 1.
+        let _ = win.set_always_on_top(topmost);
+        #[cfg(windows)]
+        apply_output_topmost_noactivate(&win, topmost, Some((pos.x, pos.y, size.width, size.height)));
         win
     } else {
         let win = builder
@@ -646,11 +696,12 @@ async fn open_output_window(
             .map_err(|e| format!("Failed to create output window: {}", e))?;
         win.show()
             .map_err(|e| format!("Failed to show output window: {}", e))?;
-        let _ = win.set_focus();
         if fullscreen {
             let _ = win.set_fullscreen(true);
         }
-        let _ = win.set_always_on_top(true);
+        let _ = win.set_always_on_top(topmost);
+        #[cfg(windows)]
+        apply_output_topmost_noactivate(&win, topmost, None);
         win
     };
 
@@ -821,6 +872,9 @@ async fn probe_media(app: AppHandle, file_path: String) -> Result<NativeProbeRes
 fn run_ffmpeg_thumbnail(ffmpeg_program: &str, safe_file_arg: &str, seek_sec: &str) -> Result<Vec<u8>, String> {
     let output = hidden_command(ffmpeg_program)
         .args([
+            "-nostdin",
+            "-threads",
+            "1",
             "-v",
             "error",
             "-ss",
@@ -1160,7 +1214,9 @@ fn native_renderer_open_output(
     width: Option<u32>,
     height: Option<u32>,
     fullscreen: Option<bool>,
+    always_on_top: Option<bool>,
 ) -> Result<native_engine::d3d11_backend::NativeRendererStatus, String> {
+    let _ = fullscreen;
     let monitors = app
         .available_monitors()
         .map_err(|e| format!("Could not read monitors: {}", e))?;
@@ -1178,7 +1234,7 @@ fn native_renderer_open_output(
     } else {
         (0, 0, width.unwrap_or(1920).max(320), height.unwrap_or(1080).max(180))
     };
-    state.open_native_output(x, y, w, h, fullscreen.unwrap_or(true))
+    state.open_native_output(x, y, w, h, always_on_top.unwrap_or(true))
 }
 
 #[tauri::command]

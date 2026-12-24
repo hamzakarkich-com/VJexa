@@ -599,3 +599,41 @@
     flex-shrink: 0;
   }
 }
+
+/* Low-end PC performance mode overrides: eliminate expensive backdrop blur,
+   heavy box-shadows, and continuous/decorative animations while keeping layout
+   and focus rings sharp. */
+.vj-perf-low .vj-dialog-backdrop {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background-color: rgba(0, 0, 0, 0.9);
+}
+
+.vj-perf-low .vj-dialog-surface,
+.vj-perf-low .vj-menu-surface {
+  box-shadow: none;
+}
+
+.vj-perf-low .vj-panel-in {
+  animation: none;
+}
+
+.vj-perf-low .animate-spin,
+.vj-perf-low .animate-pulse {
+  animation: none;
+}
+
+.vj-perf-low [class*='backdrop-blur'] {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.vj-perf-low [class*='shadow-'] {
+  box-shadow: none;
+}
+
+.vj-perf-low .group-hover\:scale-105,
+.vj-perf-low .hover\:scale-105 {
+  transform: none;
+}
+

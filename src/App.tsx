@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   Activity,
   Archive,
@@ -16,7 +16,6 @@ import {
   Image as ImageIcon,
   Layers,
   LayoutGrid,
-  Link2,
   Monitor,
   MonitorOff,
   Music,
@@ -74,7 +73,6 @@ import {
   ACCEPT_MEDIA_ATTR,
   APP_VERSION,
   BLEND_MODES,
-  COLOR_TAGS,
   DEFAULT_LAYER_EFFECTS,
   PROJECT_TEMPLATES,
   TRANSITION_TYPES,
@@ -156,8 +154,10 @@ import {
   type D3d11SyncCache,
 } from './lib/d3d11Sync';
 import { hasVisibleAudioLayer, hasVisibleImageLayer } from './lib/imageOutput';
+import { resolvePerformanceProfile } from './lib/performance';
 import { PlaybackEngine } from './engine/PlaybackEngine';
 import { SceneCanvas } from './components/SceneCanvas';
+import { DeckClipCard, MediaLibraryRow } from './components/StudioListItems';
 import { RemoteOutputWindow } from './components/RemoteOutputWindow';
 import { SettingsDialog } from './components/SettingsDialog';
 import { ContextMenu } from './components/ContextMenu';
@@ -724,6 +724,7 @@ function VJexaStudio() {
     engine.setHostContainer(hiddenHostRef.current);
     engine.setErrorHandler((msg) => showStatus(msg, 7000));
     engine.setOutputConfig(settings.width, settings.height, settings.fitMode);
+    engine.setPerformanceMode(settings.performanceMode ?? 'auto');
     engine.setMaxLayers(settings.maxLayers);
     engine.setFadeMs(fadeMs);
     engine.setParallel(parallel);
@@ -828,7 +829,8 @@ function VJexaStudio() {
               settingsRef.current.selectedMonitorId,
               settingsRef.current.width,
               settingsRef.current.height,
-              true
+              true,
+              settingsRef.current.outputAlwaysOnTop !== false
             );
             if (opened) {
               nativeOutputActiveRef.current = true;
@@ -894,7 +896,13 @@ function VJexaStudio() {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
           d3d11OutputActiveRef.current = false;
           setD3d11OutputActive(false);
-          const opened = await nativeOpenOutputWindow(targetMonitorId, outW, outH, true);
+          const opened = await nativeOpenOutputWindow(
+            targetMonitorId,
+            outW,
+            outH,
+            true,
+            settingsRef.current.outputAlwaysOnTop !== false
+          );
           if (opened) {
             nativeOutputActiveRef.current = true;
             outputOpenRef.current = true;
@@ -1081,6 +1089,7 @@ function VJexaStudio() {
           setSettings(finalPrefs);
           setFadeMs(finalPrefs.defaultTransitionMs);
           engine.setOutputConfig(finalPrefs.width, finalPrefs.height, finalPrefs.fitMode);
+          engine.setPerformanceMode(finalPrefs.performanceMode ?? 'auto');
           engine.setMaxLayers(finalPrefs.maxLayers);
           engine.setFadeMs(finalPrefs.defaultTransitionMs);
           saveLocalPreferences(finalPrefs);
@@ -1861,6 +1870,7 @@ function VJexaStudio() {
       setMasterMute(data.masterMute);
 
       engine.setOutputConfig(data.settings.width, data.settings.height, data.settings.fitMode);
+      engine.setPerformanceMode(data.settings.performanceMode ?? 'auto');
       engine.setMaxLayers(data.settings.maxLayers);
       engine.setFadeMs(nextFade);
       engine.setParallel(data.parallel);
@@ -2225,7 +2235,13 @@ function VJexaStudio() {
           : 'image layers use WebView2 Output for crisp zero-lag display';
       } else if (settings.outputEngine === 'd3d11') {
         try {
-          await nativeRendererOpenOutput(targetMonitorId, settings.width, settings.height, true);
+          await nativeRendererOpenOutput(
+            targetMonitorId,
+            settings.width,
+            settings.height,
+            true,
+            settings.outputAlwaysOnTop !== false
+          );
           await new Promise((resolve) => window.setTimeout(resolve, 140));
           const rStatus = await nativeGetRendererStatus();
           if (rStatus?.d3d11Compiled && rStatus.deviceCreated && rStatus.swapchainActive && !rStatus.lastError) {
@@ -2263,7 +2279,8 @@ function VJexaStudio() {
           targetMonitorId,
           settings.width,
           settings.height,
-          true
+          true,
+          settings.outputAlwaysOnTop !== false
         );
         if (opened) {
           d3d11OutputActiveRef.current = false;
@@ -2406,6 +2423,7 @@ function VJexaStudio() {
       setSettings(next);
       setFadeMs(next.defaultTransitionMs);
       engine.setOutputConfig(next.width, next.height, next.fitMode);
+      engine.setPerformanceMode(next.performanceMode ?? 'auto');
       engine.setMaxLayers(next.maxLayers);
       engine.setFadeMs(next.defaultTransitionMs);
       saveLocalPreferences(next);
@@ -2854,12 +2872,69 @@ function VJexaStudio() {
     return map;
   }, [media, decks]);
 
+  const perfProfile = useMemo(
+    () => resolvePerformanceProfile(settings.performanceMode),
+    [settings.performanceMode]
+  );
+
+  const previewFpsCap =
+    outputOpen && settings.ecoPreviewWhileOutputOpen !== false
+      ? 15
+      : perfProfile.previewFpsCap;
+
+  const draggedClipIdRef = useRef<string | null>(null);
+  draggedClipIdRef.current = draggedClipId;
+
+  const handleSelectAndTriggerClip = useCallback(
+    (clip: Clip) => {
+      setSelectedClipId(clip.id);
+      triggerClip(clip);
+    },
+    [triggerClip]
+  );
+
+  const handleContextMenuClip = useCallback(
+    (e: MouseEvent, clip: Clip, deckId: string) => {
+      e.preventDefault();
+      setSelectedClipId(clip.id);
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        clip,
+        deckId,
+      });
+    },
+    []
+  );
+
+  const handleDragStartClip = useCallback((clipId: string) => {
+    draggedClipIdRef.current = clipId;
+    setDraggedClipId(clipId);
+  }, []);
+
+  const handleDragEndClip = useCallback(() => {
+    draggedClipIdRef.current = null;
+    setDraggedClipId(null);
+  }, []);
+
+  const handleDropOnClip = useCallback(
+    (targetClipId: string) => {
+      const sourceId = draggedClipIdRef.current;
+      if (sourceId && sourceId !== targetClipId) {
+        reorderClipInDeck(sourceId, targetClipId);
+        draggedClipIdRef.current = null;
+        setDraggedClipId(null);
+      }
+    },
+    [reorderClipInDeck]
+  );
+
   const seekDisplayMs = seekDraftMs ?? selectedLayer?.positionMs ?? 0;
   const seekMaxMs = selectedLayer?.durationMs ?? 0;
 
   return (
     <div
-      className="flex h-screen w-screen flex-col bg-vj-canvas text-vj-text overflow-hidden select-none"
+      className={`flex h-screen w-screen flex-col bg-vj-canvas text-vj-text overflow-hidden select-none${perfProfile.disableHeavyCss ? ' vj-perf-low' : ''}`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault();
@@ -3315,64 +3390,12 @@ function VJexaStudio() {
                 </div>
                 <div className="space-y-1">
                 {filteredMedia.map((asset) => (
-                  <div
+                  <MediaLibraryRow
                     key={asset.id}
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData('application/x-vjexa-asset', asset.id);
-                    }}
-                    className="group flex items-center gap-2.5 rounded-md p-1.5 transition-colors hover:bg-vj-surface-elevated"
-                  >
-                    <div className="flex h-[36px] w-[56px] shrink-0 items-center justify-center overflow-hidden rounded border border-vj-border/60 bg-vj-canvas">
-                      {asset.thumbnail ? (
-                        <img
-                          src={asset.thumbnail}
-                          alt={asset.name}
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-cover"
-                        />
-                      ) : asset.mediaType === 'image' ? (
-                        <ImageIcon className="h-4 w-4 text-vj-text-faint" />
-                      ) : asset.mediaType === 'audio' ? (
-                        <Music className="h-4 w-4 text-vj-primary" />
-                      ) : (
-                        <Film className="h-4 w-4 text-vj-text-faint" />
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[12px] font-medium text-vj-text">
-                        {asset.name}
-                      </div>
-                      <div className="truncate font-mono text-[11px] tabular-nums text-vj-text-muted">
-                        <span className="capitalize">{asset.mediaType}</span>
-                        <span className="mx-1 text-vj-border-strong" aria-hidden="true">·</span>
-                        <span className={!asset.available ? 'text-vj-danger-text' : ''}>
-                          {asset.available ? asset.duration || asset.extension.slice(1) : 'Missing'}
-                        </span>
-                      </div>
-                    </div>
-                    {!asset.available ? (
-                      <button
-                        type="button"
-                        title="Relink missing file"
-                        aria-label={`Relink ${asset.name}`}
-                        onClick={() => promptRelink(asset.path)}
-                        className="shrink-0 rounded p-1 text-vj-secondary transition-colors hover:bg-vj-secondary-soft cursor-pointer"
-                      >
-                        <Link2 className="h-3.5 w-3.5" />
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        title="Add to active deck"
-                        aria-label={`Add ${asset.name} to active deck`}
-                        onClick={() => addAssetToDeck(asset)}
-                        className="vj-icon-btn vj-icon-btn-sm opacity-50 transition-opacity group-hover:opacity-100 hover:bg-vj-primary-soft hover:text-vj-primary"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
+                    asset={asset}
+                    onAddToDeck={addAssetToDeck}
+                    onPromptRelink={promptRelink}
+                  />
                 ))}
                 </div>
               </div>
@@ -3530,149 +3553,27 @@ function VJexaStudio() {
                   const clipThumb = clip.thumbnail || thumbnailByPath.get(clip.path);
 
                   return (
-                    <div
+                    <DeckClipCard
                       key={clip.id}
-                      role="button"
-                      tabIndex={0}
-                      draggable
-                      aria-label={`${clip.name}, ${clip.mediaType}, ${stateText}`}
-                      onDragStart={() => setDraggedClipId(clip.id)}
-                      onDragEnd={() => setDraggedClipId(null)}
-                      onDragOver={(e) => {
-                        if (draggedClipId && draggedClipId !== clip.id) {
-                          e.preventDefault();
-                        }
-                      }}
-                      onDrop={(e) => {
-                        if (draggedClipId && draggedClipId !== clip.id) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          reorderClipInDeck(draggedClipId, clip.id);
-                          setDraggedClipId(null);
-                        }
-                      }}
-                      onClick={() => {
-                        setSelectedClipId(clip.id);
-                        triggerClip(clip);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelectedClipId(clip.id);
-                          triggerClip(clip);
-                        }
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setSelectedClipId(clip.id);
-                        setContextMenu({
-                          x: e.clientX,
-                          y: e.clientY,
-                          clip,
-                          deckId: activeDeck.id,
-                        });
-                      }}
-                      className={`group flex cursor-pointer flex-col overflow-hidden rounded-md border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-vj-primary ${
-                        activeLayer
-                          ? 'border-vj-primary bg-vj-primary-soft'
-                          : isSelected
-                          ? 'border-vj-secondary bg-vj-secondary-soft/70'
-                          : isMissing
-                          ? 'border-vj-danger-border bg-vj-danger-soft/60 hover:border-vj-danger'
-                          : 'border-vj-border bg-vj-surface hover:border-vj-border-strong hover:bg-vj-surface-elevated'
-                      }`}
-                    >
-                      <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-black">
-                        {clipThumb ? (
-                          <img
-                            src={clipThumb}
-                            alt={clip.name}
-                            draggable={false}
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
-                          />
-                        ) : clip.mediaType === 'image' ? (
-                          <ImageIcon className="h-6 w-6 text-vj-text-faint" />
-                        ) : clip.mediaType === 'audio' ? (
-                          <div className="flex flex-col items-center gap-1.5 text-vj-primary">
-                            <Music className="h-7 w-7" />
-                            <span className="font-mono text-[10px] uppercase tracking-wider text-vj-text-muted">
-                              Audio
-                            </span>
-                          </div>
-                        ) : (
-                          <Film className="h-6 w-6 text-vj-text-faint" />
-                        )}
-                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-black/80 to-transparent" />
-                        {idx < 9 && (
-                          <span className="absolute left-1.5 top-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-vj-text">
-                            {idx + 1}
-                          </span>
-                        )}
-                        {clip.fav && (
-                          <Star className="absolute right-1.5 top-1.5 h-3.5 w-3.5 fill-vj-secondary text-vj-secondary" />
-                        )}
-                        {clip.colorTag && clip.colorTag !== 'none' && (
-                          <span
-                            aria-hidden="true"
-                            style={{
-                              backgroundColor:
-                                COLOR_TAGS.find((t) => t.value === clip.colorTag)?.swatch || 'transparent',
-                            }}
-                            className="absolute bottom-1.5 left-1.5 h-2.5 w-2.5 rounded-full border border-black/60 shadow"
-                          />
-                        )}
-                        {isMissing && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              promptRelink(clip.path);
-                            }}
-                            title="Relink missing file"
-                            className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded bg-vj-secondary px-1.5 py-0.5 text-[10px] font-semibold text-vj-on-secondary transition-colors hover:bg-vj-secondary-hover cursor-pointer"
-                          >
-                            <Link2 className="h-3 w-3" />
-                            Relink
-                          </button>
-                        )}
-                      </div>
-                      <div className={settings.gridSize === 'compact' ? 'p-2' : 'p-2.5'}>
-                        <div className="truncate text-[12px] font-medium text-vj-text">
-                          {clip.name}
-                        </div>
-                        <div className="mt-0.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
-                          <span className="min-w-0 truncate text-vj-text-muted">
-                            {settings.gridSize === 'compact' ? (
-                              clip.duration || <span className="capitalize">{clip.mediaType}</span>
-                            ) : (
-                              <>
-                                <span className="capitalize">{clip.mediaType}</span>
-                                {clip.duration && (
-                                  <>
-                                    <span className="mx-1 text-vj-border-strong" aria-hidden="true">·</span>
-                                    {clip.duration}
-                                  </>
-                                )}
-                              </>
-                            )}
-                          </span>
-                          <span
-                            className={`shrink-0 ${
-                              isMissing
-                                ? 'text-vj-danger-text'
-                                : activeLayer
-                                ? activeLayer.playing || clip.mediaType === 'image'
-                                  ? 'text-vj-primary-text'
-                                  : 'text-vj-secondary-text'
-                                : 'text-vj-text-faint'
-                            }`}
-                          >
-                            {stateText}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
+                      clip={clip}
+                      deckId={activeDeck.id}
+                      index={idx}
+                      clipThumb={clipThumb}
+                      gridSize={settings.gridSize}
+                      isMissing={isMissing}
+                      isSelected={isSelected}
+                      isActive={Boolean(activeLayer)}
+                      isPlayingOrImage={Boolean(
+                        activeLayer && (activeLayer.playing || clip.mediaType === 'image')
+                      )}
+                      stateText={stateText}
+                      onSelectAndTrigger={handleSelectAndTriggerClip}
+                      onContextMenuClip={handleContextMenuClip}
+                      onPromptRelink={promptRelink}
+                      onDragStartClip={handleDragStartClip}
+                      onDragEndClip={handleDragEndClip}
+                      onDropOnClip={handleDropOnClip}
+                    />
                   );
                 })}
               </div>
@@ -3816,6 +3717,9 @@ function VJexaStudio() {
                 width={Math.min(1280, settings.width)}
                 height={Math.min(720, settings.height)}
                 fitMode={settings.fitMode}
+                previewFpsCap={previewFpsCap}
+                maxWidth={perfProfile.maxOutputCanvasWidth}
+                maxHeight={perfProfile.maxOutputCanvasHeight}
                 className="h-full w-full"
               />
               {blackout && (
@@ -4100,6 +4004,8 @@ function VJexaStudio() {
                           <img
                             src={thumbnailByPath.get(l.path)}
                             alt={l.name}
+                            loading="lazy"
+                            decoding="async"
                             draggable={false}
                             referrerPolicy="no-referrer"
                             className="h-full w-full object-cover"

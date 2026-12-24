@@ -256,7 +256,8 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsIconic, IsWindow,
         PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, HWND_NOTOPMOST,
-        HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WNDCLASSW,
+        HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_SHOWNOACTIVATE, WNDCLASSW,
         WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
@@ -390,7 +391,7 @@ mod win_impl {
         .map_err(|e| format!("CreateWindowExW failed: {}", e))?;
 
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         Ok(hwnd)
     }
@@ -1130,6 +1131,7 @@ mod win_impl {
             let mut params = LayerRenderParams::default();
             let mut recovery = DeviceLossRecovery::new(3);
             let mut dirty = false;
+            let mut always_on_top_state = true;
             let mut clock = PresentationClock::default();
             let mut compute_mode = crate::native_engine::ComputeMode::Auto;
             let mut last_clock_tick = Instant::now();
@@ -1146,6 +1148,7 @@ mod win_impl {
                             height,
                             always_on_top,
                         } => {
+                            always_on_top_state = always_on_top;
                             if pipeline.is_none() {
                                 match D3d11Pipeline::new(compute_mode) {
                                     Ok(p) => {
@@ -1247,9 +1250,14 @@ mod win_impl {
                         } => {
                             if let Some(h) = hwnd {
                                 unsafe {
+                                    let insert_after = if always_on_top_state {
+                                        HWND_TOPMOST
+                                    } else {
+                                        HWND_NOTOPMOST
+                                    };
                                     let _ = SetWindowPos(
                                         h,
-                                        None,
+                                        insert_after,
                                         x,
                                         y,
                                         width.max(320) as i32,
@@ -1605,6 +1613,22 @@ mod win_impl {
                                                                         new_p.nv12_srv_supported;
                                                                     s.last_error = None;
                                                                 }
+                                                                unsafe {
+                                                                    let insert_after = if always_on_top_state {
+                                                                        HWND_TOPMOST
+                                                                    } else {
+                                                                        HWND_NOTOPMOST
+                                                                    };
+                                                                    let _ = SetWindowPos(
+                                                                        h,
+                                                                        insert_after,
+                                                                        0,
+                                                                        0,
+                                                                        0,
+                                                                        0,
+                                                                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                                                                    );
+                                                                }
                                                                 pipeline = Some(new_p);
                                                                 dirty = true;
                                                                 recovered = true;
@@ -1651,9 +1675,9 @@ mod win_impl {
                 } else {
                     let wait = match hwnd {
                         Some(h) if unsafe { IsIconic(h).as_bool() } => 32,
-                        Some(_) if !clock.is_playing() => 16,
+                        Some(_) if !clock.is_playing() => 32,
                         Some(_) => sleep_ms,
-                        None => 16,
+                        None => 32,
                     };
                     thread::sleep(Duration::from_millis(wait));
                 }

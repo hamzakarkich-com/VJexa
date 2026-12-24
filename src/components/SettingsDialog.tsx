@@ -21,6 +21,7 @@ import type {
   GridSize,
   OutputEngineMode,
   OutputSettings,
+  PerformanceMode,
   RemoteAnnouncement,
   ShortcutActionName,
   UpdatePreferences,
@@ -34,6 +35,7 @@ import {
   RESOLUTION_PRESETS,
   normalizePermissions,
 } from '../lib/media';
+import { resolvePerformanceProfile } from '../lib/performance';
 import {
   DEFAULT_SHORTCUTS,
   SHORTCUT_NAMES,
@@ -497,6 +499,25 @@ export function SettingsDialog({
                 : 'Uses the proven multi-layer WebView2 HTML5 canvas compositor supporting video, image, text, camera, transitions, and blend modes.'}
             </p>
           </div>
+
+          <label className="flex items-start gap-3 rounded-lg border border-vj-border bg-vj-canvas p-3.5 transition-colors hover:border-vj-border-strong cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draftSettings.outputAlwaysOnTop !== false}
+              onChange={(e) =>
+                setDraftSettings((s) => ({ ...s, outputAlwaysOnTop: e.target.checked }))
+              }
+              className="vj-check mt-0.5 shrink-0"
+            />
+            <div>
+              <div className="text-[12px] font-medium text-vj-text">
+                Output Always on Top
+              </div>
+              <div className="mt-0.5 text-[11px] text-vj-text-muted">
+                Keeps Screen 2 fullscreen output above the taskbar, notifications, and other windows without stealing keyboard focus from Screen 1.
+              </div>
+            </div>
+          </label>
         </div>
       )}
 
@@ -632,6 +653,34 @@ export function SettingsDialog({
                 </button>
               ))}
             </div>
+          </div>
+
+          <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5">
+            <label
+              htmlFor="settings-performance-mode"
+              className="mb-1.5 block text-[12px] font-medium text-vj-text-secondary"
+            >
+              Performance mode
+            </label>
+            <select
+              id="settings-performance-mode"
+              value={draftSettings.performanceMode ?? 'auto'}
+              onChange={(e) => {
+                const val = e.target.value;
+                const next: PerformanceMode =
+                  val === 'low-end' || val === 'high' ? val : 'auto';
+                setDraftSettings((s) => ({ ...s, performanceMode: next }));
+              }}
+              className="vj-select vj-select-lg"
+            >
+              <option value="auto">Auto (Recommended — detects hardware)</option>
+              <option value="low-end">Low-End PC (720p Canvas2D cap, 15 FPS preview, flat UI)</option>
+              <option value="high">High Quality (full resolution, crisp smoothing)</option>
+            </select>
+            <p className="mt-2 text-[11px] leading-relaxed text-vj-text-muted">
+              Active profile: <span className="font-medium text-vj-text">{resolvePerformanceProfile(draftSettings.performanceMode, { gpuClass: capabilities?.nativeRenderer?.gpuClass, gpuRenderer: capabilities?.nativeRenderer?.adapterName }).tier === 'low-end' ? 'Low-End Optimized' : 'High Quality'}</span>{' '}
+              — {resolvePerformanceProfile(draftSettings.performanceMode, { gpuClass: capabilities?.nativeRenderer?.gpuClass, gpuRenderer: capabilities?.nativeRenderer?.adapterName }).reason}.
+            </p>
           </div>
 
           <div className="space-y-2.5">

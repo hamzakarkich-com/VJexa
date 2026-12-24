@@ -215,10 +215,16 @@ export function computePreScaleDimensions(
 
 export type CachedImageSurface = CanvasImageSource & { width: number; height: number };
 
+export type ImageSmoothingQualityLevel = 'low' | 'medium' | 'high';
+
+const DEFAULT_MAX_ENTRIES = 12;
+const DEFAULT_MAX_MEMORY_BYTES = 64 * 1024 * 1024;
+
 interface CacheEntry {
   key: string;
   surface: CachedImageSurface;
   kind: 'bitmap' | 'canvas';
+  byteSize: number;
   pendingBitmap: boolean;
   disposed: boolean;
 }
@@ -227,9 +233,16 @@ export interface ImageCacheDeps {
   createCanvas?: (w: number, h: number) => HTMLCanvasElement | null;
   createBitmap?: (
     img: HTMLImageElement,
-    options: { resizeWidth: number; resizeHeight: number; resizeQuality: 'high' }
+    options: { resizeWidth: number; resizeHeight: number; resizeQuality: ImageSmoothingQualityLevel }
   ) => Promise<ImageBitmap>;
   onBitmapReady?: (layerId: string) => void;
+  maxEntries?: number;
+  maxMemoryBytes?: number;
+  smoothingQuality?: ImageSmoothingQualityLevel;
+}
+
+function estimateRgbaBytes(w: number, h: number): number {
+  return Math.max(0, Math.round(w)) * Math.max(0, Math.round(h)) * 4;
 }
 
 function defaultCreateCanvas(w: number, h: number): HTMLCanvasElement | null {
@@ -262,20 +275,25 @@ function disposeEntry(entry: CacheEntry): void {
 }
 
 /**
- * Bounded per-layer cache storing pre-scaled offscreen canvases or `ImageBitmap`
+ * Bounded LRU per-layer cache storing pre-scaled offscreen canvases or `ImageBitmap`
  * surfaces sized to the actual output dimensions, eliminating repeated 4K/8K
- * software downscaling on every Canvas2D composite frame.
+ * software downscaling on every Canvas2D composite frame while strictly capping RAM.
  *
  * Guarantees deterministic cleanup (`ImageBitmap.close()` / canvas zero-sizing)
- * whenever a layer's URL, output resolution, or fitMode changes, or on removal.
+ * whenever a layer's URL, output resolution, or fitMode changes, on LRU eviction,
+ * or on removal.
  */
 export class PreScaledImageCache {
   private entries = new Map<string, CacheEntry>();
   private generation = new Map<string, number>();
+  private totalBytes = 0;
+  private maxEntries: number;
+  private maxMemoryBytes: number;
+  private smoothingQuality: ImageSmoothingQualityLevel;
   private readonly createCanvas: (w: number, h: number) => HTMLCanvasElement | null;
   private readonly createBitmapFn?: (
     img: HTMLImageElement,
-    options: { resizeWidth: number; resizeHeight: number; resizeQuality: 'high' }
+    options: { resizeWidth: number; resizeHeight: number; resizeQuality: ImageSmoothingQualityLevel }
   ) => Promise<ImageBitmap>;
   private readonly onBitmapReady?: (layerId: string) => void;
 
@@ -287,15 +305,62 @@ export class PreScaledImageCache {
         ? (img, opts) => createImageBitmap(img, opts)
         : undefined);
     this.onBitmapReady = deps?.onBitmapReady;
+    this.maxEntries =
+      typeof deps?.maxEntries === 'number' && Number.isFinite(deps.maxEntries) && deps.maxEntries >= 1
+        ? Math.floor(deps.maxEntries)
+        : DEFAULT_MAX_ENTRIES;
+    this.maxMemoryBytes =
+      typeof deps?.maxMemoryBytes === 'number' && Number.isFinite(deps.maxMemoryBytes) && deps.maxMemoryBytes > 0
+        ? Math.floor(deps.maxMemoryBytes)
+        : DEFAULT_MAX_MEMORY_BYTES;
+    this.smoothingQuality = deps?.smoothingQuality ?? 'high';
   }
 
   public get size(): number {
     return this.entries.size;
   }
 
+  public get memoryBytes(): number {
+    return this.totalBytes;
+  }
+
+  public setOptions(opts: {
+    maxEntries?: number;
+    maxMemoryBytes?: number;
+    smoothingQuality?: ImageSmoothingQualityLevel;
+  }): void {
+    if (typeof opts.maxEntries === 'number' && Number.isFinite(opts.maxEntries) && opts.maxEntries >= 1) {
+      this.maxEntries = Math.floor(opts.maxEntries);
+    }
+    if (typeof opts.maxMemoryBytes === 'number' && Number.isFinite(opts.maxMemoryBytes) && opts.maxMemoryBytes > 0) {
+      this.maxMemoryBytes = Math.floor(opts.maxMemoryBytes);
+    }
+    if (opts.smoothingQuality) {
+      this.smoothingQuality = opts.smoothingQuality;
+    }
+    this.evictIfNeeded();
+  }
+
   public hasKey(layerId: string, key: string): boolean {
     const entry = this.entries.get(layerId);
     return Boolean(entry && entry.key === key && !entry.disposed);
+  }
+
+  private evictIfNeeded(protectedLayerId?: string): void {
+    while (this.entries.size > this.maxEntries || this.totalBytes > this.maxMemoryBytes) {
+      let victimId: string | null = null;
+      for (const id of this.entries.keys()) {
+        if (id !== protectedLayerId) {
+          victimId = id;
+          break;
+        }
+      }
+      if (victimId === null) {
+        // Only the protected entry remains; only evict if it alone violates a zero-size cap
+        break;
+      }
+      this.invalidate(victimId);
+    }
   }
 
   /**
@@ -327,6 +392,9 @@ export class PreScaledImageCache {
     const key = computeImageCacheKey(layerId, sourceUrl, targetW, targetH, fitMode);
     const existing = this.entries.get(layerId);
     if (existing && existing.key === key && !existing.disposed) {
+      // Promote to most-recently-used position in Map insertion order.
+      this.entries.delete(layerId);
+      this.entries.set(layerId, existing);
       return existing.surface;
     }
 
@@ -344,18 +412,22 @@ export class PreScaledImageCache {
     if (ctx) {
       ctx.imageSmoothingEnabled = true;
       if ('imageSmoothingQuality' in ctx) {
-        ctx.imageSmoothingQuality = 'high';
+        ctx.imageSmoothingQuality = this.smoothingQuality;
       }
       ctx.drawImage(img, 0, 0, scaled.w, scaled.h);
     }
+    const byteSize = estimateRgbaBytes(scaled.w, scaled.h);
     const entry: CacheEntry = {
       key,
       surface: canvas,
       kind: 'canvas',
+      byteSize,
       pendingBitmap: false,
       disposed: false,
     };
     this.entries.set(layerId, entry);
+    this.totalBytes += byteSize;
+    this.evictIfNeeded(layerId);
 
     // Optionally upgrade to a GPU-friendly resized ImageBitmap in the background.
     if (this.createBitmapFn && img.complete && img.naturalWidth > 0) {
@@ -363,7 +435,7 @@ export class PreScaledImageCache {
       this.createBitmapFn(img, {
         resizeWidth: scaled.w,
         resizeHeight: scaled.h,
-        resizeQuality: 'high',
+        resizeQuality: this.smoothingQuality,
       })
         .then((bitmap) => {
           const curGen = this.generation.get(layerId);
@@ -378,15 +450,20 @@ export class PreScaledImageCache {
             }
             return;
           }
+          const nextBytes = estimateRgbaBytes(bitmap.width || scaled.w, bitmap.height || scaled.h);
           const upgraded: CacheEntry = {
             key,
             surface: bitmap,
             kind: 'bitmap',
+            byteSize: nextBytes,
             pendingBitmap: false,
             disposed: false,
           };
+          this.totalBytes = Math.max(0, this.totalBytes - cur.byteSize) + nextBytes;
+          this.entries.delete(layerId);
           this.entries.set(layerId, upgraded);
           disposeEntry(cur);
+          this.evictIfNeeded(layerId);
           this.onBitmapReady?.(layerId);
         })
         .catch(() => {
@@ -405,6 +482,7 @@ export class PreScaledImageCache {
     const prev = this.entries.get(layerId);
     if (prev) {
       this.entries.delete(layerId);
+      this.totalBytes = Math.max(0, this.totalBytes - prev.byteSize);
       disposeEntry(prev);
     }
   }
@@ -421,6 +499,7 @@ export class PreScaledImageCache {
     for (const id of [...this.entries.keys()]) {
       this.invalidate(id);
     }
+    this.totalBytes = 0;
     this.generation.clear();
   }
 }

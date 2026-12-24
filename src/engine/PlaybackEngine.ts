@@ -4,6 +4,7 @@ import type {
   EngineMetrics,
   FitMode,
   LayerState,
+  PerformanceMode,
   SceneSyncMessage,
   TextLayerConfig,
   TransitionType,
@@ -40,6 +41,11 @@ import {
   computeSceneVisualSignature,
   isStaticScene,
 } from '../lib/imageOutput';
+import {
+  normalizePerformanceMode,
+  resolvePerformanceProfile,
+  type PerformanceProfile,
+} from '../lib/performance';
 
 type Listener = () => void;
 
@@ -106,7 +112,12 @@ export class PlaybackEngine {
   private filterCache = new Map<string, { key: string; value: string }>();
   private audioAnalyser = new MediaElementAudioAnalyser();
   private micVisualizerFrame: VisualizerSyncFrame | null = null;
+  private performanceMode: PerformanceMode = 'auto';
+  private performanceProfile: PerformanceProfile = resolvePerformanceProfile('auto');
   private imageCache = new PreScaledImageCache({
+    maxEntries: this.performanceProfile.imageCacheMaxEntries,
+    maxMemoryBytes: this.performanceProfile.imageCacheMaxBytes,
+    smoothingQuality: this.performanceProfile.smoothingQuality,
     onBitmapReady: () => {
       this.listeners.forEach((fn) => fn());
     },
@@ -417,6 +428,7 @@ export class PlaybackEngine {
       outputWidth: this.outputWidth,
       outputHeight: this.outputHeight,
       fitMode: this.fitMode,
+      performanceMode: this.performanceMode,
       layers: this.layers.map((l) => ({
         id: l.id,
         name: l.name,
@@ -568,6 +580,33 @@ export class PlaybackEngine {
     this.outputHeight = Math.round(clamp(height, 180, 4320));
     this.fitMode = fitMode === 'cover' ? 'cover' : 'contain';
     this.emit();
+  }
+
+  public getPerformanceMode(): PerformanceMode {
+    return this.performanceMode;
+  }
+
+  public getPerformanceProfile(): PerformanceProfile {
+    return this.performanceProfile;
+  }
+
+  public setPerformanceMode(mode?: PerformanceMode): void {
+    const normalized = normalizePerformanceMode(mode);
+    const nextProfile = resolvePerformanceProfile(normalized);
+    const changed =
+      this.performanceMode !== normalized ||
+      this.performanceProfile.tier !== nextProfile.tier;
+    this.performanceMode = normalized;
+    this.performanceProfile = nextProfile;
+    this.imageCache.setOptions({
+      maxEntries: nextProfile.imageCacheMaxEntries,
+      maxMemoryBytes: nextProfile.imageCacheMaxBytes,
+      smoothingQuality: nextProfile.smoothingQuality,
+    });
+    if (changed) {
+      this.filterCache.clear();
+      this.emit();
+    }
   }
 
   public setParallel(on: boolean): void {
@@ -1456,6 +1495,9 @@ export class PlaybackEngine {
 
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
+    if ('imageSmoothingQuality' in ctx) {
+      ctx.imageSmoothingQuality = this.performanceProfile.smoothingQuality;
+    }
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, cw, ch);
 
@@ -1553,12 +1595,13 @@ export class PlaybackEngine {
       let filterStr = 'none';
       if (needsFilter) {
         const fx = layer.effects;
-        const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}`;
+        const maxBlurPx = this.performanceProfile.maxBlurPx;
+        const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
         const cached = this.filterCache.get(layer.id);
         if (cached && cached.key === fKey) {
           filterStr = cached.value;
         } else {
-          filterStr = buildCanvasFilter(layer.effects, pulse);
+          filterStr = buildCanvasFilter(layer.effects, pulse, maxBlurPx);
           this.filterCache.set(layer.id, { key: fKey, value: filterStr });
         }
       } else {

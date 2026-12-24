@@ -349,7 +349,8 @@ export async function nativeRendererOpenOutput(
   monitorId: string,
   width: number,
   height: number,
-  fullscreen: boolean
+  fullscreen: boolean,
+  alwaysOnTop = true
 ): Promise<NativeRendererDiagnostics | null> {
   const internals = getTauriInternals();
   if (!internals) return null;
@@ -358,6 +359,7 @@ export async function nativeRendererOpenOutput(
     width,
     height,
     fullscreen,
+    alwaysOnTop,
   });
   return mapNativeRendererStatus(raw);
 }
@@ -631,7 +633,8 @@ export async function nativeOpenOutputWindow(
   monitorId: string,
   width: number,
   height: number,
-  fullscreen: boolean
+  fullscreen: boolean,
+  alwaysOnTop = true
 ): Promise<boolean> {
   const internals = getTauriInternals();
   if (!internals) return false;
@@ -640,6 +643,7 @@ export async function nativeOpenOutputWindow(
     width,
     height,
     fullscreen,
+    alwaysOnTop,
   });
   return true;
 }

@@ -146,6 +146,8 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   autosaveEnabled: true,
   outputEngine: 'webview2',
   computeMode: 'auto',
+  performanceMode: 'auto',
+  outputAlwaysOnTop: true,
   ecoPreviewWhileOutputOpen: true,
   permissions: { ...DEFAULT_PERMISSIONS },
   audioInputDeviceId: 'default',
@@ -312,7 +314,8 @@ export function hasActiveEffects(effects?: Partial<LayerEffects> | null): boolea
  */
 export function buildCanvasFilter(
   effects?: Partial<LayerEffects> | null,
-  audioPulse = 0
+  audioPulse = 0,
+  maxBlurPx?: number
 ): string {
   const e = normalizeLayerEffects(effects);
   const parts: string[] = [];
@@ -321,7 +324,11 @@ export function buildCanvasFilter(
   if (e.contrast !== 100) parts.push(`contrast(${e.contrast}%)`);
   if (e.saturation !== 100) parts.push(`saturate(${e.saturation}%)`);
   if (e.hue !== 0) parts.push(`hue-rotate(${e.hue}deg)`);
-  if (e.blur > 0) parts.push(`blur(${e.blur}px)`);
+  const blurPx =
+    typeof maxBlurPx === 'number' && Number.isFinite(maxBlurPx) && maxBlurPx >= 0
+      ? Math.min(e.blur, maxBlurPx)
+      : e.blur;
+  if (blurPx > 0) parts.push(`blur(${blurPx}px)`);
   if (e.invert) parts.push('invert(100%)');
   return parts.length > 0 ? parts.join(' ') : 'none';
 }
@@ -782,6 +789,11 @@ export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): 
     autosaveEnabled: typeof s.autosaveEnabled === 'boolean' ? s.autosaveEnabled : true,
     outputEngine: s.outputEngine === 'd3d11' ? 'd3d11' : 'webview2',
     computeMode: normalizeComputeMode(s.computeMode),
+    performanceMode:
+      s.performanceMode === 'low-end' || s.performanceMode === 'high' || s.performanceMode === 'auto'
+        ? s.performanceMode
+        : 'auto',
+    outputAlwaysOnTop: typeof s.outputAlwaysOnTop === 'boolean' ? s.outputAlwaysOnTop : true,
     ecoPreviewWhileOutputOpen:
       typeof s.ecoPreviewWhileOutputOpen === 'boolean' ? s.ecoPreviewWhileOutputOpen : true,
     permissions: normalizePermissions(s.permissions),

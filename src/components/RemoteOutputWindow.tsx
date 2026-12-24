@@ -21,6 +21,11 @@ import {
   isStaticScene,
 } from '../lib/imageOutput';
 import { drawAudioVisualizer } from '../lib/visualizerRenderer';
+import {
+  computeOutputCanvasDimensions,
+  resolvePerformanceProfile,
+  type PerformanceProfile,
+} from '../lib/performance';
 
 type VideoWithRVFC = HTMLVideoElement & {
   requestVideoFrameCallback?: (cb: () => void) => number;
@@ -50,6 +55,7 @@ export function RemoteOutputWindow() {
   const lastDriftSeekAtRef = useRef<Map<string, number>>(new Map());
   const scheduleRenderRef = useRef<() => void>(() => {});
   const directMediaIdRef = useRef<string | null>(null);
+  const perfProfileRef = useRef<PerformanceProfile>(resolvePerformanceProfile('auto'));
   const stateRef = useRef<SceneSyncMessage>({
     type: 'STATE_SNAPSHOT',
     layers: [],
@@ -61,8 +67,11 @@ export function RemoteOutputWindow() {
     outputWidth: 1920,
     outputHeight: 1080,
     fitMode: 'contain',
+    performanceMode: 'auto',
   });
-  const [dims, setDims] = useState({ w: 1920, h: 1080 });
+  const [dims, setDims] = useState(() =>
+    computeOutputCanvasDimensions(1920, 1080, perfProfileRef.current)
+  );
   const [directMediaId, setDirectMediaId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -81,6 +90,9 @@ export function RemoteOutputWindow() {
   useEffect(() => {
     if (!imageCacheRef.current) {
       imageCacheRef.current = new PreScaledImageCache({
+        maxEntries: perfProfileRef.current.imageCacheMaxEntries,
+        maxMemoryBytes: perfProfileRef.current.imageCacheMaxBytes,
+        smoothingQuality: perfProfileRef.current.smoothingQuality,
         onBitmapReady: () => {
           if (!directMediaIdRef.current) {
             scheduleRenderRef.current();
@@ -136,6 +148,19 @@ export function RemoteOutputWindow() {
 
     const syncElements = (snapshot: SceneSyncMessage) => {
       stateRef.current = snapshot;
+      const nextProfile = resolvePerformanceProfile(snapshot.performanceMode ?? 'auto');
+      const profileChanged =
+        nextProfile.tier !== perfProfileRef.current.tier ||
+        nextProfile.mode !== perfProfileRef.current.mode;
+      perfProfileRef.current = nextProfile;
+      if (profileChanged) {
+        imageCacheRef.current?.setOptions({
+          maxEntries: nextProfile.imageCacheMaxEntries,
+          maxMemoryBytes: nextProfile.imageCacheMaxBytes,
+          smoothingQuality: nextProfile.smoothingQuality,
+        });
+        filterCacheRef.current.clear();
+      }
       if (
         typeof snapshot.outputWidth === 'number' &&
         Number.isFinite(snapshot.outputWidth) &&
@@ -144,9 +169,12 @@ export function RemoteOutputWindow() {
         Number.isFinite(snapshot.outputHeight) &&
         snapshot.outputHeight > 0
       ) {
-        const nextW = Math.round(clamp(snapshot.outputWidth, 320, 7680));
-        const nextH = Math.round(clamp(snapshot.outputHeight, 180, 4320));
-        setDims((prev) => (prev.w === nextW && prev.h === nextH ? prev : { w: nextW, h: nextH }));
+        const clampedW = Math.round(clamp(snapshot.outputWidth, 320, 7680));
+        const clampedH = Math.round(clamp(snapshot.outputHeight, 180, 4320));
+        const capped = computeOutputCanvasDimensions(clampedW, clampedH, nextProfile);
+        setDims((prev) =>
+          prev.width === capped.width && prev.height === capped.height ? prev : capped
+        );
       }
       const nextIds = new Set((snapshot.layers || []).map((l) => l.id));
 
@@ -394,7 +422,7 @@ export function RemoteOutputWindow() {
   useEffect(() => {
     ctxRef.current = canvasRef.current?.getContext('2d', { alpha: false }) ?? null;
     scheduleRenderRef.current();
-  }, [dims.w, dims.h]);
+  }, [dims.width, dims.height]);
 
   useEffect(() => {
     let rafId = 0;
@@ -445,8 +473,10 @@ export function RemoteOutputWindow() {
       return { shouldLoop: false, rvfcTargets: null };
     };
 
+    const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
     const render = () => {
-      if (!active) return;
+      if (!active || isHidden()) return;
       const snap = stateRef.current;
 
       // Zero-copy direct <video>/<img> fast-path active: skip Canvas2D drawImage copies completely
@@ -463,9 +493,13 @@ export function RemoteOutputWindow() {
       if (canvas && ctx) {
         const cw = canvas.width;
         const ch = canvas.height;
+        const profile = perfProfileRef.current;
         const supportsFilter = 'filter' in ctx;
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
+        if ('imageSmoothingQuality' in ctx) {
+          ctx.imageSmoothingQuality = profile.smoothingQuality;
+        }
         ctx.fillStyle = '#000000';
         ctx.fillRect(0, 0, cw, ch);
 
@@ -546,12 +580,13 @@ export function RemoteOutputWindow() {
             let filterStr = 'none';
             if (needsFilter) {
               const fx = l.effects;
-              const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}`;
+              const maxBlurPx = perfProfileRef.current.maxBlurPx;
+              const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
               const cachedFilter = filterCacheRef.current.get(l.id);
               if (cachedFilter && cachedFilter.key === fKey) {
                 filterStr = cachedFilter.value;
               } else {
-                filterStr = buildCanvasFilter(l.effects, pulse);
+                filterStr = buildCanvasFilter(l.effects, pulse, maxBlurPx);
                 filterCacheRef.current.set(l.id, { key: fKey, value: filterStr });
               }
             } else {
@@ -640,7 +675,7 @@ export function RemoteOutputWindow() {
     };
 
     const scheduleRender = () => {
-      if (!active) return;
+      if (!active || isHidden()) return;
       cancelPending();
       if (directMediaIdRef.current) return;
       if (rafId === 0) {
@@ -651,12 +686,27 @@ export function RemoteOutputWindow() {
       }
     };
 
+    const onVisibilityChange = () => {
+      if (!active) return;
+      if (isHidden()) {
+        cancelPending();
+      } else {
+        scheduleRender();
+      }
+    };
+
     scheduleRenderRef.current = scheduleRender;
     scheduleRender();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
 
     return () => {
       active = false;
       scheduleRenderRef.current = () => {};
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       cancelPending();
     };
   }, []);
@@ -674,8 +724,8 @@ export function RemoteOutputWindow() {
       />
       <canvas
         ref={canvasRef}
-        width={dims.w}
-        height={dims.h}
+        width={dims.width}
+        height={dims.height}
         aria-label="VJexa live fullscreen output"
         className={`h-full w-full bg-black object-contain ${directMediaId ? 'opacity-0' : 'opacity-100'}`}
       />

@@ -195,6 +195,8 @@ export interface LayerState {
 
 export type ComputeMode = 'auto' | 'gpu' | 'cpu';
 
+export type PerformanceMode = 'auto' | 'low-end' | 'high';
+
 export interface OutputSettings {
   width: number;
   height: number;
@@ -207,6 +209,8 @@ export interface OutputSettings {
   autosaveEnabled: boolean;
   outputEngine?: OutputEngineMode;
   computeMode?: ComputeMode;
+  performanceMode?: PerformanceMode;
+  outputAlwaysOnTop?: boolean;
   ecoPreviewWhileOutputOpen?: boolean;
   permissions?: MediaPermissions;
   audioInputDeviceId?: string;
@@ -414,6 +418,7 @@ export interface SceneSyncMessage {
   outputWidth?: number;
   outputHeight?: number;
   fitMode?: FitMode;
+  performanceMode?: PerformanceMode;
 }
 
 export type AnnouncementSeverity = 'info' | 'feature' | 'warning' | 'maintenance';

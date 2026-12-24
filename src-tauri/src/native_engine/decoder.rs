@@ -389,6 +389,10 @@ pub fn build_ffmpeg_decode_args(
     if backend == DecoderBackendKind::D3d11vaHardware {
         args.push("-hwaccel".to_string());
         args.push("d3d11va".to_string());
+    } else if backend == DecoderBackendKind::SoftwareFallback {
+        // Keep dual-core low-end laptops responsive during software fallback decode.
+        args.push("-threads".to_string());
+        args.push("2".to_string());
     }
     if seek_ms > 0 {
         let sec = (seek_ms as f64) / 1000.0;
@@ -803,6 +807,8 @@ impl DecoderWorker {
         loop {
             let drain_timeout = if clock.is_playing() && session.is_some() {
                 Duration::from_millis(1)
+            } else if session.is_none() {
+                Duration::from_millis(50)
             } else {
                 Duration::from_millis(25)
             };
