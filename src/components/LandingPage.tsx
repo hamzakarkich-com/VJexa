@@ -19,7 +19,7 @@ import multilayerDeskImg from '../assets/images/vjexa_multilayer_visual_17979750
 import projectionOutputImg from '../assets/images/vjexa_projection_output_1797975065453.webp';
 
 const RELEASES_URL = 'https://github.com/hamzakarkich-com/VJexa/releases';
-const NIGHTLY_RELEASE_URL = 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly';
+const STABLE_RELEASE_URL = 'https://github.com/hamzakarkich-com/VJexa/releases/tag/stable';
 const REPO_URL = 'https://github.com/hamzakarkich-com/VJexa';
 const AUTHOR_URL = 'https://hamzakarkich.com';
 
@@ -56,7 +56,7 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
   {
     question: 'How do software updates work?',
     answer:
-      'VJexa includes a built-in desktop updater with cryptographic signature verification. Stable tagged releases publish signed update manifests over HTTPS, while ongoing development builds are published under the rolling nightly pre-release on GitHub.',
+      'VJexa includes a built-in desktop updater with cryptographic signature verification. Releases are published under the rolling stable channel on GitHub, with signed update manifests over HTTPS when release signing is enabled.',
   },
 ];
 
@@ -215,12 +215,12 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
 
               <div className="mt-5 flex flex-wrap items-center gap-4 text-[13px] text-vj-text-muted">
                 <a
-                  href={NIGHTLY_RELEASE_URL}
+                  href={STABLE_RELEASE_URL}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 transition-colors hover:text-vj-primary-text"
                 >
-                  Latest nightly build
+                  Latest stable release
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </a>
                 <span aria-hidden="true">·</span>
@@ -563,7 +563,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3">
                   {/* Setup EXE (Primary) */}
                   <a
-                    href={NIGHTLY_RELEASE_URL}
+                    href={STABLE_RELEASE_URL}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="group flex flex-col justify-between rounded-lg border border-vj-primary-border bg-vj-primary-soft/50 p-6 transition-colors hover:border-vj-primary hover:bg-vj-primary-soft"
@@ -592,7 +592,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
 
                   {/* MSI */}
                   <a
-                    href={RELEASES_URL}
+                    href={STABLE_RELEASE_URL}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="group flex flex-col justify-between rounded-lg border border-vj-border-strong bg-vj-canvas p-6 transition-colors hover:border-vj-primary"
@@ -614,14 +614,14 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                       </p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 text-[13px] font-semibold text-vj-text group-hover:text-vj-primary-text">
-                      Browse MSI Releases
+                      Download MSI
                       <ArrowUpRight className="h-4 w-4" />
                     </span>
                   </a>
 
                   {/* Portable */}
                   <a
-                    href={NIGHTLY_RELEASE_URL}
+                    href={STABLE_RELEASE_URL}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="group flex flex-col justify-between rounded-lg border border-vj-border-strong bg-vj-canvas p-6 transition-colors hover:border-vj-secondary"
@@ -652,7 +652,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-vj-border pt-5 text-[13px] text-vj-text-muted">
                   <span className="inline-flex items-center gap-2">
                     <RefreshCw className="h-3.5 w-3.5 text-vj-primary" />
-                    Automated builds update continuously on the GitHub nightly pre-release channel.
+                    Automated Windows builds update continuously on the GitHub stable release channel.
                   </span>
                   <a
                     href={RELEASES_URL}

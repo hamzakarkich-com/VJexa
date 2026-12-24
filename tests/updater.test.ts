@@ -494,7 +494,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
         JSON.stringify([
           {
             tag_name: 'nightly',
-            name: 'VJexa 0.2.1-build.14 (Auto Build #14)',
+            name: 'VJexa 0.2.2-build.14 (Auto Build #14)',
             prerelease: true,
             draft: false,
             body: 'Automatic Windows build from main',
@@ -508,7 +508,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
 
     const res = await checkForUpdates();
     expect(res.status).toBe('available');
-    expect(res.availableUpdate?.version).toBe('0.2.1-build.14');
+    expect(res.availableUpdate?.version).toBe('0.2.2-build.14');
     expect(res.availableUpdate?.canInstallInApp).toBe(false);
     expect(res.rawUpdate).toBeNull();
   });

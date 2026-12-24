@@ -176,7 +176,9 @@ jobs:
           $ver = (node -p "require('./package.json').version").Trim()
           $isTagRelease = "${{ github.ref }}".StartsWith("refs/tags/v")
           $isMainPush   = ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/main")
-          $buildVer = if ($isTagRelease) { $ver } else { "$ver-build.${{ github.run_number }}" }
+          $verParts = $ver.Split('.')
+          $majorMinor = if ($verParts.Count -ge 2) { "$($verParts[0]).$($verParts[1])" } else { $ver }
+          $buildVer = if ($isTagRelease) { $ver } else { "$majorMinor.${{ github.run_number }}" }
           "BUILD_LABEL_VER=$buildVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
 
           $setupName    = "VJexa-$buildVer-Setup.exe"
@@ -323,7 +325,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: stable
-          name: VJexa ${{ env.BUILD_LABEL_VER }} (Stable #${{ github.run_number }})
+          name: VJexa ${{ env.BUILD_LABEL_VER }} (Stable)
           body_path: stable-notes.md
           files: release-publish/*
           prerelease: false
@@ -340,7 +342,7 @@ jobs:
           body_path: CHANGELOG.md
 
   cleanup-old-runs:
-    name: Cleanup Old Workflow Runs
+    name: Cleanup Old Runs & Deployments
     needs: [verify-web, windows-tauri]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -363,3 +365,90 @@ jobs:
             echo "Deleting old workflow run: $id"
             gh run delete "$id" --repo "$REPO" || echo "::warning::Could not delete run $id"
           done
+
+      - name: Keep only the live Cloudflare Pages deployment
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_PROJECT_NAME: ${{ secrets.CF_PROJECT_NAME }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          token = os.environ.get("CF_API_TOKEN", "").strip()
+          account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
+          project = os.environ.get("CF_PROJECT_NAME", "").strip()
+
+          if not (token and account_id and project):
+              print("::warning::Skipping Cloudflare Pages cleanup: missing CF_API_TOKEN, CF_ACCOUNT_ID, or CF_PROJECT_NAME.")
+              sys.exit(0)
+
+          base = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/pages/projects/{project}"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json",
+          }
+
+          def cf_request(url, method="GET"):
+              req = urllib.request.Request(url, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          # Protect the currently live production deployment
+          protected_ids = set()
+          try:
+              proj = cf_request(base)
+              canonical = (proj.get("result") or {}).get("canonical_deployment") or {}
+              if canonical.get("id"):
+                  protected_ids.add(canonical["id"])
+          except Exception as exc:
+              print(f"::warning::Could not fetch Cloudflare project info: {exc}")
+              sys.exit(0)
+
+          # Fetch all deployments (paginated)
+          deployments = []
+          page = 1
+          while page <= 20:
+              data = cf_request(f"{base}/deployments?per_page=25&page={page}")
+              batch = data.get("result") or []
+              if not batch:
+                  break
+              deployments.extend(batch)
+              info = data.get("result_info") or {}
+              total_pages = info.get("total_pages") or page
+              if page >= total_pages:
+                  break
+              page += 1
+
+          deployments.sort(key=lambda d: d.get("created_on") or "", reverse=True)
+          to_keep = set(protected_ids)
+          if not to_keep and deployments:
+              # Safety fallback: never wipe everything if canonical deployment is missing
+              if deployments[0].get("id"):
+                  to_keep.add(deployments[0]["id"])
+
+          deleted = 0
+          for d in deployments:
+              dep_id = d.get("id")
+              if not dep_id or dep_id in to_keep:
+                  continue
+              stage = d.get("latest_stage") or {}
+              if stage.get("status") in ("active", "queued", "initializing"):
+                  print(f"Skipping in-progress deployment: {dep_id}")
+                  continue
+              try:
+                  cf_request(f"{base}/deployments/{dep_id}?force=true", method="DELETE")
+                  print(f"Deleted old Cloudflare Pages deployment: {dep_id}")
+                  deleted += 1
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode("utf-8", errors="ignore")[:200]
+                  print(f"::warning::Could not delete deployment {dep_id}: HTTP {exc.code} {body}")
+              except Exception as exc:
+                  print(f"::warning::Could not delete deployment {dep_id}: {exc}")
+
+          print(f"Cloudflare Pages cleanup done: kept {len(to_keep)}, deleted {deleted}.")
+          PY
