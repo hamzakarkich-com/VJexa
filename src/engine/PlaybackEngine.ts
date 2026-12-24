@@ -26,6 +26,11 @@ import {
   uid,
 } from '../lib/media';
 import { broadcastSceneSync } from '../lib/tauriBridge';
+import {
+  PreScaledImageCache,
+  computeSceneVisualSignature,
+  isStaticScene,
+} from '../lib/imageOutput';
 
 type Listener = () => void;
 
@@ -87,6 +92,13 @@ export class PlaybackEngine {
     { lastTime: number; lastAdvanceAt: number; recoveryAttempts: number; reportedStall: boolean }
   >();
   private reloadingLayerIds = new Set<string>();
+  private lastBroadcastSignature = '';
+  private filterCache = new Map<string, { key: string; value: string }>();
+  private imageCache = new PreScaledImageCache({
+    onBitmapReady: () => {
+      this.listeners.forEach((fn) => fn());
+    },
+  });
 
   public setHostContainer(el: HTMLElement | null): void {
     this.hostContainer = el;
@@ -380,9 +392,19 @@ export class PlaybackEngine {
     };
   }
 
-  public pushSyncSnapshot(): void {
+  public getVisualSignature(): string {
+    return computeSceneVisualSignature(this.getSnapshot());
+  }
+
+  public pushSyncSnapshot(force = false): void {
+    const snap = this.getSnapshot();
+    const sig = computeSceneVisualSignature(snap);
+    if (!force && isStaticScene(snap) && sig === this.lastBroadcastSignature) {
+      return;
+    }
+    this.lastBroadcastSignature = sig;
     this.lastSyncBroadcastAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    broadcastSceneSync(this.getSnapshot());
+    broadcastSceneSync(snap);
   }
 
   private throttledSyncSnapshot(): void {
@@ -810,6 +832,7 @@ export class PlaybackEngine {
         }
       } else {
         const img = document.createElement('img');
+        img.decoding = 'async';
         if (isCrossOriginHttpUrl(sourceUrl)) {
           img.crossOrigin = 'anonymous';
         }
@@ -818,6 +841,7 @@ export class PlaybackEngine {
           'load',
           () => {
             if (this.elements.has(layerId)) {
+              this.imageCache.invalidate(layerId);
               this.tryCaptureThumbnail(clip.path, img);
               this.emit(false);
             }
@@ -1138,6 +1162,8 @@ export class PlaybackEngine {
     this.videoProgress.delete(layerId);
     this.reloadingLayerIds.delete(layerId);
     this.layerSeekSeq.delete(layerId);
+    this.filterCache.delete(layerId);
+    this.imageCache.invalidate(layerId);
     this.layers = this.layers.filter((l) => l.id !== layerId);
   }
 
@@ -1223,6 +1249,7 @@ export class PlaybackEngine {
       const el = this.elements.get(layer.id);
       if (!el) continue;
 
+      let drawSource: CanvasImageSource = el;
       let mediaW = 0;
       let mediaH = 0;
       if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
@@ -1233,6 +1260,7 @@ export class PlaybackEngine {
         if (!el.complete || el.naturalWidth === 0) continue;
         mediaW = el.naturalWidth;
         mediaH = el.naturalHeight;
+        drawSource = this.imageCache.getDrawSource(layer.id, layer.sourceUrl, el, cw, ch, fit);
       } else {
         continue;
       }
@@ -1243,7 +1271,20 @@ export class PlaybackEngine {
           ? 'lighter'
           : blendModeToCompositeOp(layer.blendMode);
       const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(layer.effects));
-      const filterStr = needsFilter ? buildCanvasFilter(layer.effects, pulse) : 'none';
+      let filterStr = 'none';
+      if (needsFilter) {
+        const fx = layer.effects;
+        const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}`;
+        const cached = this.filterCache.get(layer.id);
+        if (cached && cached.key === fKey) {
+          filterStr = cached.value;
+        } else {
+          filterStr = buildCanvasFilter(layer.effects, pulse);
+          this.filterCache.set(layer.id, { key: fKey, value: filterStr });
+        }
+      } else {
+        this.filterCache.delete(layer.id);
+      }
       const applyFilter = supportsFilter && filterStr !== 'none';
       const mirror = Boolean(layer.effects?.mirror);
       const clampedAlpha = clamp(alpha, 0, 1);
@@ -1279,13 +1320,13 @@ export class PlaybackEngine {
           ctx.translate(cw, 0);
           ctx.scale(-1, 1);
         }
-        ctx.drawImage(el, dx, dy, drawW, drawH);
+        ctx.drawImage(drawSource, dx, dy, drawW, drawH);
         if (applyFilter) {
           ctx.filter = 'none';
         }
         ctx.restore();
       } else {
-        ctx.drawImage(el, dx, dy, drawW, drawH);
+        ctx.drawImage(drawSource, dx, dy, drawW, drawH);
       }
     }
 
@@ -1304,6 +1345,8 @@ export class PlaybackEngine {
   public dispose(): void {
     this.stopClock();
     this.stopAll();
+    this.imageCache.clear();
+    this.filterCache.clear();
     this.listeners.clear();
   }
 }

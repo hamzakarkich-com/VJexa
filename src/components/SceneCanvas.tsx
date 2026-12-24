@@ -78,17 +78,25 @@ export function SceneCanvas({
       });
     };
 
+    let lastVisualSig = '';
     const renderFrame = () => {
       if (!active) return;
       const canvas = canvasRef.current;
       if (canvas) {
         engine.renderToCanvas(canvas, { fitMode });
+        lastVisualSig = engine.getVisualSignature();
       }
       scheduleNext();
     };
 
     const onEngineUpdate = () => {
       if (!active) return;
+      if (!engine.hasActiveMotion()) {
+        const nextSig = engine.getVisualSignature();
+        if (nextSig === lastVisualSig) {
+          return;
+        }
+      }
       cancelPending();
       if (rafId === 0) {
         rafId = requestAnimationFrame(() => {

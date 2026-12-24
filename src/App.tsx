@@ -147,6 +147,7 @@ import {
   planD3d11Sync,
   type D3d11SyncCache,
 } from './lib/d3d11Sync';
+import { hasVisibleImageLayer } from './lib/imageOutput';
 import { PlaybackEngine } from './engine/PlaybackEngine';
 import { SceneCanvas } from './components/SceneCanvas';
 import { RemoteOutputWindow } from './components/RemoteOutputWindow';
@@ -350,6 +351,7 @@ function VJexaStudio() {
   const outputOpenRef = useRef(false);
   const nativeOutputActiveRef = useRef(false);
   const d3d11OutputActiveRef = useRef(false);
+  const d3d11ImageFallbackRef = useRef(false);
   const d3d11SyncCacheRef = useRef<D3d11SyncCache>(createD3d11SyncCache());
   const exportInProgressRef = useRef(false);
   const exportAbortRef = useRef<AbortController | null>(null);
@@ -537,11 +539,12 @@ function VJexaStudio() {
 
     const unsubSync = subscribeSceneSync((msg) => {
       if (msg.type === 'REQUEST_SNAPSHOT') {
-        engine.pushSyncSnapshot();
+        engine.pushSyncSnapshot(true);
       } else if (msg.type === 'OUTPUT_CLOSED') {
         outputControllerRef.current.clearPending();
         nativeOutputActiveRef.current = false;
         d3d11OutputActiveRef.current = false;
+        d3d11ImageFallbackRef.current = false;
         d3d11SyncCacheRef.current = createD3d11SyncCache();
         outputOpenRef.current = false;
         setNativeOutputActive(false);
@@ -580,6 +583,54 @@ function VJexaStudio() {
   useEffect(() => {
     if (!d3d11OutputActive) {
       d3d11SyncCacheRef.current = createD3d11SyncCache();
+      return;
+    }
+
+    // Native D3D11 experimental output currently decodes single video layers only.
+    // When an image layer becomes visible (alone or over a video), cleanly switch to
+    // WebView2 Output (direct <img> fast-path + pre-scaled image cache) instead of
+    // showing a blank/black screen.
+    if (hasVisibleImageLayer(layers)) {
+      if (d3d11ImageFallbackRef.current) return;
+      d3d11ImageFallbackRef.current = true;
+      const targetMonitorId = settings.selectedMonitorId;
+      const outW = settings.width;
+      const outH = settings.height;
+      void (async () => {
+        try {
+          await nativeRendererCloseOutput().catch(() => {});
+          await nativeEngineControl({ type: 'stop' });
+          d3d11SyncCacheRef.current = createD3d11SyncCache();
+          d3d11OutputActiveRef.current = false;
+          setD3d11OutputActive(false);
+          const opened = await nativeOpenOutputWindow(targetMonitorId, outW, outH, true);
+          if (opened) {
+            nativeOutputActiveRef.current = true;
+            outputOpenRef.current = true;
+            setNativeOutputActive(true);
+            setOutputOpen(true);
+            engine.pushSyncSnapshot(true);
+            window.setTimeout(() => {
+              if (nativeOutputActiveRef.current) engine.pushSyncSnapshot(true);
+            }, 250);
+            showStatus(
+              'Direct3D 11 does not support image layers yet — switched to WebView2 Output',
+              6000
+            );
+          } else {
+            nativeOutputActiveRef.current = false;
+            outputOpenRef.current = false;
+            setNativeOutputActive(false);
+            setOutputOpen(false);
+            showStatus(
+              'Direct3D 11 does not support image layers yet — could not open WebView2 Output',
+              6000
+            );
+          }
+        } finally {
+          d3d11ImageFallbackRef.current = false;
+        }
+      })();
       return;
     }
 
@@ -667,7 +718,18 @@ function VJexaStudio() {
         plan.syncClock.speed
       );
     }
-  }, [d3d11OutputActive, layers, blackout, masterOpacity, settings.fitMode, engine]);
+  }, [
+    d3d11OutputActive,
+    layers,
+    blackout,
+    masterOpacity,
+    settings.fitMode,
+    settings.selectedMonitorId,
+    settings.width,
+    settings.height,
+    engine,
+    showStatus,
+  ]);
 
   // Sync fullscreenchange listener so exiting browser fullscreen via browser UI updates state
   useEffect(() => {
@@ -1828,9 +1890,13 @@ function VJexaStudio() {
         // Proceed with last known monitor id; Rust falls back to primary if missing
       }
 
-      // Try experimental native Direct3D 11 output when explicitly selected; fall back to WebView2 on any failure
+      // Try experimental native Direct3D 11 output when explicitly selected; fall back cleanly
+      // to WebView2 on any failure or when image layers are visible (no flicker / black screen).
       let d3d11FallbackReason: string | null = null;
-      if (settings.outputEngine === 'd3d11') {
+      const imageLayerVisible = hasVisibleImageLayer(engine.getLayers());
+      if (settings.outputEngine === 'd3d11' && imageLayerVisible) {
+        d3d11FallbackReason = 'image layers use WebView2 Output for crisp zero-lag display';
+      } else if (settings.outputEngine === 'd3d11') {
         try {
           await nativeRendererOpenOutput(targetMonitorId, settings.width, settings.height, true);
           await new Promise((resolve) => window.setTimeout(resolve, 140));
@@ -1877,17 +1943,19 @@ function VJexaStudio() {
           outputOpenRef.current = true;
           setNativeOutputActive(true);
           setOutputOpen(true);
-          engine.pushSyncSnapshot();
+          engine.pushSyncSnapshot(true);
           window.setTimeout(() => {
-            if (nativeOutputActiveRef.current) engine.pushSyncSnapshot();
+            if (nativeOutputActiveRef.current) engine.pushSyncSnapshot(true);
           }, 250);
           window.setTimeout(() => {
-            if (nativeOutputActiveRef.current) engine.pushSyncSnapshot();
+            if (nativeOutputActiveRef.current) engine.pushSyncSnapshot(true);
           }, 750);
           const hasCamera = engine.getLayers().some((l) => l.mediaType === 'camera' && l.enabled);
           if (d3d11FallbackReason) {
             showStatus(
-              `Direct3D 11 unavailable (${d3d11FallbackReason}) — fell back to WebView2 Output`,
+              imageLayerVisible
+                ? `Direct3D 11 skipped (${d3d11FallbackReason})`
+                : `Direct3D 11 unavailable (${d3d11FallbackReason}) — fell back to WebView2 Output`,
               6500
             );
           } else if (hasCamera) {
@@ -1933,6 +2001,7 @@ function VJexaStudio() {
         await nativeEngineControl({ type: 'stop' });
         d3d11SyncCacheRef.current = createD3d11SyncCache();
         d3d11OutputActiveRef.current = false;
+        d3d11ImageFallbackRef.current = false;
         nativeOutputActiveRef.current = false;
         setD3d11OutputActive(false);
         setNativeOutputActive(false);

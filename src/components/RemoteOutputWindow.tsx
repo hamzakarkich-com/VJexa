@@ -14,6 +14,12 @@ import {
   nativeCloseOutputWindow,
   subscribeSceneSync,
 } from '../lib/tauriBridge';
+import {
+  PreScaledImageCache,
+  computeSceneVisualSignature,
+  getDirectMediaLayerId,
+  isStaticScene,
+} from '../lib/imageOutput';
 
 type VideoWithRVFC = HTMLVideoElement & {
   requestVideoFrameCallback?: (cb: () => void) => number;
@@ -23,47 +29,26 @@ type VideoWithRVFC = HTMLVideoElement & {
 const DRIFT_SEEK_THRESHOLD_SEC = 1.5;
 const DRIFT_SEEK_COOLDOWN_MS = 3000;
 
-function getDirectVideoLayerId(snapshot: SceneSyncMessage): string | null {
-  if (snapshot.blackout || snapshot.flashActive || (snapshot.audioPulse ?? 0) > 0.01) {
-    return null;
-  }
-  if ((snapshot.masterOpacity ?? 100) < 99.9) {
-    return null;
-  }
-  const visible = (snapshot.layers || []).filter(
-    (l) => l.enabled && l.opacity > 0.001 && l.fadeFactor > 0.001
-  );
-  if (visible.length !== 1) return null;
-  const only = visible[0];
-  if (
-    only.mediaType !== 'video' ||
-    only.fadingOut ||
-    only.fadeFactor < 0.999 ||
-    only.opacity < 99.9 ||
-    only.blendMode !== 'normal' ||
-    hasActiveEffects(only.effects)
-  ) {
-    return null;
-  }
-  return only.id;
-}
-
 /**
  * Independent fullscreen output surface used by Tauri's secondary-monitor
  * native window (?window=output). Receives live layer state from the main
- * VJexa control window and presents either a zero-copy GPU <video> surface
- * (single clean video layer) or the full Canvas2D multi-layer compositor.
+ * VJexa control window and presents either a zero-copy GPU <video>/<img> surface
+ * (single clean video or image layer) or the full Canvas2D multi-layer compositor
+ * with pre-scaled image caching.
  */
 export function RemoteOutputWindow() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const elementsRef = useRef<Map<string, HTMLVideoElement | HTMLImageElement>>(new Map());
+  const imageCacheRef = useRef<PreScaledImageCache | null>(null);
+  const filterCacheRef = useRef<Map<string, { key: string; value: string }>>(new Map());
+  const lastVisualSignatureRef = useRef<string>('');
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const lastSeekSeqRef = useRef<Map<string, number>>(new Map());
   const lastDriftSeekAtRef = useRef<Map<string, number>>(new Map());
   const scheduleRenderRef = useRef<() => void>(() => {});
-  const directVideoIdRef = useRef<string | null>(null);
+  const directMediaIdRef = useRef<string | null>(null);
   const stateRef = useRef<SceneSyncMessage>({
     type: 'STATE_SNAPSHOT',
     layers: [],
@@ -77,7 +62,7 @@ export function RemoteOutputWindow() {
     fitMode: 'contain',
   });
   const [dims, setDims] = useState({ w: 1920, h: 1080 });
-  const [directVideoId, setDirectVideoId] = useState<string | null>(null);
+  const [directMediaId, setDirectMediaId] = useState<string | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -93,6 +78,16 @@ export function RemoteOutputWindow() {
   }, []);
 
   useEffect(() => {
+    if (!imageCacheRef.current) {
+      imageCacheRef.current = new PreScaledImageCache({
+        onBitmapReady: () => {
+          if (!directMediaIdRef.current) {
+            scheduleRenderRef.current();
+          }
+        },
+      });
+    }
+
     const removeElement = (id: string) => {
       const controller = abortControllersRef.current.get(id);
       if (controller) {
@@ -101,6 +96,8 @@ export function RemoteOutputWindow() {
       }
       lastSeekSeqRef.current.delete(id);
       lastDriftSeekAtRef.current.delete(id);
+      filterCacheRef.current.delete(id);
+      imageCacheRef.current?.invalidate(id);
       const el = elementsRef.current.get(id);
       if (el) {
         elementsRef.current.delete(id);
@@ -113,7 +110,7 @@ export function RemoteOutputWindow() {
       }
     };
 
-    const updateDirectVideoStyles = (nextDirectId: string | null, fitMode?: 'contain' | 'cover') => {
+    const updateDirectMediaStyles = (nextDirectId: string | null, fitMode?: 'contain' | 'cover') => {
       const objectFit = fitMode === 'cover' ? 'cover' : 'contain';
       for (const [id, el] of elementsRef.current.entries()) {
         if (nextDirectId) {
@@ -216,16 +213,38 @@ export function RemoteOutputWindow() {
             el = v;
           } else {
             const img = document.createElement('img');
+            img.decoding = 'async';
+            img.draggable = false;
+            img.style.width = '100%';
+            img.style.height = '100%';
+            img.style.objectFit = snapshot.fitMode === 'cover' ? 'cover' : 'contain';
             if (isCrossOriginHttpUrl(l.sourceUrl)) {
               img.crossOrigin = 'anonymous';
             }
             img.alt = l.name;
-            img.addEventListener('load', () => scheduleRenderRef.current(), { signal: controller.signal });
+            img.addEventListener(
+              'load',
+              () => {
+                imageCacheRef.current?.invalidate(l.id);
+                if (!directMediaIdRef.current) {
+                  scheduleRenderRef.current();
+                }
+              },
+              { signal: controller.signal }
+            );
             img.src = l.sourceUrl;
             hostRef.current?.appendChild(img);
             el = img;
           }
           elementsRef.current.set(l.id, el);
+        } else if (el instanceof HTMLImageElement) {
+          if (el.getAttribute('src') !== l.sourceUrl) {
+            imageCacheRef.current?.invalidate(l.id);
+            if (isCrossOriginHttpUrl(l.sourceUrl)) {
+              el.crossOrigin = 'anonymous';
+            }
+            el.src = l.sourceUrl;
+          }
         } else if (el instanceof HTMLVideoElement) {
           el.loop = l.loop;
           const nextSpeed = normalizeSpeed(l.speed);
@@ -279,11 +298,29 @@ export function RemoteOutputWindow() {
         }
       }
 
-      const nextDirectId = getDirectVideoLayerId(snapshot);
-      directVideoIdRef.current = nextDirectId;
-      updateDirectVideoStyles(nextDirectId, snapshot.fitMode);
-      setDirectVideoId((prev) => (prev === nextDirectId ? prev : nextDirectId));
-      scheduleRenderRef.current();
+      const prevDirectId = directMediaIdRef.current;
+      const nextDirectId = getDirectMediaLayerId(snapshot);
+      directMediaIdRef.current = nextDirectId;
+      updateDirectMediaStyles(nextDirectId, snapshot.fitMode);
+      setDirectMediaId((prev) => (prev === nextDirectId ? prev : nextDirectId));
+
+      const nextSignature = computeSceneVisualSignature(snapshot);
+      const visualChanged = nextSignature !== lastVisualSignatureRef.current;
+      lastVisualSignatureRef.current = nextSignature;
+
+      // Skip redundant Canvas2D redraws when:
+      // - A single clean <video> or <img> is rendered directly on the GPU compositor, OR
+      // - Nothing is actively playing/fading/flashing/pulsing and the visual signature didn't change.
+      if (nextDirectId) {
+        if (prevDirectId !== nextDirectId) {
+          scheduleRenderRef.current();
+        }
+        return;
+      }
+
+      if (prevDirectId !== null || visualChanged || !isStaticScene(snapshot)) {
+        scheduleRenderRef.current();
+      }
     };
 
     const unsub = subscribeSceneSync((msg) => {
@@ -293,11 +330,15 @@ export function RemoteOutputWindow() {
     broadcastSceneSync({ type: 'REQUEST_SNAPSHOT' });
 
     const els = elementsRef.current;
+    const cache = imageCacheRef.current;
+    const filterCache = filterCacheRef.current;
     return () => {
       unsub();
       for (const id of [...els.keys()]) {
         removeElement(id);
       }
+      cache?.clear();
+      filterCache.clear();
     };
   }, []);
 
@@ -326,7 +367,7 @@ export function RemoteOutputWindow() {
     };
 
     const getCanvasMotionState = (snap: SceneSyncMessage) => {
-      if (directVideoIdRef.current || snap.blackout) {
+      if (directMediaIdRef.current || snap.blackout) {
         return { shouldLoop: false, rvfcTargets: null as HTMLVideoElement[] | null };
       }
       if (snap.flashActive || (snap.audioPulse ?? 0) > 0.01) {
@@ -360,8 +401,8 @@ export function RemoteOutputWindow() {
       if (!active) return;
       const snap = stateRef.current;
 
-      // Zero-copy direct <video> fast-path active: skip Canvas2D drawImage copies completely
-      if (directVideoIdRef.current) {
+      // Zero-copy direct <video>/<img> fast-path active: skip Canvas2D drawImage copies completely
+      if (directMediaIdRef.current) {
         return;
       }
 
@@ -410,6 +451,7 @@ export function RemoteOutputWindow() {
             const el = elementsRef.current.get(l.id);
             if (!el) continue;
 
+            let drawSource: CanvasImageSource = el;
             let mw = 0;
             let mh = 0;
             if (el instanceof HTMLVideoElement) {
@@ -420,6 +462,16 @@ export function RemoteOutputWindow() {
               if (!el.complete || el.naturalWidth === 0) continue;
               mw = el.naturalWidth;
               mh = el.naturalHeight;
+              if (imageCacheRef.current) {
+                drawSource = imageCacheRef.current.getDrawSource(
+                  l.id,
+                  l.sourceUrl,
+                  el,
+                  cw,
+                  ch,
+                  snap.fitMode === 'cover' ? 'cover' : 'contain'
+                );
+              }
             }
 
             const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
@@ -428,7 +480,20 @@ export function RemoteOutputWindow() {
                 ? 'lighter'
                 : blendModeToCompositeOp(l.blendMode);
             const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(l.effects));
-            const filterStr = needsFilter ? buildCanvasFilter(l.effects, pulse) : 'none';
+            let filterStr = 'none';
+            if (needsFilter) {
+              const fx = l.effects;
+              const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}`;
+              const cachedFilter = filterCacheRef.current.get(l.id);
+              if (cachedFilter && cachedFilter.key === fKey) {
+                filterStr = cachedFilter.value;
+              } else {
+                filterStr = buildCanvasFilter(l.effects, pulse);
+                filterCacheRef.current.set(l.id, { key: fKey, value: filterStr });
+              }
+            } else {
+              filterCacheRef.current.delete(l.id);
+            }
             const applyFilter = supportsFilter && filterStr !== 'none';
             const mirror = Boolean(l.effects?.mirror);
             const clampedAlpha = clamp(alpha, 0, 1);
@@ -464,13 +529,13 @@ export function RemoteOutputWindow() {
                 ctx.translate(cw, 0);
                 ctx.scale(-1, 1);
               }
-              ctx.drawImage(el, dx, dy, dw, dh);
+              ctx.drawImage(drawSource, dx, dy, dw, dh);
               if (applyFilter) {
                 ctx.filter = 'none';
               }
               ctx.restore();
             } else {
-              ctx.drawImage(el, dx, dy, dw, dh);
+              ctx.drawImage(drawSource, dx, dy, dw, dh);
             }
           }
 
@@ -514,7 +579,7 @@ export function RemoteOutputWindow() {
     const scheduleRender = () => {
       if (!active) return;
       cancelPending();
-      if (directVideoIdRef.current) return;
+      if (directMediaIdRef.current) return;
       if (rafId === 0) {
         rafId = requestAnimationFrame(() => {
           rafId = 0;
@@ -537,9 +602,9 @@ export function RemoteOutputWindow() {
     <div className="group fixed inset-0 flex items-center justify-center bg-black cursor-none overflow-hidden">
       <div
         ref={hostRef}
-        aria-hidden={directVideoId ? undefined : 'true'}
+        aria-hidden={directMediaId ? undefined : 'true'}
         className={
-          directVideoId
+          directMediaId
             ? 'pointer-events-none fixed inset-0 z-[1] h-full w-full bg-black overflow-hidden [transform:translate3d(0,0,0)]'
             : 'pointer-events-none fixed bottom-0 right-0 h-16 w-28 opacity-[0.01] overflow-hidden [transform:translate3d(0,0,0)]'
         }
@@ -549,7 +614,7 @@ export function RemoteOutputWindow() {
         width={dims.w}
         height={dims.h}
         aria-label="VJexa live fullscreen output"
-        className={`h-full w-full bg-black object-contain ${directVideoId ? 'opacity-0' : 'opacity-100'}`}
+        className={`h-full w-full bg-black object-contain ${directMediaId ? 'opacity-0' : 'opacity-100'}`}
       />
       <button
         type="button"
