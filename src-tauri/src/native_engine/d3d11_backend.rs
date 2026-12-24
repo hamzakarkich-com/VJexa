@@ -15,6 +15,126 @@ use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 
+/// Virtual-key code for Escape (`VK_ESCAPE`), defined as a literal so we do not
+/// need the extra `Win32_UI_Input_KeyboardAndMouse` Cargo feature on Windows CI.
+pub const VK_ESCAPE_KEY: usize = 0x1B;
+
+/// `WM_SYSCOMMAND` close command identifier (`SC_CLOSE`), masked with `0xFFF0`.
+pub const SC_CLOSE_CMD: usize = 0xF060;
+
+/// Hit-test code indicating the mouse cursor is inside the window client area.
+pub const HTCLIENT_CODE: u32 = 1;
+
+/// Callback invoked outside presenter locks when Escape / Alt+F4 / WM_CLOSE
+/// requests closing the native Direct3D 11 output window.
+pub type CloseRequestedCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Desired actions computed by `OutputWindowLifecycle::handle_open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenWindowPlan {
+    pub was_hidden: bool,
+    pub needs_reposition: bool,
+    pub needs_swapchain_resize: bool,
+}
+
+/// Pure, cross-platform state machine for reusing a single parked native output
+/// `HWND` & swapchain across repeated Open -> Close -> Re-open cycles.
+///
+/// Keeping the window hidden instead of destroying/recreating it avoids DWM &
+/// external GPU driver overlay re-hooks, stuck loading cursors, and freezes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutputWindowLifecycle {
+    pub hwnd_exists: bool,
+    pub visible: bool,
+    pub last_rect: Option<(i32, i32, u32, u32)>,
+    pub always_on_top: bool,
+}
+
+impl OutputWindowLifecycle {
+    pub fn handle_open(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        always_on_top: bool,
+    ) -> OpenWindowPlan {
+        let clamped_rect = (x, y, width.max(320), height.max(180));
+        let prev_rect = self.last_rect;
+        let was_hidden = self.hwnd_exists && !self.visible;
+        let geom_changed = prev_rect != Some(clamped_rect);
+        let size_changed = match prev_rect {
+            Some((_, _, pw, ph)) => pw != clamped_rect.2 || ph != clamped_rect.3,
+            None => true,
+        };
+        let topmost_changed = self.always_on_top != always_on_top;
+
+        let is_first_open = !self.hwnd_exists;
+        self.hwnd_exists = true;
+        self.visible = true;
+        self.last_rect = Some(clamped_rect);
+        self.always_on_top = always_on_top;
+
+        OpenWindowPlan {
+            was_hidden,
+            needs_reposition: is_first_open || was_hidden || geom_changed || topmost_changed,
+            needs_swapchain_resize: size_changed,
+        }
+    }
+
+    /// Parks/hides the output window on normal close without destroying its `HWND`.
+    /// Returns `true` if the window transitioned from visible to hidden.
+    pub fn handle_close(&mut self) -> bool {
+        let was_visible = self.visible;
+        self.visible = false;
+        was_visible
+    }
+
+    /// Handles `Esc`, `Alt+F4`, or `WM_CLOSE` from the native output window.
+    /// Returns `true` when the app should emit `OUTPUT_CLOSED`.
+    pub fn handle_user_close_request(&mut self) -> bool {
+        self.handle_close()
+    }
+
+    /// Records that the OS externally destroyed the `HWND` (e.g., `IsWindow == false`).
+    pub fn handle_hwnd_invalidated(&mut self) {
+        self.hwnd_exists = false;
+        self.visible = false;
+        self.last_rect = None;
+    }
+
+    /// Final teardown on application shutdown — the only normal path that destroys `HWND`.
+    /// Returns `true` if an `HWND` must be destroyed.
+    pub fn handle_shutdown(&mut self) -> bool {
+        let should_destroy = self.hwnd_exists;
+        self.hwnd_exists = false;
+        self.visible = false;
+        self.last_rect = None;
+        should_destroy
+    }
+}
+
+/// Evaluates whether a window message should trigger a clean native output close.
+pub fn is_output_close_message(
+    is_keydown_escape: bool,
+    is_wm_close: bool,
+    syscommand_wparam: Option<usize>,
+) -> bool {
+    if is_keydown_escape || is_wm_close {
+        return true;
+    }
+    if let Some(wp) = syscommand_wparam {
+        return (wp & 0xFFF0) == SC_CLOSE_CMD;
+    }
+    false
+}
+
+/// Returns `true` when `WM_SETCURSOR` should hide the cursor inside the client area,
+/// and `false` when the standard `IDC_ARROW` cursor should be restored.
+pub fn should_hide_cursor_for_hit_test(hit_test_lparam: isize) -> bool {
+    (hit_test_lparam & 0xFFFF) as u32 == HTCLIENT_CODE
+}
+
 /// Pixel shader converting 3-plane YUV420p (BT.709 limited range) on the GPU.
 pub const YUV420P_EFFECTS_PS_HLSL: &str = r#"
 Texture2D<float> tex_y : register(t0);
@@ -214,6 +334,7 @@ mod win_impl {
     use crate::native_engine::queue::DecodedFrame;
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
     use windows::core::{s, w, Interface, HRESULT, PCSTR};
@@ -245,8 +366,8 @@ mod win_impl {
         DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT,
-        DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
+        DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
         DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
 
@@ -255,11 +376,16 @@ mod win_impl {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsIconic, IsWindow,
-        PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, HWND_NOTOPMOST,
-        HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SW_SHOWNOACTIVATE, WNDCLASSW,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetWindowPos, ShowWindow,
+        TranslateMessage, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+        WM_CLOSE, WM_KEYDOWN, WM_SETCURSOR, WM_SYSCOMMAND, WNDCLASSW, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
+
+    /// Set by `output_wnd_proc` on `Esc`, `Alt+F4`, or `WM_CLOSE` and consumed by the
+    /// presenter loop on the same dedicated thread.
+    static OUTPUT_CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
     const OUTPUT_CLASS_NAME: windows::core::PCWSTR = w!("VJexaNativeD3d11Output");
 
@@ -333,13 +459,42 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+        match msg {
+            WM_KEYDOWN | WM_CLOSE | WM_SYSCOMMAND => {
+                let sys_wp = if msg == WM_SYSCOMMAND {
+                    Some(wparam.0)
+                } else {
+                    None
+                };
+                if is_output_close_message(
+                    msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE_KEY,
+                    msg == WM_CLOSE,
+                    sys_wp,
+                ) {
+                    OUTPUT_CLOSE_REQUESTED.store(true, Ordering::Release);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SETCURSOR => {
+                if should_hide_cursor_for_hit_test(lparam.0) {
+                    let _ = SetCursor(None);
+                } else {
+                    let arrow = LoadCursorW(None, IDC_ARROW).ok();
+                    let _ = SetCursor(arrow);
+                }
+                LRESULT(1)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
     }
 
     fn ensure_window_class(hinstance: HINSTANCE) -> Result<(), String> {
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
         let wc = WNDCLASSW {
             lpfnWndProc: Some(output_wnd_proc),
             hInstance: hinstance,
+            hCursor: arrow,
             lpszClassName: OUTPUT_CLASS_NAME,
             ..Default::default()
         };
@@ -353,6 +508,9 @@ mod win_impl {
         Ok(())
     }
 
+    /// Creates the borderless native output `HWND` hidden initially (no `WS_VISIBLE`).
+    /// The caller attaches the swapchain, presents one clean black frame, and only
+    /// then reveals it with `ShowWindow(hwnd, SW_SHOWNOACTIVATE)`.
     fn create_output_hwnd(
         x: i32,
         y: i32,
@@ -370,7 +528,7 @@ mod win_impl {
         } else {
             WS_EX_TOOLWINDOW
         };
-        let style = WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        let style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -390,10 +548,53 @@ mod win_impl {
         }
         .map_err(|e| format!("CreateWindowExW failed: {}", e))?;
 
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
         Ok(hwnd)
+    }
+
+    fn hide_parked_output(hwnd: HWND) {
+        unsafe {
+            if IsWindow(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn show_output_noactivate(
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        always_on_top: bool,
+    ) {
+        unsafe {
+            if IsWindow(hwnd).as_bool() {
+                let insert_after = if always_on_top {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    insert_after,
+                    x,
+                    y,
+                    width.max(320) as i32,
+                    height.max(180) as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
     }
 
     fn compile_hlsl(source: &str, target: PCSTR) -> Result<ID3DBlob, String> {
@@ -786,6 +987,8 @@ mod win_impl {
             };
             let sc = unsafe { self.factory2.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None) }
                 .map_err(|e| format!("CreateSwapChainForHwnd failed: {}", e))?;
+            // Prevent DXGI from intercepting Alt+Enter to trigger exclusive fullscreen mode switches.
+            let _ = unsafe { self.factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) };
             self.swap_chain = Some(sc);
             self.width = w;
             self.height = h;
@@ -1107,6 +1310,12 @@ mod win_impl {
 
     impl NativeD3d11Presenter {
         pub fn spawn() -> Self {
+            Self::spawn_with_close_callback(None)
+        }
+
+        pub fn spawn_with_close_callback(
+            on_close_requested: Option<CloseRequestedCallback>,
+        ) -> Self {
             let (tx, rx) = mpsc::sync_channel::<PresenterCommand>(32);
             let status = Arc::new(Mutex::new(NativeRendererStatus {
                 d3d11_compiled: true,
@@ -1115,17 +1324,46 @@ mod win_impl {
             let status_worker = Arc::clone(&status);
             let join = thread::Builder::new()
                 .name("vjexa-d3d11-presenter".to_string())
-                .spawn(move || Self::render_loop(rx, status_worker))
+                .spawn(move || Self::render_loop(rx, status_worker, on_close_requested))
                 .ok();
             Self { tx, status, join }
+        }
+
+        fn park_output_closed(
+            hwnd: Option<HWND>,
+            pipeline: &mut Option<D3d11Pipeline>,
+            lifecycle: &mut OutputWindowLifecycle,
+            status: &Arc<Mutex<NativeRendererStatus>>,
+            dirty: &mut bool,
+            fps_window_presents: &mut u64,
+            fps_window_start: &mut Instant,
+        ) {
+            if let Some(h) = hwnd {
+                hide_parked_output(h);
+            }
+            if let Some(p) = pipeline.as_mut() {
+                p.has_frame = false;
+            }
+            lifecycle.handle_close();
+            *dirty = false;
+            *fps_window_presents = 0;
+            *fps_window_start = Instant::now();
+            if let Ok(mut s) = status.lock() {
+                s.swapchain_active = false;
+                s.output_hwnd_active = false;
+                s.presented_fps = 0.0;
+                s.last_error = None;
+            }
         }
 
         fn render_loop(
             rx: mpsc::Receiver<PresenterCommand>,
             status: Arc<Mutex<NativeRendererStatus>>,
+            on_close_requested: Option<CloseRequestedCallback>,
         ) {
             let mut pipeline: Option<D3d11Pipeline> = None;
             let mut hwnd: Option<HWND> = None;
+            let mut lifecycle = OutputWindowLifecycle::default();
             let mut frame_source: Option<Arc<DecodedFrameQueue>> = None;
             let mut blackout = false;
             let mut params = LayerRenderParams::default();
@@ -1148,6 +1386,8 @@ mod win_impl {
                             height,
                             always_on_top,
                         } => {
+                            // Discard any stale Esc/WM_CLOSE signal from before this open.
+                            OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
                             always_on_top_state = always_on_top;
                             if pipeline.is_none() {
                                 match D3d11Pipeline::new(compute_mode) {
@@ -1165,6 +1405,8 @@ mod win_impl {
                                     Err(err) => {
                                         if let Ok(mut s) = status.lock() {
                                             s.device_created = false;
+                                            s.swapchain_active = false;
+                                            s.output_hwnd_active = false;
                                             s.last_error = Some(err);
                                         }
                                         continue;
@@ -1172,75 +1414,119 @@ mod win_impl {
                                 }
                             }
 
+                            // Verify a parked HWND is still valid before reusing it.
                             if let Some(existing) = hwnd {
-                                unsafe {
-                                    let insert_after = if always_on_top {
-                                        HWND_TOPMOST
-                                    } else {
-                                        HWND_NOTOPMOST
-                                    };
-                                    let _ = SetWindowPos(
-                                        existing,
-                                        insert_after,
-                                        x,
-                                        y,
-                                        width.max(320) as i32,
-                                        height.max(180) as i32,
-                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                                    );
+                                if !unsafe { IsWindow(existing).as_bool() } {
+                                    if let Some(p) = pipeline.as_mut() {
+                                        p.detach_swapchain();
+                                    }
+                                    hwnd = None;
+                                    lifecycle.handle_hwnd_invalidated();
                                 }
+                            }
+
+                            let plan = lifecycle.handle_open(x, y, width, height, always_on_top);
+                            let safe_w = width.max(320);
+                            let safe_h = height.max(180);
+
+                            if let Some(existing) = hwnd {
+                                let mut ready = false;
                                 if let Some(p) = pipeline.as_mut() {
                                     let res = if p.swap_chain.is_none() {
-                                        p.attach_hwnd(existing, width, height)
+                                        p.attach_hwnd(existing, safe_w, safe_h)
+                                    } else if plan.needs_swapchain_resize {
+                                        p.resize(safe_w, safe_h)
                                     } else {
-                                        p.resize(width, height)
+                                        Ok(())
                                     };
                                     match res {
                                         Ok(()) => {
+                                            if plan.was_hidden {
+                                                // Clear any previous session's frame before revealing.
+                                                p.has_frame = false;
+                                                let _ = p.render_and_present(true, params, 0);
+                                            }
+                                            if plan.needs_reposition || plan.was_hidden {
+                                                show_output_noactivate(
+                                                    existing,
+                                                    x,
+                                                    y,
+                                                    safe_w,
+                                                    safe_h,
+                                                    always_on_top,
+                                                );
+                                            }
+                                            ready = p.swap_chain.is_some();
                                             if let Ok(mut s) = status.lock() {
-                                                s.swapchain_active = p.swap_chain.is_some();
-                                                s.output_hwnd_active = true;
+                                                s.swapchain_active = ready;
+                                                s.output_hwnd_active = ready;
                                                 s.width = p.width;
                                                 s.height = p.height;
+                                                s.presented_fps = 0.0;
                                                 s.last_error = None;
                                             }
                                         }
                                         Err(err) => {
+                                            lifecycle.handle_close();
                                             if let Ok(mut s) = status.lock() {
                                                 s.swapchain_active = false;
+                                                s.output_hwnd_active = false;
                                                 s.last_error = Some(err);
                                             }
                                         }
                                     }
                                 }
+                                dirty = ready;
                             } else {
-                                match create_output_hwnd(x, y, width, height, always_on_top) {
+                                match create_output_hwnd(x, y, safe_w, safe_h, always_on_top) {
                                     Ok(h) => {
                                         hwnd = Some(h);
                                         if let Some(p) = pipeline.as_mut() {
-                                            if let Err(err) = p.attach_hwnd(h, width, height) {
-                                                if let Ok(mut s) = status.lock() {
-                                                    s.swapchain_active = false;
-                                                    s.last_error = Some(err);
+                                            match p.attach_hwnd(h, safe_w, safe_h) {
+                                                Ok(()) => {
+                                                    p.has_frame = false;
+                                                    let _ = p.render_and_present(true, params, 0);
+                                                    show_output_noactivate(
+                                                        h,
+                                                        x,
+                                                        y,
+                                                        safe_w,
+                                                        safe_h,
+                                                        always_on_top,
+                                                    );
+                                                    if let Ok(mut s) = status.lock() {
+                                                        s.swapchain_active = true;
+                                                        s.output_hwnd_active = true;
+                                                        s.width = p.width;
+                                                        s.height = p.height;
+                                                        s.presented_fps = 0.0;
+                                                        s.last_error = None;
+                                                    }
+                                                    dirty = true;
                                                 }
-                                            } else if let Ok(mut s) = status.lock() {
-                                                s.swapchain_active = true;
-                                                s.output_hwnd_active = true;
-                                                s.width = p.width;
-                                                s.height = p.height;
-                                                s.last_error = None;
+                                                Err(err) => {
+                                                    lifecycle.handle_close();
+                                                    if let Ok(mut s) = status.lock() {
+                                                        s.swapchain_active = false;
+                                                        s.output_hwnd_active = false;
+                                                        s.last_error = Some(err);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                     Err(err) => {
+                                        lifecycle.handle_hwnd_invalidated();
                                         if let Ok(mut s) = status.lock() {
                                             s.output_hwnd_active = false;
+                                            s.swapchain_active = false;
                                             s.last_error = Some(err);
                                         }
                                     }
                                 }
                             }
-                            dirty = true;
+                            fps_window_start = Instant::now();
+                            fps_window_presents = 0;
                         }
                         PresenterCommand::ResizeOutput {
                             x,
@@ -1248,26 +1534,23 @@ mod win_impl {
                             width,
                             height,
                         } => {
-                            if let Some(h) = hwnd {
-                                unsafe {
-                                    let insert_after = if always_on_top_state {
-                                        HWND_TOPMOST
-                                    } else {
-                                        HWND_NOTOPMOST
-                                    };
-                                    let _ = SetWindowPos(
+                            let safe_w = width.max(320);
+                            let safe_h = height.max(180);
+                            lifecycle.last_rect = Some((x, y, safe_w, safe_h));
+                            if lifecycle.visible {
+                                if let Some(h) = hwnd {
+                                    show_output_noactivate(
                                         h,
-                                        insert_after,
                                         x,
                                         y,
-                                        width.max(320) as i32,
-                                        height.max(180) as i32,
-                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                        safe_w,
+                                        safe_h,
+                                        always_on_top_state,
                                     );
                                 }
                             }
                             if let Some(p) = pipeline.as_mut() {
-                                match p.resize(width, height) {
+                                match p.resize(safe_w, safe_h) {
                                     Ok(()) => {
                                         if let Ok(mut s) = status.lock() {
                                             s.width = p.width;
@@ -1281,7 +1564,9 @@ mod win_impl {
                                     }
                                 }
                             }
-                            dirty = true;
+                            if lifecycle.visible {
+                                dirty = true;
+                            }
                         }
                         PresenterCommand::SetFrameSource(src) => {
                             frame_source = src;
@@ -1370,9 +1655,11 @@ mod win_impl {
                                             if let Some(h) = hwnd {
                                                 match new_p.attach_hwnd(h, prev_w, prev_h) {
                                                     Ok(()) => {
+                                                        let active = lifecycle.visible;
                                                         if let Ok(mut s) = status.lock() {
                                                             s.device_created = true;
-                                                            s.swapchain_active = true;
+                                                            s.swapchain_active = active;
+                                                            s.output_hwnd_active = active;
                                                             s.adapter_name =
                                                                 Some(new_p.adapter_name.clone());
                                                             s.gpu_class = Some(new_p.gpu_class);
@@ -1382,7 +1669,9 @@ mod win_impl {
                                                                 new_p.nv12_srv_supported;
                                                             s.last_error = None;
                                                         }
-                                                        dirty = true;
+                                                        if active {
+                                                            dirty = true;
+                                                        }
                                                     }
                                                     Err(err) => {
                                                         if let Ok(mut s) = status.lock() {
@@ -1408,30 +1697,30 @@ mod win_impl {
                             }
                         }
                         PresenterCommand::CloseOutput => {
-                            if let Some(p) = pipeline.as_mut() {
-                                p.detach_swapchain();
-                            }
-                            if let Some(h) = hwnd.take() {
-                                unsafe {
-                                    let _ = DestroyWindow(h);
-                                }
-                            }
-                            if let Ok(mut s) = status.lock() {
-                                s.swapchain_active = false;
-                                s.output_hwnd_active = false;
-                                s.presented_fps = 0.0;
-                                s.last_error = None;
-                            }
-                            dirty = false;
+                            // Park/hide the HWND & swapchain instead of destroying them so
+                            // re-opening does not re-trigger GPU overlay/DWM hooks or lag.
+                            OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
+                            Self::park_output_closed(
+                                hwnd,
+                                &mut pipeline,
+                                &mut lifecycle,
+                                &status,
+                                &mut dirty,
+                                &mut fps_window_presents,
+                                &mut fps_window_start,
+                            );
                         }
                         PresenterCommand::Shutdown => {
+                            OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
                             if let Some(p) = pipeline.as_mut() {
                                 p.detach_swapchain();
                             }
                             drop(pipeline);
-                            if let Some(h) = hwnd.take() {
-                                unsafe {
-                                    let _ = DestroyWindow(h);
+                            if lifecycle.handle_shutdown() {
+                                if let Some(h) = hwnd.take() {
+                                    unsafe {
+                                        let _ = DestroyWindow(h);
+                                    }
                                 }
                             }
                             if let Ok(mut s) = status.lock() {
@@ -1445,6 +1734,8 @@ mod win_impl {
                     }
                 }
 
+                // Always pump Win32 messages (even when parked/hidden) so Windows never
+                // marks the output HWND as "Not Responding".
                 if let Some(h) = hwnd {
                     pump_window_messages();
                     if !unsafe { IsWindow(h).as_bool() } {
@@ -1452,6 +1743,8 @@ mod win_impl {
                             p.detach_swapchain();
                         }
                         hwnd = None;
+                        let was_visible = lifecycle.visible;
+                        lifecycle.handle_hwnd_invalidated();
                         dirty = false;
                         if let Ok(mut s) = status.lock() {
                             s.swapchain_active = false;
@@ -1459,7 +1752,36 @@ mod win_impl {
                             s.presented_fps = 0.0;
                             s.last_error = None;
                         }
+                        if was_visible {
+                            if let Some(cb) = on_close_requested.as_ref() {
+                                cb();
+                            }
+                        }
                     }
+                }
+
+                if OUTPUT_CLOSE_REQUESTED.swap(false, Ordering::AcqRel) {
+                    if lifecycle.handle_user_close_request() {
+                        Self::park_output_closed(
+                            hwnd,
+                            &mut pipeline,
+                            &mut lifecycle,
+                            &status,
+                            &mut dirty,
+                            &mut fps_window_presents,
+                            &mut fps_window_start,
+                        );
+                        if let Some(cb) = on_close_requested.as_ref() {
+                            cb();
+                        }
+                    }
+                }
+
+                // While parked/hidden, consume zero CPU/GPU on frame decoding/uploading.
+                if !lifecycle.visible {
+                    last_clock_tick = Instant::now();
+                    thread::sleep(Duration::from_millis(32));
+                    continue;
                 }
 
                 // Advance true wall-clock presentation timer (paused / unanchored is a no-op).
@@ -1545,11 +1867,37 @@ mod win_impl {
                                     let wake = Instant::now() + delay;
                                     while Instant::now() < wake {
                                         pump_window_messages();
+                                        if OUTPUT_CLOSE_REQUESTED.swap(false, Ordering::AcqRel) {
+                                            let notify = lifecycle.handle_user_close_request();
+                                            Self::park_output_closed(
+                                                hwnd,
+                                                &mut pipeline,
+                                                &mut lifecycle,
+                                                &status,
+                                                &mut dirty,
+                                                &mut fps_window_presents,
+                                                &mut fps_window_start,
+                                            );
+                                            if let Ok(mut s) = status.lock() {
+                                                s.device_created = false;
+                                            }
+                                            if notify {
+                                                if let Some(cb) = on_close_requested.as_ref() {
+                                                    cb();
+                                                }
+                                            }
+                                            cancelled_during_backoff = true;
+                                            break;
+                                        }
                                         match rx.try_recv() {
                                             Ok(PresenterCommand::Shutdown) => {
-                                                if let Some(h) = hwnd.take() {
-                                                    unsafe {
-                                                        let _ = DestroyWindow(h);
+                                                OUTPUT_CLOSE_REQUESTED
+                                                    .store(false, Ordering::Release);
+                                                if lifecycle.handle_shutdown() {
+                                                    if let Some(h) = hwnd.take() {
+                                                        unsafe {
+                                                            let _ = DestroyWindow(h);
+                                                        }
                                                     }
                                                 }
                                                 if let Ok(mut s) = status.lock() {
@@ -1561,18 +1909,20 @@ mod win_impl {
                                                 return;
                                             }
                                             Ok(PresenterCommand::CloseOutput) => {
-                                                if let Some(h) = hwnd.take() {
-                                                    unsafe {
-                                                        let _ = DestroyWindow(h);
-                                                    }
-                                                }
+                                                OUTPUT_CLOSE_REQUESTED
+                                                    .store(false, Ordering::Release);
+                                                Self::park_output_closed(
+                                                    hwnd,
+                                                    &mut pipeline,
+                                                    &mut lifecycle,
+                                                    &status,
+                                                    &mut dirty,
+                                                    &mut fps_window_presents,
+                                                    &mut fps_window_start,
+                                                );
                                                 if let Ok(mut s) = status.lock() {
-                                                    s.swapchain_active = false;
-                                                    s.output_hwnd_active = false;
                                                     s.device_created = false;
-                                                    s.presented_fps = 0.0;
                                                 }
-                                                dirty = false;
                                                 cancelled_during_backoff = true;
                                                 break;
                                             }
@@ -1727,6 +2077,12 @@ pub struct NativeD3d11Presenter {
 #[cfg(not(windows))]
 impl NativeD3d11Presenter {
     pub fn spawn() -> Self {
+        Self::spawn_with_close_callback(None)
+    }
+
+    pub fn spawn_with_close_callback(
+        _on_close_requested: Option<CloseRequestedCallback>,
+    ) -> Self {
         Self {
             status: Arc::new(Mutex::new(NativeRendererStatus {
                 d3d11_compiled: false,
@@ -1775,5 +2131,72 @@ mod tests {
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("tex_u"));
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("tex_v"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("tex_rgba"));
+    }
+
+    #[test]
+    fn lifecycle_reuses_parked_hwnd_across_open_close_reopen() {
+        let mut lc = OutputWindowLifecycle::default();
+
+        // First open creates the HWND & swapchain.
+        let p1 = lc.handle_open(1920, 0, 1920, 1080, true);
+        assert!(lc.hwnd_exists);
+        assert!(lc.visible);
+        assert!(!p1.was_hidden);
+        assert!(p1.needs_swapchain_resize);
+
+        // Normal close hides/parks without destroying HWND.
+        assert!(lc.handle_close());
+        assert!(lc.hwnd_exists);
+        assert!(!lc.visible);
+        // Duplicate close is a safe no-op.
+        assert!(!lc.handle_close());
+
+        // Re-open with identical monitor geometry reuses HWND & swapchain without resize.
+        let p2 = lc.handle_open(1920, 0, 1920, 1080, true);
+        assert!(lc.hwnd_exists);
+        assert!(lc.visible);
+        assert!(p2.was_hidden);
+        assert!(p2.needs_reposition);
+        assert!(!p2.needs_swapchain_resize);
+
+        // Re-open after closing and moving to a differently sized monitor resizes swapchain.
+        assert!(lc.handle_close());
+        let p3 = lc.handle_open(0, 0, 1280, 720, false);
+        assert!(lc.hwnd_exists);
+        assert!(p3.was_hidden);
+        assert!(p3.needs_reposition);
+        assert!(p3.needs_swapchain_resize);
+
+        // Only Shutdown asks to destroy the HWND.
+        assert!(lc.handle_shutdown());
+        assert!(!lc.hwnd_exists);
+        assert!(!lc.visible);
+        assert!(!lc.handle_shutdown());
+    }
+
+    #[test]
+    fn close_signal_and_cursor_policy_behave_accurately() {
+        let mut lc = OutputWindowLifecycle::default();
+        lc.handle_open(1920, 0, 1920, 1080, true);
+
+        // Esc / WM_CLOSE / Alt+F4 (SC_CLOSE with low nibble bits set) all trigger close.
+        assert!(is_output_close_message(true, false, None));
+        assert!(is_output_close_message(false, true, None));
+        assert!(is_output_close_message(false, false, Some(SC_CLOSE_CMD)));
+        assert!(is_output_close_message(false, false, Some(SC_CLOSE_CMD | 0x0002)));
+        assert!(!is_output_close_message(false, false, Some(0xF020))); // SC_MINIMIZE
+        assert!(!is_output_close_message(false, false, None));
+
+        // First Escape transitions visible -> hidden and notifies app.
+        assert!(lc.handle_user_close_request());
+        assert!(lc.hwnd_exists);
+        assert!(!lc.visible);
+        // Repeated Escape while already parked does not emit duplicate close events.
+        assert!(!lc.handle_user_close_request());
+
+        // Cursor hidden inside client area, arrow restored outside.
+        assert!(should_hide_cursor_for_hit_test(HTCLIENT_CODE as isize));
+        assert!(!should_hide_cursor_for_hit_test(2)); // HTCAPTION
+        assert!(!should_hide_cursor_for_hit_test(0)); // HTNOWHERE
     }
 }

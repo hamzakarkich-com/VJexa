@@ -13,7 +13,9 @@ pub mod queue;
 pub mod runtime;
 
 use compositor::{CompositorSurface, GpuTexturePool};
-use d3d11_backend::{NativeD3d11Presenter, NativeRendererStatus, PresenterCommand};
+use d3d11_backend::{
+    CloseRequestedCallback, NativeD3d11Presenter, NativeRendererStatus, PresenterCommand,
+};
 use d3d11_renderer::FramePacingConfig;
 use decoder::{
     probe_ffmpeg_hwaccels_with_dir, DecoderCommand, DecoderStatus, DecoderWorker, FfmpegHwProbe,
@@ -178,6 +180,7 @@ struct ManagerInner {
     ffmpeg_probe: FfmpegHwProbe,
     decoder: Option<DecoderWorker>,
     presenter: Option<NativeD3d11Presenter>,
+    on_output_closed: Option<CloseRequestedCallback>,
     texture_pool: GpuTexturePool,
     output_surface: CompositorSurface,
     last_playing: bool,
@@ -209,6 +212,7 @@ impl NativeEngineManager {
                 ffmpeg_probe: FfmpegHwProbe::default(),
                 decoder: None,
                 presenter: None,
+                on_output_closed: None,
                 texture_pool: GpuTexturePool::new(max_vram),
                 output_surface: CompositorSurface::new("output", 1920, 1080, 1.0, false),
                 last_playing: false,
@@ -217,6 +221,14 @@ impl NativeEngineManager {
                 last_blackout: None,
                 last_fit_cover: None,
             }),
+        }
+    }
+
+    /// Registers a callback invoked when the native D3D11 output window is closed
+    /// via `Esc`, `Alt+F4`, `WM_CLOSE`, or external window destruction.
+    pub fn set_on_output_closed(&self, callback: CloseRequestedCallback) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.on_output_closed = Some(callback);
         }
     }
 
@@ -384,7 +396,8 @@ impl NativeEngineManager {
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         if guard.presenter.is_none() {
-            guard.presenter = Some(NativeD3d11Presenter::spawn());
+            let cb = guard.on_output_closed.clone();
+            guard.presenter = Some(NativeD3d11Presenter::spawn_with_close_callback(cb));
         }
         let frame_src = guard.decoder.as_ref().map(DecoderWorker::frame_queue);
         let presenter = guard

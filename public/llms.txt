@@ -1,56 +1,61 @@
 # VJexa
 
-> Free, open-source multi-layer live VJ video and image performance software for Windows, built with Tauri v2, React, and TypeScript.
+> Free, open-source multi-layer live VJ software for Windows featuring video, image, text, camera, and audio visualizer decks, MIDI Learn, bundled LGPL FFmpeg, adaptive Performance Mode, and Always-on-Top dual-monitor fullscreen output.
 
 - Official Website: https://vjexa.pages.dev/
 - Interactive Web Preview: https://vjexa.pages.dev/?app=1
-- Downloads (GitHub Releases): https://github.com/hamzakarkich-com/VJexa/releases
 - Latest Stable Release: https://github.com/hamzakarkich-com/VJexa/releases/tag/stable
+- All Releases & Checksums: https://github.com/hamzakarkich-com/VJexa/releases
 - Source Code: https://github.com/hamzakarkich-com/VJexa
-- Creator: Hamza Karkich (hamzakarkich.com)
+- Creator: Hamza Karkich (https://hamzakarkich.com)
 - Current Version: 0.2.2 (Pre-1.0 development release)
 - Price: Free ($0)
 
 ## What is VJexa?
 
-VJexa is a lightweight Windows desktop application for VJs, visual artists, DJs, event crews, and stage performers who need to trigger videos and still images live, layer multiple clips together, mix audio levels, and send clean fullscreen visuals to a secondary monitor or projector.
+VJexa is a lightweight Windows desktop application built with Tauri v2, React, and TypeScript for VJs, DJs, visual artists, event crews, and stage performers. It combines multi-layer live compositing, real-time music/audio visualizers, Web MIDI controller mapping, zero-setup bundled FFmpeg/ffprobe, low-end laptop tuning, and reliable Always-on-Top fullscreen output on a secondary monitor or projector.
 
 ## Core Features
 
-- **Multi-Layer Live Compositing**: Play up to 8–16 simultaneous video and image layers with independent opacity, visibility, z-order stacking, and blend modes (`Normal`, `Screen`, `Add`, `Multiply`).
-- **Deck-Based Clip Triggering**: Organize visuals into custom decks and folders with search, favorites, grid size presets (`compact`, `normal`, `large`), drag-and-drop ordering, and keyboard triggers (`1`–`9`).
-- **Smooth Transitions & Live Safety**: Configure cut or timed crossfade transitions (`0.5s`, `1s`, `2s`), global master opacity, instant Blackout (`B`), Emergency Stop, Pause All, Resume All, and Stop All.
-- **Per-Layer & Master Audio Mixing**: Control volume and mute per video layer alongside master volume and master mute (`F6`). Secondary output windows stay muted to prevent echo or double audio.
-- **Dual-Monitor Fullscreen Output**: Route borderless fullscreen output to any connected display or projector while keeping the main control interface on the operator screen.
-- **Project Save, Relink & Crash Recovery**: Save and reopen `.json` projects (v2 format with legacy v1 import), keep recent project history, start from built-in show templates, relink moved media files, and restore unsaved sessions via autosave recovery.
-- **Signed Auto-Updates & Announcements**: Integrates Tauri v2's minisign-verified updater with configurable remote notices and release-note overrides without collecting personal data.
+- **Zero-Setup Bundled FFmpeg & ffprobe**: Windows installers (`Setup.exe` and `.msi`) bundle static LGPL v2.1+ `ffmpeg.exe` and `ffprobe.exe` from BtbN/FFmpeg-Builds with no manual `PATH` setup required. Portable EXE builds (or installations missing FFmpeg) support safe, SHA-256 verified one-click runtime download directly from Settings into VJexa's app storage.
+- **Multi-Layer Live Compositing**: Stack 8–16 simultaneous layers across video, image (alpha transparency supported), text overlays, live camera feeds, and audio visualizers with independent opacity, visibility, z-order, blend modes (`Normal`, `Screen`, `Add`, `Multiply`), transitions (`Cut`, `Crossfade`, `Dip to Black`, `Additive Fade`, `Horizontal Wipe`), per-layer effects (brightness, contrast, saturation, hue, blur, invert, mirror), playback speed (`0.25x`–`2.0x`), and in/out loop points.
+- **Music Clips & Real-Time Audio Visualizers**: Play audio tracks directly on decks with built-in real-time visualizers (`waveform`, `bars`, `circle`, `mirror-bars`) — no microphone needed. Optionally enable live Microphone, Line-In, or Stereo Mix input with the device selector, sensitivity slider (`0.2x`–`3.0x`), live level meter, and Tap BPM. All audio is analysed locally and is never recorded or uploaded.
+- **Dual-Monitor Always-on-Top Fullscreen Output**: Open a borderless fullscreen output window on Screen 2 / projector, kept reliably Always on Top above the taskbar and notifications without stealing keyboard focus from Screen 1, with a hover-only `Exit Output (Esc)` button. Uses a zero-copy direct `<video>` / `<img>` fast-path for single clean media layers plus a bounded pre-scaled LRU image cache for multi-layer scenes.
+- **Experimental Native Direct3D 11 Output (Windows x64)**: Optional native Direct3D 11 output renderer driven by FFmpeg decoding for single active video layers with effects. Automatically falls back to WebView2 Output if unavailable, unsupported for the active layer type (e.g., images/visualizers), or if initialization fails.
+- **Adaptive Performance Mode for Weak & Older PCs**: Selectable `Auto` / `Low-End` / `High` Performance Mode tuned for Intel Integrated Graphics and low-RAM dual-core laptops. In `Low-End` mode, VJexa caps Canvas2D output resolution to 720p while scaling cleanly to fullscreen, throttles preview FPS while Output is open (Eco Preview), disables heavy UI blur/shadows, and caps the pre-scaled image cache.
+- **Deck Control, Web MIDI & Live Safety**: Organize clips into custom decks with search, favorites, grid size presets (`compact`, `normal`, `large`), drag-and-drop ordering, and keyboard triggers (`1`–`9`). Map hardware pads and faders with Web MIDI API Learn (Note/CC). Includes instant Blackout (`B`), Master Mute (`F6`), Emergency Stop, Pause/Resume/Stop All, and single-window audio to prevent echo.
+- **Reliability, Privacy & Updates**: Custom VJexa-styled `Accept / Deny` permission dialogs for mic and camera, React Error Boundary crash protection, atomic `.json` v2 project save/load (legacy v1 compatible), missing-file relinking, autosave crash recovery, and rolling GitHub `stable` releases with minisign-verified HTTPS auto-updates when configured. No accounts or personal telemetry.
 
-## Supported Media Formats
+## Supported Media Formats (19 Total)
 
-- **Video**: `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.wmv`, `.m4v` (recommended: H.264/AAC MP4 or VP8/VP9 WebM depending on host WebView2 codec support)
-- **Images**: `.jpg`, `.jpeg`, `.png` (alpha transparency supported), `.webp`, `.bmp`, `.gif`
+- **Video (7)**: `.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.wmv`, `.m4v` (recommended: H.264/AAC MP4 or VP8/VP9 WebM)
+- **Images (6)**: `.jpg`, `.jpeg`, `.png` (alpha transparency supported), `.webp`, `.bmp`, `.gif`
+- **Audio (6)**: `.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.aac`
 
 ## System Requirements
 
 - **OS**: Windows 10 or Windows 11 (x64)
 - **Runtime**: Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and updated Windows 10)
-- **Optional**: FFmpeg and ffprobe on system `PATH` for faster native thumbnail generation and codec/duration probing
+- **FFmpeg & ffprobe**: Bundled (LGPL v2.1+ static builds from BtbN/FFmpeg-Builds) in `Setup.exe` and `.msi` installers; optional SHA-256 verified one-click download in Settings for `Portable.exe`
 
 ## Download Packages (Windows x64)
 
-- **NSIS Installer (Recommended)**: `VJexa-<version>-Setup.exe`
-- **MSI Installer**: `VJexa-<version>.msi`
-- **Portable Executable**: `VJexa-<version>-Portable.exe`
+- **NSIS Installer (Recommended, FFmpeg bundled)**: `VJexa-*-Setup.exe`
+- **MSI Installer (FFmpeg bundled)**: `VJexa-*.msi`
+- **Portable Executable (no install)**: `VJexa-*-Portable.exe`
 
-Download from: https://github.com/hamzakarkich-com/VJexa/releases
+Latest Stable Release: https://github.com/hamzakarkich-com/VJexa/releases/tag/stable
 
 ## Technical Notes & Transparency
 
-VJexa 0.2.2 is a pre-1.0 development release using WebView2 HTML5 Canvas2D multi-layer compositing with optional FFmpeg/ffprobe metadata helpers. Dedicated native FFmpeg/libmpv GPU decoding is planned for a future release.
+VJexa v0.2.2 is a pre-1.0 development release. The default, recommended output engine is **WebView2 Output** (multi-layer HTML5 Canvas2D with a zero-copy direct `<video>`/`<img>` fast-path and bounded pre-scaled LRU image cache). **Direct3D 11 Output** is an **experimental** native Windows x64 renderer for single active video layers with effects and automatically falls back to WebView2 Output on any unsupported layer type or initialization failure. Free open-source binaries are not yet EV code-signed, so users should verify downloads against `SHA256SUMS.txt` on the GitHub release page.
 
 ## Frequently Asked Questions
 
-- **Is VJexa free to use?** Yes. VJexa is completely free and open source under its GitHub repository.
-- **Which platforms does VJexa support?** The desktop installer targets Windows 10 and Windows 11 (64-bit). A browser-based preview mode is also available at https://vjexa.pages.dev/?app=1.
-- **Does VJexa require FFmpeg?** No. FFmpeg and ffprobe are optional; without them, VJexa automatically falls back to WebView2 metadata probing and thumbnails.
-- **Can I output visuals to a projector or second monitor?** Yes. Open Output Controls, pick your secondary display, and launch borderless fullscreen output while monitoring the preview locally.
+- **Is VJexa free to use?** Yes. VJexa is completely free and open source. Download from the GitHub stable release channel or try the browser preview at https://vjexa.pages.dev/?app=1.
+- **Do I need to install FFmpeg separately?** No. Windows `Setup.exe` and `.msi` installers bundle static LGPL v2.1+ `ffmpeg.exe` and `ffprobe.exe` from BtbN/FFmpeg-Builds with no manual `PATH` changes. Portable EXE users can download verified binaries in one click from Settings.
+- **Which media formats are supported?** 19 formats across video (`.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`, `.wmv`, `.m4v`), images (`.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.gif`), and audio (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.aac`).
+- **How do music clips and live audio visualizers work?** Play audio files directly with real-time `waveform`, `bars`, `circle`, or `mirror-bars` visualizers without a mic. Optionally enable Microphone, Line-In, or Stereo Mix via the device selector, sensitivity slider, live level meter, and Tap BPM (local analysis only; never recorded or uploaded).
+- **Will VJexa run smoothly on weak or older laptops?** Yes. Adaptive Performance Mode (`Auto` / `Low-End` / `High`) optimizes Canvas2D resolution, Eco Preview FPS, UI effects, and image cache memory for Intel Integrated Graphics and low-RAM laptops.
+- **What is the difference between WebView2 Output and Direct3D 11 Output?** WebView2 Output is the default multi-layer engine supporting all layer types with zero-copy single-layer display. Direct3D 11 Output is an experimental native Windows x64 single-video renderer with automatic WebView2 fallback.
+- **Can I keep fullscreen output on top of everything on Screen 2?** Yes. Output Always on Top is enabled by default so Screen 2 stays above the taskbar and notifications without stealing keyboard focus from Screen 1. Hover Screen 2 for `Exit Output (Esc)`.

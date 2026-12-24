@@ -749,6 +749,7 @@ function VJexaStudio() {
       if (msg.type === 'REQUEST_SNAPSHOT') {
         engine.pushSyncSnapshot(true);
       } else if (msg.type === 'OUTPUT_CLOSED') {
+        const wasD3d11 = d3d11OutputActiveRef.current;
         outputControllerRef.current.clearPending();
         d3d11IpcQueueRef.current.invalidate();
         nativeOutputActiveRef.current = false;
@@ -759,6 +760,11 @@ function VJexaStudio() {
         setNativeOutputActive(false);
         setD3d11OutputActive(false);
         setOutputOpen(false);
+        if (wasD3d11) {
+          void d3d11IpcQueueRef.current.enqueueForce(async () => {
+            await nativeEngineControl({ type: 'stop' });
+          });
+        }
         showStatus('Output window closed', 2500);
       }
     });
@@ -797,10 +803,24 @@ function VJexaStudio() {
     if (!d3d11OutputActive) return;
     let cancelled = false;
     const timer = window.setInterval(() => {
-      if (cancelled || !d3d11OutputActiveRef.current || d3d11ImageFallbackRef.current) return;
+      if (
+        cancelled ||
+        !d3d11OutputActiveRef.current ||
+        d3d11ImageFallbackRef.current ||
+        outputControllerRef.current.isBusy()
+      ) {
+        return;
+      }
       void nativeGetRendererStatus()
         .then(async (rStatus) => {
-          if (cancelled || !d3d11OutputActiveRef.current || d3d11ImageFallbackRef.current) return;
+          if (
+            cancelled ||
+            !d3d11OutputActiveRef.current ||
+            d3d11ImageFallbackRef.current ||
+            outputControllerRef.current.isBusy()
+          ) {
+            return;
+          }
           const health = classifyD3d11HealthStatus(rStatus);
           if (health === 'healthy') return;
 

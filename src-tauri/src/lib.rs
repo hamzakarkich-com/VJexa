@@ -1310,10 +1310,17 @@ pub fn run() {
 
     #[cfg(desktop)]
     let builder = builder.setup(|app| {
+        let native = app.state::<NativeEngineManager>();
         if let Some(managed_dir) = resolve_app_managed_ffmpeg_dir(app.handle()) {
-            let native = app.state::<NativeEngineManager>();
             native.set_app_managed_dir(managed_dir);
         }
+        let app_handle = app.handle().clone();
+        native.set_on_output_closed(std::sync::Arc::new(move || {
+            let _ = app_handle.emit(
+                SCENE_SYNC_EVENT,
+                serde_json::json!({ "type": "OUTPUT_CLOSED" }),
+            );
+        }));
         let (configured, _, _) = read_updater_config(app.handle());
         if configured {
             app.handle()

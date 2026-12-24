@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import {
+  Activity,
   ArrowUpRight,
   ChevronDown,
+  Cpu,
   Download,
   ExternalLink,
   FolderKanban,
@@ -10,8 +12,7 @@ import {
   Monitor,
   Play,
   RefreshCw,
-  ShieldCheck,
-  Volume2,
+  Sliders,
 } from 'lucide-react';
 import { APP_VERSION } from '../lib/media';
 import heroStageImg from '../assets/images/vjexa_hero_stage_1797975064207.webp';
@@ -31,32 +32,47 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
   {
     question: 'What is VJexa?',
     answer:
-      'VJexa is a free, open-source multi-layer live VJ video and image performance application for Windows. It lets you organize clips into decks, trigger visuals live, blend multiple layers together, mix audio levels, and send borderless fullscreen output to a secondary monitor or projector.',
+      'VJexa is a free, open-source multi-layer live VJ application for Windows. It lets you trigger video, image, text, live camera, and audio visualizer layers across decks, apply blend modes and effects, map MIDI controllers, and send borderless Always-on-Top fullscreen output to a secondary monitor or projector.',
   },
   {
     question: 'Is VJexa free to download and use?',
     answer:
-      'Yes. VJexa is completely free and open source. You can download the Windows installer, MSI package, or portable executable directly from GitHub Releases, or try the browser preview right away without installing anything.',
+      'Yes. VJexa is completely free and open source. Download the Windows Setup installer, MSI package, or portable executable directly from the GitHub stable release channel, or try the browser preview right away without installing anything.',
   },
   {
-    question: 'Which video and image formats are supported?',
+    question: 'Which video, image, and audio formats are supported?',
     answer:
-      'VJexa supports MP4, MOV, AVI, MKV, WebM, WMV, and M4V video files alongside JPG, PNG (with transparency), WebP, BMP, and GIF images. For the smoothest playback across Windows systems, H.264/AAC MP4 and VP8/VP9 WebM files are recommended.',
+      'VJexa supports 19 media formats: video (MP4, MOV, AVI, MKV, WebM, WMV, M4V), images (JPG, JPEG, PNG with transparency, WebP, BMP, GIF), and audio/music (MP3, WAV, FLAC, OGG, M4A, AAC). For smoothest playback on Windows, H.264/AAC MP4 and VP8/VP9 WebM are recommended.',
+  },
+  {
+    question: 'How do music clips and live audio visualizers work?',
+    answer:
+      'Drop any supported audio track onto a deck to play it with built-in real-time visualizers (waveform, bars, circle, or mirror-bars) with zero microphone required. For live shows, optionally enable Microphone, Line-In, or Stereo Mix input using the built-in device selector, sensitivity slider, live level meter, and Tap BPM. All audio is analysed locally and is never recorded or uploaded.',
   },
   {
     question: 'Can I output visuals fullscreen to a projector or second monitor?',
     answer:
-      'Yes. Inside Output Controls you can select any connected monitor or projector and launch a dedicated borderless fullscreen output window while keeping decks, layers, and the preview monitor on your laptop screen. Audio stays on the main window only to prevent echo.',
+      'Yes. Pick any connected monitor or projector in Output Controls to open a borderless fullscreen output window on Screen 2. With Output Always on Top enabled by default, Screen 2 stays reliably above the taskbar and notifications without stealing keyboard focus from your controls on Screen 1. Hover Screen 2 to reveal Exit Output (Esc), or close it directly from Screen 1.',
   },
   {
     question: 'Do I need to install FFmpeg separately?',
     answer:
-      'No. FFmpeg and ffprobe are optional. When installed on your system PATH, VJexa uses them for faster native thumbnail extraction and codec probing; without them, VJexa automatically falls back to WebView2 metadata and thumbnails.',
+      'No. Windows installers (Setup.exe and .msi) bundle static LGPL v2.1+ ffmpeg.exe and ffprobe.exe builds from BtbN/FFmpeg-Builds, so no manual PATH setup is required. Portable EXE users or builds missing FFmpeg can also download verified static binaries with SHA-256 checking in one click from Settings.',
+  },
+  {
+    question: 'Will VJexa run smoothly on weak or older laptops?',
+    answer:
+      'Yes. VJexa includes an adaptive Performance Mode (Auto, Low-End, High) tuned for Intel Integrated Graphics and low-RAM dual-core laptops. In Low-End mode it caps Canvas2D output resolution to 720p while scaling cleanly to fullscreen, throttles preview FPS while Output is open (Eco Preview), disables heavy UI blur/shadows, and bounds the pre-scaled image cache.',
+  },
+  {
+    question: 'What is the difference between WebView2 Output and Direct3D 11 Output?',
+    answer:
+      'WebView2 Output is the default, stable multi-layer compositor supporting video, image, text, camera, audio visualizers, blend modes, and transitions—including a zero-copy direct media fast-path for single clean video or image layers. Direct3D 11 Output is an experimental native Windows x64 renderer for single active video layers with effects; if an unsupported layer type is shown or initialization fails, VJexa automatically falls back to WebView2 Output.',
   },
   {
     question: 'How do software updates work?',
     answer:
-      'VJexa includes a built-in desktop updater with cryptographic signature verification. Releases are published under the rolling stable channel on GitHub, with signed update manifests over HTTPS when release signing is enabled.',
+      'VJexa includes a built-in desktop updater with minisign cryptographic signature verification. Releases are published under the rolling stable channel on GitHub, with signed update manifests over HTTPS when release signing is enabled.',
   },
 ];
 
@@ -64,14 +80,18 @@ const SPECS: Array<{ label: string; value: string }> = [
   { label: 'Operating system', value: 'Windows 10 / Windows 11 (x64)' },
   { label: 'Current release', value: `v${APP_VERSION} (Pre-1.0 development)` },
   { label: 'Video formats', value: 'MP4, MOV, AVI, MKV, WebM, WMV, M4V' },
-  { label: 'Image formats', value: 'JPG, PNG (alpha), WebP, BMP, GIF' },
+  { label: 'Image formats', value: 'JPG, JPEG, PNG (alpha), WebP, BMP, GIF' },
+  { label: 'Audio formats', value: 'MP3, WAV, FLAC, OGG, M4A, AAC' },
+  { label: 'Layer types', value: 'Video, Image, Text overlay, Camera, Audio Visualizer' },
   { label: 'Simultaneous layers', value: 'Up to 8 default (configurable up to 16)' },
-  { label: 'Blend modes', value: 'Normal, Screen, Add, Multiply' },
-  { label: 'Transitions', value: 'Cut, Crossfade, Dip to Black, Additive, Wipe' },
-  { label: 'Audio mixing', value: 'Per-layer volume & mute, master volume & mute (F6)' },
+  { label: 'Blend & transitions', value: 'Normal, Screen, Add, Multiply · Cut, Crossfade, Dip, Additive, Wipe' },
+  { label: 'Layer effects & speed', value: 'Brightness, contrast, saturation, hue, blur, invert, mirror · 0.25x–2.0x · In/Out loop' },
+  { label: 'Audio visualizers', value: 'Waveform, Bars, Circle, Mirror-Bars · Device selector, Meter & Tap BPM' },
+  { label: 'MIDI & safety', value: 'Web MIDI Learn (Note/CC) · Blackout (B), Master Mute (F6), Emergency Stop' },
+  { label: 'Output engines', value: 'WebView2 (default, Always-on-Top) + Experimental Direct3D 11 (single video)' },
+  { label: 'Performance tuning', value: 'Auto / Low-End / High modes · Eco Preview · Pre-scaled LRU image cache' },
+  { label: 'FFmpeg & ffprobe', value: 'Bundled LGPL v2.1+ in Setup/MSI · SHA-256 in-app install for Portable' },
   { label: 'Runtime dependency', value: 'Microsoft Edge WebView2 (preinstalled on Windows 11)' },
-  { label: 'Optional tools', value: 'FFmpeg & ffprobe on PATH for faster native thumbnails' },
-  { label: 'Compositor engine', value: 'WebView2 HTML5 Canvas2D (native GPU engine planned)' },
   { label: 'License & price', value: 'Open source · Free ($0)' },
 ];
 
@@ -127,7 +147,6 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
       <header className="sticky top-0 z-40 border-b border-vj-border bg-vj-canvas/95 backdrop-blur-sm">
         <div className="vj-brand-line h-[2px] w-full" />
         <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
-          {/* Zone 1: Single-line brand mark */}
           <a
             href="#top"
             className="flex shrink-0 items-center gap-2.5 text-[16px] font-bold tracking-tight text-vj-text whitespace-nowrap"
@@ -136,7 +155,6 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
             VJexa
           </a>
 
-          {/* Zone 2: Clean typographic nav links */}
           <nav
             aria-label="Primary navigation"
             className="hidden items-center gap-6 text-[14px] font-medium text-vj-text-secondary md:flex"
@@ -158,7 +176,6 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
             </a>
           </nav>
 
-          {/* Zone 3: Single primary action */}
           <div className="flex shrink-0 items-center">
             <a
               href="#download"
@@ -189,9 +206,9 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
               </h1>
 
               <p className="mt-5 max-w-[56ch] text-[16px] leading-[1.65] text-vj-text-secondary">
-                VJexa is a lightweight desktop performance tool for triggering videos and still
-                images across decks, blending layers with smooth crossfades, mixing audio levels,
-                and outputting clean fullscreen visuals to a second monitor or projector.
+                Trigger videos, images, text, camera feeds, and music visualizers across decks.
+                Blend layers with effects and MIDI control, run smoothly on older laptops, and
+                output Always-on-Top fullscreen visuals with bundled FFmpeg—no setup required.
               </p>
 
               <div className="mt-8 flex flex-wrap items-center gap-4">
@@ -247,7 +264,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 />
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-5 pb-4 pt-12">
                   <p className="text-[13px] text-vj-text-secondary">
-                    Multi-layer video &amp; image compositing routed directly to stage LED walls or projectors.
+                    Video, image, text, camera &amp; audio-reactive visuals routed directly to stage screens.
                   </p>
                 </div>
               </div>
@@ -258,19 +275,19 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
           <div className="mt-10 grid grid-cols-2 gap-6 border-t border-vj-border pt-8 sm:grid-cols-4">
             <div>
               <p className="font-mono text-[22px] font-semibold tabular-nums text-vj-text">8–16</p>
-              <p className="mt-1 text-[13px] text-vj-text-muted">Simultaneous video &amp; image layers</p>
+              <p className="mt-1 text-[13px] text-vj-text-muted">Video, image, text, camera &amp; audio layers</p>
             </div>
             <div>
-              <p className="font-mono text-[22px] font-semibold tabular-nums text-vj-text">4 modes</p>
-              <p className="mt-1 text-[13px] text-vj-text-muted">Normal, Screen, Add &amp; Multiply blend</p>
+              <p className="font-mono text-[22px] font-semibold tabular-nums text-vj-text">19 formats</p>
+              <p className="mt-1 text-[13px] text-vj-text-muted">MP4, MKV, WebM, PNG, MP3, WAV, FLAC &amp; more</p>
             </div>
             <div>
-              <p className="font-mono text-[22px] font-semibold tabular-nums text-vj-text">13 formats</p>
-              <p className="mt-1 text-[13px] text-vj-text-muted">MP4, MOV, MKV, WebM, PNG, WebP &amp; more</p>
+              <p className="font-mono text-[22px] font-semibold tabular-nums text-vj-text">Bundled</p>
+              <p className="mt-1 text-[13px] text-vj-text-muted">LGPL FFmpeg &amp; ffprobe included in installers</p>
             </div>
             <div>
               <p className="font-mono text-[22px] font-semibold tabular-nums text-vj-primary-text">$0</p>
-              <p className="mt-1 text-[13px] text-vj-text-muted">Free Windows installer, MSI &amp; portable</p>
+              <p className="mt-1 text-[13px] text-vj-text-muted">Free Setup, MSI &amp; Portable downloads</p>
             </div>
           </div>
         </section>
@@ -280,11 +297,11 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
             <div className="max-w-[65ch]">
               <h2 className="text-[clamp(1.75rem,3vw,2.25rem)] font-bold tracking-tight text-vj-text text-balance">
-                Practical tools for live visual sets
+                Everything you need for live visual sets
               </h2>
               <p className="mt-3 text-[16px] leading-[1.6] text-vj-text-secondary">
-                Focused on predictable clip triggering, clear layer control, and fast recovery when
-                running a show from a single laptop and an external screen.
+                Zero-setup media tools, responsive clip decks, real-time audio visualizers, and
+                reliable dual-monitor output built to run smoothly on real venue laptops.
               </p>
             </div>
 
@@ -296,16 +313,17 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     <div>
                       <p className="font-mono text-[12px] tabular-nums text-vj-primary-text">01</p>
                       <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
-                        Multi-layer compositing
+                        Multi-layer live compositing
                       </h3>
                       <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                        Stack live videos and transparent PNG overlays together in real time. Adjust
-                        opacity, reorder z-index layers, switch blend modes, and run timed
-                        crossfades from the same synchronized source feeding preview and output.
+                        Stack video, transparent PNG images, text overlays, live camera feeds, and
+                        audio visualizers together. Tune opacity, z-order, blend modes, transitions,
+                        per-layer color/blur/mirror effects, playback speed (0.25x–2.0x), and in/out
+                        loop points.
                       </p>
                     </div>
                     <p className="mt-6 text-[13px] text-vj-text-muted">
-                      Normal · Screen · Add · Multiply · Cut / 0.5 s / 1 s / 2 s
+                      Normal · Screen · Add · Multiply · Cut / Crossfade / Dip / Additive / Wipe
                     </p>
                   </div>
                   <div className="min-h-[220px] border-t border-vj-border md:border-l md:border-t-0">
@@ -324,18 +342,19 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <div>
                   <div className="flex items-center justify-between">
                     <p className="font-mono text-[12px] tabular-nums text-vj-primary-text">02</p>
-                    <Layers className="h-4 w-4 text-vj-text-muted" aria-hidden="true" />
+                    <Activity className="h-4 w-4 text-vj-primary" aria-hidden="true" />
                   </div>
                   <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
-                    Decks &amp; keyboard triggers
+                    Music clips &amp; audio visualizers
                   </h3>
                   <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                    Organize folders into multiple decks with instant search, favorites, grid size
-                    presets, drag-and-drop ordering, and direct number-key clip launching.
+                    Play MP3, WAV, FLAC, OGG, M4A, or AAC tracks with live built-in visualizers—no
+                    microphone required. Optionally react to live Mic, Line-In, or Stereo Mix using
+                    the device selector, sensitivity slider, live level meter, and Tap BPM.
                   </p>
                 </div>
                 <p className="mt-6 text-[13px] text-vj-text-muted">
-                  Keys 1–9 · Compact / Normal / Large grids
+                  Waveform · Bars · Circle · Mirror-Bars · Local-only analysis
                 </p>
               </article>
 
@@ -344,20 +363,19 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <div>
                   <div className="flex items-center justify-between">
                     <p className="font-mono text-[12px] tabular-nums text-vj-secondary-text">03</p>
-                    <Volume2 className="h-4 w-4 text-vj-text-muted" aria-hidden="true" />
+                    <Cpu className="h-4 w-4 text-vj-secondary" aria-hidden="true" />
                   </div>
                   <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
-                    Audio mixing &amp; blackout safety
+                    Built for weak &amp; older PCs
                   </h3>
                   <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                    Balance volume and mute per video layer alongside master volume, master mute
-                    (<span className="font-mono text-[13px]">F6</span>), instant Blackout (
-                    <span className="font-mono text-[13px]">B</span>), and a one-click Emergency
-                    Stop.
+                    Adaptive Performance Mode (Auto, Low-End, High) tunes VJexa for Intel Integrated
+                    Graphics and low-RAM laptops. Caps Canvas2D output cleanly when needed, enables
+                    Eco Preview throttling when Output is open, and trims heavy UI blur and shadows.
                   </p>
                 </div>
                 <p className="mt-6 text-[13px] text-vj-text-muted">
-                  Single-window audio prevents echo
+                  Zero-copy direct media · Bounded LRU image cache
                 </p>
               </article>
 
@@ -376,40 +394,42 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     <div>
                       <p className="font-mono text-[12px] tabular-nums text-vj-primary-text">04</p>
                       <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
-                        Dual-monitor fullscreen output
+                        Always-on-Top dual-monitor output
                       </h3>
                       <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                        Detect connected projectors and external displays, handle mixed DPI scaling,
-                        and open a borderless fullscreen output window with one click while keeping
-                        full control on your primary screen.
+                        Route borderless fullscreen output to Screen 2 or a projector, reliably
+                        pinned above the taskbar and notifications without stealing focus from
+                        Screen 1. Includes zero-copy direct video/image display plus an{' '}
+                        <strong className="font-medium text-vj-text">experimental Direct3D 11</strong>{' '}
+                        Windows renderer with automatic WebView2 fallback.
                       </p>
                     </div>
                     <p className="mt-6 text-[13px] text-vj-text-muted">
-                      Esc exits output cleanly · Contain or Cover fit
+                      Hover-only Exit Output (Esc) · Contain or Cover · Mixed-DPI ready
                     </p>
                   </div>
                 </div>
               </article>
 
               {/* 05 */}
-              <article className="flex flex-col justify-between rounded-lg border border-vj-border bg-vj-surface p-6 sm:p-8 lg:col-span-2">
+              <article className="flex flex-col justify-between rounded-lg border border-vj-border bg-vj-surface p-6 sm:p-8">
                 <div>
                   <div className="flex items-center justify-between">
                     <p className="font-mono text-[12px] tabular-nums text-vj-primary-text">05</p>
-                    <FolderKanban className="h-4 w-4 text-vj-text-muted" aria-hidden="true" />
+                    <Sliders className="h-4 w-4 text-vj-text-muted" aria-hidden="true" />
                   </div>
                   <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
-                    Project save, missing-file relink &amp; crash recovery
+                    Decks, MIDI Learn &amp; live safety
                   </h3>
-                  <p className="mt-3 max-w-[68ch] text-[15px] leading-[1.6] text-vj-text-secondary">
-                    Save complete show files as atomic JSON projects with built-in templates and
-                    recent project history. When media moves between drives, missing clips are
-                    flagged so you can relink them immediately. Periodic autosave lets you restore
-                    unsaved sessions after an unexpected close.
+                  <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
+                    Organize clips in searchable decks with number-key triggers (1–9), map hardware
+                    pads and faders via Web MIDI Learn (Note/CC), and rely on instant Blackout (
+                    <span className="font-mono text-[13px]">B</span>), Master Mute (
+                    <span className="font-mono text-[13px]">F6</span>), and Emergency Stop.
                   </p>
                 </div>
                 <p className="mt-6 text-[13px] text-vj-text-muted">
-                  v2 project format · Legacy v1 compatible · Atomic writes on Windows
+                  Custom Accept / Deny mic &amp; camera prompts
                 </p>
               </article>
 
@@ -418,18 +438,40 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <div>
                   <div className="flex items-center justify-between">
                     <p className="font-mono text-[12px] tabular-nums text-vj-secondary-text">06</p>
-                    <ShieldCheck className="h-4 w-4 text-vj-text-muted" aria-hidden="true" />
+                    <Layers className="h-4 w-4 text-vj-text-muted" aria-hidden="true" />
                   </div>
                   <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
-                    Signed updates &amp; privacy
+                    Zero-setup bundled FFmpeg
                   </h3>
                   <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                    Uses cryptographically signed HTTPS updates and optional remote notices. No
-                    accounts, no cloud lock-in, and no personal telemetry collected.
+                    Setup.exe and MSI installers bundle static LGPL v2.1+ FFmpeg &amp; ffprobe from
+                    BtbN/FFmpeg-Builds—no manual PATH setup needed. Portable builds support
+                    SHA-256 verified one-click download straight from Settings.
                   </p>
                 </div>
                 <p className="mt-6 text-[13px] text-vj-text-muted">
-                  Local-first · Preserves projects on update
+                  Fast thumbnails &amp; codec probing out of the box
+                </p>
+              </article>
+
+              {/* 07 */}
+              <article className="flex flex-col justify-between rounded-lg border border-vj-border bg-vj-surface p-6 sm:p-8">
+                <div>
+                  <div className="flex items-center justify-between">
+                    <p className="font-mono text-[12px] tabular-nums text-vj-primary-text">07</p>
+                    <FolderKanban className="h-4 w-4 text-vj-text-muted" aria-hidden="true" />
+                  </div>
+                  <h3 className="mt-2 text-[20px] font-semibold text-vj-text">
+                    Projects, recovery &amp; signed updates
+                  </h3>
+                  <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
+                    Atomic JSON v2 saves, missing-file relinking, autosave recovery, and Error
+                    Boundary crash protection keep shows safe. No accounts, no telemetry, and
+                    signed HTTPS updates via the GitHub stable channel.
+                  </p>
+                </div>
+                <p className="mt-6 text-[13px] text-vj-text-muted">
+                  Local-first · Preserves shows on upgrade
                 </p>
               </article>
             </div>
@@ -447,33 +489,35 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
               <div className="py-8 md:pr-8">
                 <p className="font-mono text-[13px] tabular-nums text-vj-primary-text">01. Import</p>
                 <h3 className="mt-2 text-[18px] font-semibold text-vj-text">
-                  Bring in videos and images
+                  Bring in videos, images &amp; music
                 </h3>
                 <p className="mt-2.5 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Select individual files or scan entire folders recursively. VJexa generates
-                  thumbnails and reads durations automatically, using FFmpeg when present or
-                  WebView2 as fallback.
+                  Select files or scan folders recursively. Bundled FFmpeg &amp; ffprobe generate
+                  thumbnails and probe durations immediately—or fall back cleanly to WebView2 if
+                  running Portable without tools.
                 </p>
               </div>
               <div className="py-8 md:px-8">
-                <p className="font-mono text-[13px] tabular-nums text-vj-primary-text">02. Mix</p>
+                <p className="font-mono text-[13px] tabular-nums text-vj-primary-text">02. Mix &amp; React</p>
                 <h3 className="mt-2 text-[18px] font-semibold text-vj-text">
-                  Trigger and blend across layers
+                  Layer visuals, effects &amp; audio input
                 </h3>
                 <p className="mt-2.5 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Launch clips by click or number key, switch between single-layer and multi-layer
-                  mode, fine-tune opacity, audio volume, blend mode, and crossfade duration.
+                  Trigger clips by click, keys 1–9, or MIDI pads. Stack layers with blend modes,
+                  effects, text overlays, camera feeds, and real-time audio visualizers synced to
+                  your track or selected mic/Line-In device.
                 </p>
               </div>
               <div className="py-8 md:pl-8">
                 <p className="font-mono text-[13px] tabular-nums text-vj-secondary-text">03. Output</p>
                 <h3 className="mt-2 text-[18px] font-semibold text-vj-text">
-                  Send fullscreen to your venue display
+                  Go Always-on-Top fullscreen on Screen 2
                 </h3>
                 <p className="mt-2.5 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Pick your projector or LED processor output display and launch borderless
-                  fullscreen output. Press <span className="font-mono text-[13px]">B</span> for
-                  instant blackout or <span className="font-mono text-[13px]">Esc</span> to close.
+                  Choose your projector or LED processor display and launch borderless fullscreen
+                  output that stays above the taskbar without stealing focus. Press{' '}
+                  <span className="font-mono text-[13px]">B</span> for blackout or{' '}
+                  <span className="font-mono text-[13px]">Esc</span> to exit.
                 </p>
               </div>
             </div>
@@ -489,8 +533,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                   Specifications
                 </h2>
                 <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Engineered for responsive, reliable live performance on Windows. Transparent about
-                  what the current pre-1.0 build supports today.
+                  Built for smooth, predictable live performance on modern rigs and older laptops
+                  alike. Honest about what ships today in v{APP_VERSION}.
                 </p>
               </div>
 
@@ -502,7 +546,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         <tr key={row.label} className="transition-colors hover:bg-vj-surface-elevated/60">
                           <th
                             scope="row"
-                            className="w-[38%] px-5 py-3.5 font-medium text-vj-text-muted align-top"
+                            className="w-[36%] px-5 py-3.5 font-medium text-vj-text-muted align-top"
                           >
                             {row.label}
                           </th>
@@ -538,9 +582,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                       Download VJexa for Windows
                     </h2>
                     <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                      Choose the standard installer, enterprise MSI package, or standalone portable
-                      executable. Every package uses clean <span className="font-mono text-[13px]">VJexa-*</span> naming
-                      and SHA-256 verification checksums.
+                      Choose the Setup installer (FFmpeg bundled), enterprise MSI (FFmpeg bundled),
+                      or standalone portable executable. Every package ships with SHA-256 checksums.
                     </p>
                     <p className="mt-2.5 text-[12px] leading-relaxed text-vj-text-muted">
                       Windows SmartScreen note: because free open-source builds are not yet EV code-signed,
@@ -580,8 +623,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         VJexa-*-Setup.exe (NSIS)
                       </p>
                       <p className="mt-3 text-[13px] leading-[1.55] text-vj-text-secondary">
-                        Installs cleanly for the current user with Start Menu shortcut and VJexa
-                        icon. Preserves projects and settings on upgrade.
+                        Bundles LGPL FFmpeg &amp; ffprobe out of the box. Adds Start Menu shortcut
+                        and preserves projects and settings on upgrade.
                       </p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 text-[13px] font-semibold text-vj-primary-text group-hover:underline">
@@ -609,8 +652,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         VJexa-*.msi
                       </p>
                       <p className="mt-3 text-[13px] leading-[1.55] text-vj-text-secondary">
-                        Native Windows Installer package suitable for managed venue PCs, IT
-                        deployments, and clean uninstall management.
+                        Native Windows Installer package with bundled FFmpeg &amp; ffprobe—suited
+                        for managed venue PCs and clean uninstall management.
                       </p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 text-[13px] font-semibold text-vj-text group-hover:text-vj-primary-text">
@@ -638,8 +681,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         VJexa-*-Portable.exe
                       </p>
                       <p className="mt-3 text-[13px] leading-[1.55] text-vj-text-secondary">
-                        Run directly from a USB drive or show folder. Requires WebView2 Runtime on
-                        Windows 10/11.
+                        Run directly from a USB drive or show folder. Download verified FFmpeg
+                        binaries in one click from Settings if needed.
                       </p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 text-[13px] font-semibold text-vj-secondary-text group-hover:underline">
@@ -652,7 +695,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-vj-border pt-5 text-[13px] text-vj-text-muted">
                   <span className="inline-flex items-center gap-2">
                     <RefreshCw className="h-3.5 w-3.5 text-vj-primary" />
-                    Automated Windows builds update continuously on the GitHub stable release channel.
+                    Rolling stable releases on GitHub with signed HTTPS auto-updates when configured.
                   </span>
                   <a
                     href={RELEASES_URL}
@@ -676,7 +719,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
               Frequently asked questions
             </h2>
             <p className="mt-3 text-[15px] text-vj-text-secondary">
-              Quick answers about compatibility, formats, dual-monitor setup, and updates.
+              Answers covering formats, audio visualizers, bundled FFmpeg, low-end laptop tuning,
+              and dual-monitor output.
             </p>
 
             <div className="mt-10 divide-y divide-vj-border border-y border-vj-border">

@@ -495,7 +495,7 @@ export function SettingsDialog({
             </select>
             <p className="mt-2 text-[11px] leading-relaxed text-vj-text-muted">
               {(draftSettings.outputEngine ?? 'webview2') === 'd3d11'
-                ? 'Opens a native borderless Direct3D 11 output window driven by FFmpeg decoding (single active video layer + effects & blend modes). Falls back automatically to WebView2 if unavailable or if initialization fails.'
+                ? 'Opens a native borderless Direct3D 11 output window driven by FFmpeg decoding (single active video layer + effects & blend modes). Falls back automatically to WebView2 if unavailable or if initialization fails. Note: the “NVIDIA Overlay (Alt+Z)” toast is an external driver overlay — VJexa reuses its output window to avoid re-triggering it on re-open; to hide it on first launch, disable the overlay for vjexa.exe in the NVIDIA App.'
                 : 'Uses the proven multi-layer WebView2 HTML5 canvas compositor supporting video, image, text, camera, transitions, and blend modes.'}
             </p>
           </div>
