@@ -175,6 +175,7 @@ jobs:
 
           $ver = (node -p "require('./package.json').version").Trim()
           $isTagRelease = "${{ github.ref }}".StartsWith("refs/tags/v")
+          $isMainPush   = ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/main")
           $buildVer = if ($isTagRelease) { $ver } else { "$ver-build.${{ github.run_number }}" }
           "BUILD_LABEL_VER=$buildVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
 
@@ -204,7 +205,7 @@ jobs:
             if ($nsisSig) { Copy-Item $nsisSig.FullName -Destination (Join-Path $updaterDir "$setupName.sig") }
             if ($msiSig)  { Copy-Item $msiSig.FullName  -Destination (Join-Path $updaterDir "$msiName.sig") }
 
-            if ($isTagRelease) {
+            if ($isTagRelease -or $isMainPush) {
               $preferredName = if ($nsisSig) { $setupName } elseif ($msiSig) { $msiName } else { $null }
               $preferredSig  = if ($nsisSig) { $nsisSig } elseif ($msiSig) { $msiSig } else { $null }
 
@@ -215,10 +216,10 @@ jobs:
 
               $sigContent = (Get-Content -Path $preferredSig.FullName -Raw).Trim()
               $encodedAssetName = [uri]::EscapeDataString($preferredName)
-              $tagName = "${{ github.ref_name }}"
+              $tagName = if ($isTagRelease) { "${{ github.ref_name }}" } else { "stable" }
               $downloadUrl = "https://github.com/${{ github.repository }}/releases/download/$tagName/$encodedAssetName"
               $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-              $notes = "VJexa $ver release. See CHANGELOG.md for full details."
+              $notes = if ($isTagRelease) { "VJexa $ver release. See CHANGELOG.md for full details." } else { "VJexa $buildVer (Stable) automatic release from main." }
 
               $manifest = [ordered]@{
                 version   = $ver
@@ -234,9 +235,9 @@ jobs:
 
               Set-Content -Path (Join-Path $updaterDir "latest.json") -Value $manifest -Encoding UTF8
               Set-Content -Path (Join-Path $publishDir "latest.json") -Value $manifest -Encoding UTF8
-              Write-Host "Generated signed updater manifest: latest.json (target: $preferredName)"
+              Write-Host "Generated signed updater manifest: latest.json (tag: $tagName, target: $preferredName)"
             } else {
-              Write-Host "Auto build ($buildVer): skipping latest.json so stable/tagged auto-updates remain unaffected."
+              Write-Host "Manual/non-main build ($buildVer): skipping latest.json so stable/tagged auto-updates remain unaffected."
             }
           }
 
@@ -277,16 +278,16 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-      - name: Update nightly tag & remove outdated assets
+      - name: Update stable tag & remove outdated assets
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git tag -f nightly
-          git push origin nightly --force
+          git tag -f stable
+          git push origin stable --force
 
-          $releaseJson = gh release view nightly --repo "${{ github.repository }}" --json assets 2>$null
+          $releaseJson = gh release view stable --repo "${{ github.repository }}" --json assets 2>$null
           $releaseExists = ($LASTEXITCODE -eq 0)
           $global:LASTEXITCODE = 0
 
@@ -294,8 +295,8 @@ jobs:
             $parsed = $releaseJson | ConvertFrom-Json
             foreach ($asset in $parsed.assets) {
               if ($asset.name) {
-                Write-Host "Removing previous nightly asset: $($asset.name)"
-                gh release delete-asset nightly "$($asset.name)" --repo "${{ github.repository }}" --yes
+                Write-Host "Removing previous stable asset: $($asset.name)"
+                gh release delete-asset stable "$($asset.name)" --repo "${{ github.repository }}" --yes
                 if ($LASTEXITCODE -ne 0) {
                   Write-Warning "Could not remove previous asset $($asset.name) (exit code $LASTEXITCODE)."
                   $global:LASTEXITCODE = 0
@@ -303,7 +304,7 @@ jobs:
               }
             }
           } else {
-            Write-Host "No existing nightly release found yet — it will be created in the next step."
+            Write-Host "No existing stable release found yet — it will be created in the next step."
           }
 
           $shortSha = "${{ github.sha }}".Substring(0, 7)
@@ -311,22 +312,22 @@ jobs:
           Automatic Windows build from ``main`` (Run **#${{ github.run_number }}**, commit ``$shortSha``).
 
           - Version label: ``$env:BUILD_LABEL_VER``
-          - Channel: **Nightly Pre-release** (automatically replaced on every push to ``main``)
-          - Stable/tagged releases remain clean under their own version tags (e.g. ``v0.2.1``, ``v1.0.0``).
+          - Channel: **Stable** (automatically updated on every push to ``main``)
+          - Versioned releases remain clean under their own version tags (e.g. ``v0.2.1``, ``v1.0.0``).
           "@
-          Set-Content -Path "nightly-notes.md" -Value $body -Encoding UTF8
+          Set-Content -Path "stable-notes.md" -Value $body -Encoding UTF8
           $global:LASTEXITCODE = 0
 
-      - name: Publish rolling Nightly pre-release on main push
+      - name: Publish rolling Stable release on main push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nightly
-          name: VJexa ${{ env.BUILD_LABEL_VER }} (Auto Build #${{ github.run_number }})
-          body_path: nightly-notes.md
+          tag_name: stable
+          name: VJexa ${{ env.BUILD_LABEL_VER }} (Stable #${{ github.run_number }})
+          body_path: stable-notes.md
           files: release-publish/*
-          prerelease: true
-          make_latest: "false"
+          prerelease: false
+          make_latest: "true"
 
       - name: Create GitHub Release on version tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -344,12 +345,12 @@ jobs:
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - name: Keep only the 3 most recent completed runs
+      - name: Keep only the 2 most recent runs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_RUN_ID: ${{ github.run_id }}
           REPO: ${{ github.repository }}
-          KEEP: "3"
+          KEEP: "1"
         run: |
           OLD_IDS=$(gh run list --repo "$REPO" --workflow "build.yml" --limit 100 \
             --json databaseId,status \
