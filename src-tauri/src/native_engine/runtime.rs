@@ -648,9 +648,9 @@ pub fn build_safe_download_client() -> Result<reqwest::Client, String> {
         if attempt.previous().len() >= 6 {
             return attempt.error("Too many HTTP redirects while downloading FFmpeg.");
         }
-        let next_url = attempt.url().as_str();
-        if !is_allowed_ffmpeg_download_url(next_url) {
-            return attempt.error(format!("Blocked redirect to untrusted host: {}", next_url));
+        if !is_allowed_ffmpeg_download_url(attempt.url().as_str()) {
+            let msg = format!("Blocked redirect to untrusted host: {}", attempt.url().as_str());
+            return attempt.error(msg);
         }
         attempt.follow()
     });
