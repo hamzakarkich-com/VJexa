@@ -111,6 +111,8 @@ jobs:
 
       - name: Download, verify & stage bundled LGPL FFmpeg (Windows x64)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -126,35 +128,155 @@ jobs:
           if (Test-Path $destDir) { Remove-Item $destDir -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $extractDir, $destDir | Out-Null
 
-          Write-Host "Fetching official FFmpeg checksums manifest: $checksumsUrl"
-          Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsPath -UseBasicParsing
+          function Select-LgplWin64FromLines {
+            param([string[]]$Lines)
+            $cands = @()
+            foreach ($line in $Lines) {
+              $trim = $line.Trim()
+              if (-not $trim -or $trim.StartsWith("#")) { continue }
+              if ($trim -match '^([0-9a-fA-F]{64})\s+\*?([^\s/\\]+\.zip)$') {
+                $hash = $Matches[1].ToLower()
+                $name = $Matches[2]
+                $lower = $name.ToLower()
+                if ($lower.Contains("win64-lgpl") -and -not $lower.Contains("shared")) {
+                  $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
+                  $cands += [PSCustomObject]@{ Priority = $prio; Name = $name; Hash = $hash }
+                }
+              }
+            }
+            return ($cands | Sort-Object Priority, Name | Select-Object -First 1)
+          }
 
-          # Select static Windows x64 LGPL archive (never GPL or shared DLL build)
-          $lines = Get-Content -Path $checksumsPath
-          $candidates = @()
-          foreach ($line in $lines) {
-            $trim = $line.Trim()
-            if (-not $trim -or $trim.StartsWith("#")) { continue }
-            if ($trim -match '^([0-9a-fA-F]{64})\s+\*?([^\s/\\]+\.zip)$') {
-              $hash = $Matches[1].ToLower()
-              $name = $Matches[2]
-              $lower = $name.ToLower()
-              if ($lower.Contains("win64-lgpl") -and -not $lower.Contains("shared")) {
-                $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
-                $candidates += [PSCustomObject]@{ Priority = $prio; Name = $name; Hash = $hash }
+          function Invoke-DownloadWithRetry {
+            param(
+              [string]$Uri,
+              [string]$OutFile,
+              [int]$MaxAttempts = 3,
+              [hashtable]$Headers = @{}
+            )
+            for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+              try {
+                if (Test-Path $OutFile) { Remove-Item $OutFile -Force -ErrorAction SilentlyContinue }
+                $params = @{
+                  Uri             = $Uri
+                  OutFile         = $OutFile
+                  UseBasicParsing = $true
+                  TimeoutSec      = 120
+                }
+                if ($Headers.Count -gt 0) { $params.Headers = $Headers }
+                Invoke-WebRequest @params
+                return $true
+              } catch {
+                $status = $null
+                if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                  $status = [int]$_.Exception.Response.StatusCode
+                }
+                $msg = if ($status) { "HTTP $status" } else { $_.Exception.Message }
+                Write-Warning "Download attempt $attempt/$MaxAttempts failed for $Uri ($msg)"
+                if ($status -eq 404 -and $attempt -ge 2) {
+                  return $false
+                }
+                if ($attempt -lt $MaxAttempts) {
+                  Start-Sleep -Seconds (5 * $attempt)
+                }
+              }
+            }
+            return $false
+          }
+
+          $picked = $null
+          $zipUrl = $null
+
+          # 1) Primary path: rolling `latest` checksums.sha256 manifest (with short retry)
+          Write-Host "Fetching official FFmpeg checksums manifest: $checksumsUrl"
+          if (Invoke-DownloadWithRetry -Uri $checksumsUrl -OutFile $checksumsPath -MaxAttempts 2) {
+            $lines = Get-Content -Path $checksumsPath
+            $candidate = Select-LgplWin64FromLines -Lines $lines
+            if ($candidate) {
+              $picked = $candidate
+              $zipUrl = "$releaseBase/$($candidate.Name)"
+            } else {
+              Write-Warning "checksums.sha256 from latest did not contain a valid static win64-lgpl ZIP entry; falling back to GitHub Releases API."
+            }
+          } else {
+            Write-Warning "Could not fetch latest/checksums.sha256 (BtbN tag may be rotating or temporarily unavailable); falling back to GitHub Releases API."
+          }
+
+          # 2) Fallback path: GitHub Releases API (latest + recent autobuild releases)
+          #    Uses the release's checksums.sha256 asset or GitHub's official asset sha256 digest.
+          if (-not $picked) {
+            $apiHeaders = @{
+              "Accept"     = "application/vnd.github+json"
+              "User-Agent" = "VJexa-CI"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+              $apiHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)"
+            }
+
+            $releasesUrl = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=10"
+            Write-Host "Querying BtbN/FFmpeg-Builds releases API: $releasesUrl"
+            $releases = Invoke-RestMethod -Uri $releasesUrl -Headers $apiHeaders -TimeoutSec 60
+
+            $orderedReleases = @($releases | Where-Object { -not $_.draft }) | Sort-Object @{ Expression = { if ($_.tag_name -eq "latest") { 0 } else { 1 } } }, @{ Expression = { $_.published_at }; Descending = $true }
+
+            foreach ($rel in $orderedReleases) {
+              $assets = @($rel.assets)
+              if ($assets.Count -eq 0) { continue }
+
+              # Try release's checksums.sha256 asset first if present
+              $csAsset = $assets | Where-Object { $_.name -eq "checksums.sha256" } | Select-Object -First 1
+              if ($csAsset -and $csAsset.browser_download_url) {
+                if (Invoke-DownloadWithRetry -Uri $csAsset.browser_download_url -OutFile $checksumsPath -MaxAttempts 2) {
+                  $lines = Get-Content -Path $checksumsPath
+                  $candidate = Select-LgplWin64FromLines -Lines $lines
+                  if ($candidate) {
+                    $zipAsset = $assets | Where-Object { $_.name -eq $candidate.Name } | Select-Object -First 1
+                    if ($zipAsset -and $zipAsset.browser_download_url) {
+                      $picked = $candidate
+                      $zipUrl = $zipAsset.browser_download_url
+                      Write-Host "Selected $($candidate.Name) from release tag '$($rel.tag_name)' via checksums.sha256."
+                      break
+                    }
+                  }
+                }
+              }
+
+              # Otherwise use GitHub's built-in SHA-256 asset digest if available
+              $zipCandidates = @()
+              foreach ($asset in $assets) {
+                $name = [string]$asset.name
+                $lower = $name.ToLower()
+                $digest = [string]$asset.digest
+                if ($lower.EndsWith(".zip") -and $lower.Contains("win64-lgpl") -and -not $lower.Contains("shared") -and $digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                  $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
+                  $zipCandidates += [PSCustomObject]@{
+                    Priority = $prio
+                    Name     = $name
+                    Hash     = $Matches[1].ToLower()
+                    Url      = [string]$asset.browser_download_url
+                  }
+                }
+              }
+              $apiPicked = $zipCandidates | Sort-Object Priority, Name | Select-Object -First 1
+              if ($apiPicked) {
+                $picked = [PSCustomObject]@{ Priority = $apiPicked.Priority; Name = $apiPicked.Name; Hash = $apiPicked.Hash }
+                $zipUrl = $apiPicked.Url
+                Write-Host "Selected $($apiPicked.Name) from release tag '$($rel.tag_name)' via GitHub asset SHA-256 digest."
+                break
               }
             }
           }
 
-          $picked = $candidates | Sort-Object Priority, Name | Select-Object -First 1
-          if (-not $picked) {
-            Write-Error "Could not locate a static win64-lgpl ZIP build in checksums.sha256."
+          if (-not $picked -or -not $zipUrl) {
+            Write-Error "Could not locate a verified static win64-lgpl ZIP build from BtbN/FFmpeg-Builds (tried latest checksums.sha256 and GitHub Releases API)."
             exit 1
           }
 
-          $zipUrl = "$releaseBase/$($picked.Name)"
           Write-Host "Downloading verified LGPL archive: $zipUrl"
-          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+          if (-not (Invoke-DownloadWithRetry -Uri $zipUrl -OutFile $zipPath -MaxAttempts 3)) {
+            Write-Error "Failed to download FFmpeg archive after 3 attempts: $zipUrl"
+            exit 1
+          }
 
           $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
           if ($actualHash -ne $picked.Hash) {
