@@ -377,10 +377,10 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsIconic, IsWindow,
         LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetWindowPos, ShowWindow,
-        TranslateMessage, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SWP_HIDEWINDOW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-        WM_CLOSE, WM_KEYDOWN, WM_SETCURSOR, WM_SYSCOMMAND, WNDCLASSW, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        TranslateMessage, HCURSOR, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+        SW_SHOWNOACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_SETCURSOR, WM_SYSCOMMAND, WNDCLASSW,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     /// Set by `output_wnd_proc` on `Esc`, `Alt+F4`, or `WM_CLOSE` and consumed by the
@@ -478,9 +478,8 @@ mod win_impl {
             }
             WM_SETCURSOR => {
                 if should_hide_cursor_for_hit_test(lparam.0) {
-                    let _ = SetCursor(None);
-                } else {
-                    let arrow = LoadCursorW(None, IDC_ARROW).ok();
+                    let _ = SetCursor(HCURSOR::default());
+                } else if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
                     let _ = SetCursor(arrow);
                 }
                 LRESULT(1)
