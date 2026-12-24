@@ -877,7 +877,7 @@ impl DecoderWorker {
             return None;
         };
 
-        let mut child = match spawn_ffmpeg_pipe(&validated, backend, format, 0) {
+        let child = match spawn_ffmpeg_pipe(&validated, backend, format, 0) {
             Ok(c) => c,
             Err(err) if backend == DecoderBackendKind::D3d11vaHardware => {
                 backend = DecoderBackendKind::SoftwareFallback;
