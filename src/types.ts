@@ -192,6 +192,9 @@ export interface NativeRendererDiagnostics {
   width: number;
   height: number;
   presentedFrames: number;
+  presentedFps: number;
+  decoderFps: number;
+  clockDriftMs: number;
   droppedLateFrames: number;
   deviceLostRecoveries: number;
   lastFrameFormat: string | null;

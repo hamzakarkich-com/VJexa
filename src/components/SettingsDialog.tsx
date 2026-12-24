@@ -36,6 +36,7 @@ import {
   formatBinarySourceLabel,
   isTauriRuntime,
   nativeCheckEngineCapabilities,
+  nativeGetRendererStatus,
   nativeInstallFfmpegRuntime,
   subscribeFfmpegInstallProgress,
 } from '../lib/tauriBridge';
@@ -114,6 +115,25 @@ export function SettingsDialog({
       unsub();
     };
   }, []);
+
+  // Lightweight 1Hz status poll while viewing the Media Engine tab (does not re-run ffmpeg -version probes)
+  useEffect(() => {
+    if (!isTauri || tab !== 'engine') return;
+    let active = true;
+    const poll = () => {
+      nativeGetRendererStatus()
+        .then((renderer) => {
+          if (!active || !renderer) return;
+          setCapabilities((prev) => (prev ? { ...prev, nativeRenderer: renderer } : prev));
+        })
+        .catch(() => {});
+    };
+    const timer = window.setInterval(poll, 1000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isTauri, tab]);
 
   const handleInstallFfmpeg = async () => {
     setFfmpegError(null);
@@ -718,6 +738,39 @@ export function SettingsDialog({
                         ? `Hardware (${capabilities.nativeRenderer.gpuClass ?? 'GPU'})`
                         : 'WARP software'
                       : 'Inactive'}
+                  </span>
+                </div>
+                <div>
+                  Decoder FPS:{' '}
+                  <span className="text-vj-text">
+                    {capabilities.nativeRenderer.decoderFps.toFixed(1)}
+                  </span>
+                </div>
+                <div>
+                  Presented FPS:{' '}
+                  <span className="text-vj-primary-text">
+                    {capabilities.nativeRenderer.presentedFps.toFixed(1)}
+                  </span>
+                </div>
+                <div>
+                  Clock drift:{' '}
+                  <span
+                    className={
+                      Math.abs(capabilities.nativeRenderer.clockDriftMs) > 250
+                        ? 'text-vj-danger-text'
+                        : Math.abs(capabilities.nativeRenderer.clockDriftMs) > 80
+                          ? 'text-vj-secondary-text'
+                          : 'text-vj-text'
+                    }
+                  >
+                    {capabilities.nativeRenderer.clockDriftMs >= 0 ? '+' : ''}
+                    {Math.round(capabilities.nativeRenderer.clockDriftMs)} ms
+                  </span>
+                </div>
+                <div>
+                  Pixel format:{' '}
+                  <span className="text-vj-text">
+                    {capabilities.nativeRenderer.lastFrameFormat ?? 'None'}
                   </span>
                 </div>
                 <div>

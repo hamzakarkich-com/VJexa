@@ -1071,6 +1071,10 @@ export class PlaybackEngine {
     this.emit();
   }
 
+  public getLayerSeekSeq(layerId: string): number {
+    return this.layerSeekSeq.get(layerId) ?? 0;
+  }
+
   public pauseAll(shouldEmit = true): string[] {
     const pausedIds: string[] = [];
     for (const layer of this.layers) {

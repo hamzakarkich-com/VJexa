@@ -135,12 +135,18 @@ import {
   nativeRendererSetBlackout,
   nativeRendererSetEffects,
   nativeRendererSetFit,
+  nativeRendererSyncClock,
   nativeSavePreferences,
   nativeSaveProjectFile,
   nativeScanMediaFolder,
   resolveLocalMediaUrl,
   subscribeSceneSync,
 } from './lib/tauriBridge';
+import {
+  createD3d11SyncCache,
+  planD3d11Sync,
+  type D3d11SyncCache,
+} from './lib/d3d11Sync';
 import { PlaybackEngine } from './engine/PlaybackEngine';
 import { SceneCanvas } from './components/SceneCanvas';
 import { RemoteOutputWindow } from './components/RemoteOutputWindow';
@@ -344,12 +350,7 @@ function VJexaStudio() {
   const outputOpenRef = useRef(false);
   const nativeOutputActiveRef = useRef(false);
   const d3d11OutputActiveRef = useRef(false);
-  const d3d11LastMediaRef = useRef<{
-    path: string;
-    playing: boolean;
-    loop: boolean;
-    speed: number;
-  } | null>(null);
+  const d3d11SyncCacheRef = useRef<D3d11SyncCache>(createD3d11SyncCache());
   const exportInProgressRef = useRef(false);
   const exportAbortRef = useRef<AbortController | null>(null);
   const loadTokenRef = useRef(0);
@@ -541,7 +542,7 @@ function VJexaStudio() {
         outputControllerRef.current.clearPending();
         nativeOutputActiveRef.current = false;
         d3d11OutputActiveRef.current = false;
-        d3d11LastMediaRef.current = null;
+        d3d11SyncCacheRef.current = createD3d11SyncCache();
         outputOpenRef.current = false;
         setNativeOutputActive(false);
         setD3d11OutputActive(false);
@@ -574,83 +575,99 @@ function VJexaStudio() {
     };
   }, [revokeAllBlobUrls]);
 
-  // Sync active video layer, effects, blackout, and scaling mode to native D3D11 output when active
+  // Sync active video layer, effects, blackout, scaling mode, and master audio clock
+  // to native D3D11 output with strict IPC deduplication (no spam on positionMs ticks).
   useEffect(() => {
     if (!d3d11OutputActive) {
-      d3d11LastMediaRef.current = null;
+      d3d11SyncCacheRef.current = createD3d11SyncCache();
       return;
     }
-
-    void nativeRendererSetBlackout(blackout);
-    void nativeRendererSetFit(settings.fitMode === 'cover');
 
     const topVideo = [...layers]
       .filter((l) => l.enabled && l.mediaType === 'video' && Boolean(l.path))
       .sort((a, b) => b.zIndex - a.zIndex)[0];
 
-    if (!topVideo) {
-      if (d3d11LastMediaRef.current) {
-        void nativeEngineControl({ type: 'stop' });
-        d3d11LastMediaRef.current = null;
-      }
-      void nativeRendererSetEffects({
-        opacity: 0,
-        brightness: 1,
-        contrast: 1,
-        saturation: 1,
-        invert: false,
-        mirrorX: false,
-        blendMode: 'normal',
-      });
+    const effOpacity = topVideo
+      ? Math.max(
+          0,
+          Math.min(1, (topVideo.opacity / 100) * (masterOpacity / 100) * topVideo.fadeFactor)
+        )
+      : 0;
+    const fx = topVideo?.effects;
+    const plan = planD3d11Sync(
+      d3d11SyncCacheRef.current,
+      {
+        blackout,
+        fitCover: settings.fitMode === 'cover',
+        effects: {
+          opacity: effOpacity,
+          brightness: (fx?.brightness ?? 100) / 100,
+          contrast: (fx?.contrast ?? 100) / 100,
+          saturation: (fx?.saturation ?? 100) / 100,
+          invert: Boolean(fx?.invert),
+          mirrorX: Boolean(fx?.mirror),
+          blendMode: topVideo?.blendMode ?? 'normal',
+        },
+        topVideo: topVideo
+          ? {
+              path: topVideo.path,
+              playing: topVideo.playing,
+              loop: topVideo.loop,
+              speed: topVideo.speed ?? 1,
+              positionMs: topVideo.positionMs,
+              seekSeq: engine.getLayerSeekSeq(topVideo.id),
+            }
+          : null,
+      },
+      typeof performance !== 'undefined' ? performance.now() : Date.now()
+    );
+    d3d11SyncCacheRef.current = plan.nextCache;
+
+    if (plan.setBlackout !== null) {
+      void nativeRendererSetBlackout(plan.setBlackout);
+    }
+    if (plan.setFitCover !== null) {
+      void nativeRendererSetFit(plan.setFitCover);
+    }
+    if (plan.setEffects) {
+      void nativeRendererSetEffects(plan.setEffects);
+    }
+    if (plan.stopMedia) {
+      void nativeEngineControl({ type: 'stop' });
       return;
     }
-
-    const effOpacity = Math.max(
-      0,
-      Math.min(1, (topVideo.opacity / 100) * (masterOpacity / 100) * topVideo.fadeFactor)
-    );
-    const fx = topVideo.effects;
-    void nativeRendererSetEffects({
-      opacity: effOpacity,
-      brightness: (fx?.brightness ?? 100) / 100,
-      contrast: (fx?.contrast ?? 100) / 100,
-      saturation: (fx?.saturation ?? 100) / 100,
-      invert: Boolean(fx?.invert),
-      mirrorX: Boolean(fx?.mirror),
-      blendMode: topVideo.blendMode,
-    });
-
-    const prev = d3d11LastMediaRef.current;
-    const desiredSpeed = topVideo.speed ?? 1;
-    if (!prev || prev.path !== topVideo.path) {
-      d3d11LastMediaRef.current = {
-        path: topVideo.path,
-        playing: topVideo.playing,
-        loop: topVideo.loop,
-        speed: desiredSpeed,
-      };
-      void nativeEngineOpen(topVideo.path, true, topVideo.playing, topVideo.loop);
-      if (desiredSpeed !== 1) {
-        void nativeEngineControl({ type: 'set_speed', speed: desiredSpeed });
+    if (plan.openMedia) {
+      void nativeEngineOpen(
+        plan.openMedia.path,
+        true,
+        plan.openMedia.autoplay,
+        plan.openMedia.loopEnabled,
+        plan.openMedia.startMs
+      );
+      if (Math.abs(plan.openMedia.speed - 1) > 0.001) {
+        void nativeEngineControl({ type: 'set_speed', speed: plan.openMedia.speed });
       }
-    } else {
-      if (prev.loop !== topVideo.loop) {
-        void nativeEngineControl({ type: 'set_loop', enabled: topVideo.loop });
-      }
-      if (prev.speed !== desiredSpeed) {
-        void nativeEngineControl({ type: 'set_speed', speed: desiredSpeed });
-      }
-      if (prev.playing !== topVideo.playing) {
-        void nativeEngineControl({ type: topVideo.playing ? 'play' : 'pause' });
-      }
-      d3d11LastMediaRef.current = {
-        path: topVideo.path,
-        playing: topVideo.playing,
-        loop: topVideo.loop,
-        speed: desiredSpeed,
-      };
+      return;
     }
-  }, [d3d11OutputActive, layers, blackout, masterOpacity, settings.fitMode]);
+    if (plan.setLoop !== null) {
+      void nativeEngineControl({ type: 'set_loop', enabled: plan.setLoop });
+    }
+    if (plan.setSpeed !== null) {
+      void nativeEngineControl({ type: 'set_speed', speed: plan.setSpeed });
+    }
+    if (plan.setPlaying !== null) {
+      void nativeEngineControl({ type: plan.setPlaying ? 'play' : 'pause' });
+    }
+    if (plan.seekMs !== null) {
+      void nativeEngineControl({ type: 'seek', position_ms: plan.seekMs });
+    } else if (plan.syncClock) {
+      void nativeRendererSyncClock(
+        plan.syncClock.positionMs,
+        plan.syncClock.playing,
+        plan.syncClock.speed
+      );
+    }
+  }, [d3d11OutputActive, layers, blackout, masterOpacity, settings.fitMode, engine]);
 
   // Sync fullscreenchange listener so exiting browser fullscreen via browser UI updates state
   useEffect(() => {
@@ -1914,7 +1931,7 @@ function VJexaStudio() {
       try {
         await nativeRendererCloseOutput();
         await nativeEngineControl({ type: 'stop' });
-        d3d11LastMediaRef.current = null;
+        d3d11SyncCacheRef.current = createD3d11SyncCache();
         d3d11OutputActiveRef.current = false;
         nativeOutputActiveRef.current = false;
         setD3d11OutputActive(false);

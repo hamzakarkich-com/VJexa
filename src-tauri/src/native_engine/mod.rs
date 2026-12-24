@@ -150,6 +150,10 @@ struct ManagerInner {
     presenter: Option<NativeD3d11Presenter>,
     texture_pool: GpuTexturePool,
     output_surface: CompositorSurface,
+    last_playing: bool,
+    last_speed: f64,
+    last_blackout: Option<bool>,
+    last_fit_cover: Option<bool>,
 }
 
 /// Tauri-managed owner of the isolated native media engine state.
@@ -176,6 +180,10 @@ impl NativeEngineManager {
                 presenter: None,
                 texture_pool: GpuTexturePool::new(max_vram),
                 output_surface: CompositorSurface::new("output", 1920, 1080, 1.0, false),
+                last_playing: false,
+                last_speed: 1.0,
+                last_blackout: None,
+                last_fit_cover: None,
             }),
         }
     }
@@ -214,10 +222,17 @@ impl NativeEngineManager {
                 .map(|l| l.id.clone())
                 .collect();
             guard.texture_pool.retain_layers(&active_ids);
+            let cover = snap.fit_mode == "cover";
             if let Some(presenter) = guard.presenter.as_ref() {
-                let _ = presenter.send(PresenterCommand::SetBlackout(snap.blackout));
-                let _ = presenter.send(PresenterCommand::SetFitCover(snap.fit_mode == "cover"));
+                if guard.last_blackout != Some(snap.blackout) {
+                    let _ = presenter.send(PresenterCommand::SetBlackout(snap.blackout));
+                }
+                if guard.last_fit_cover != Some(cover) {
+                    let _ = presenter.send(PresenterCommand::SetFitCover(cover));
+                }
             }
+            guard.last_blackout = Some(snap.blackout);
+            guard.last_fit_cover = Some(cover);
         }
     }
 
@@ -376,20 +391,60 @@ impl NativeEngineManager {
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
-        if let Some(presenter) = guard.presenter.as_ref() {
-            return Ok(presenter.status());
+        let mut st = if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.status()
+        } else {
+            NativeRendererStatus {
+                d3d11_compiled: d3d11_backend::is_d3d11_backend_compiled(),
+                ..NativeRendererStatus::default()
+            }
+        };
+        if let Some(decoder) = guard.decoder.as_ref() {
+            let ds = decoder.status();
+            st.decoder_fps = ds.decoder_fps;
+            if st.last_frame_format.is_none() {
+                st.last_frame_format = ds.active_pixel_format;
+            }
         }
-        Ok(NativeRendererStatus {
-            d3d11_compiled: d3d11_backend::is_d3d11_backend_compiled(),
-            ..NativeRendererStatus::default()
-        })
+        Ok(st)
     }
 
-    pub fn set_native_blackout(&self, blackout: bool) -> Result<(), String> {
-        let guard = self
+    pub fn sync_native_target_clock(
+        &self,
+        position_ms: u64,
+        playing: bool,
+        speed: f64,
+    ) -> Result<(), String> {
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
+        let safe_speed = if speed.is_finite() {
+            speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        guard.last_playing = playing;
+        guard.last_speed = safe_speed;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetTargetClock {
+                position_ms,
+                playing,
+                speed: safe_speed,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn set_native_blackout(&self, blackout: bool) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if guard.last_blackout == Some(blackout) {
+            return Ok(());
+        }
+        guard.last_blackout = Some(blackout);
         if let Some(presenter) = guard.presenter.as_ref() {
             presenter.send(PresenterCommand::SetBlackout(blackout))?;
         }
@@ -397,10 +452,14 @@ impl NativeEngineManager {
     }
 
     pub fn set_native_fit_cover(&self, cover: bool) -> Result<(), String> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if guard.last_fit_cover == Some(cover) {
+            return Ok(());
+        }
+        guard.last_fit_cover = Some(cover);
         if let Some(presenter) = guard.presenter.as_ref() {
             presenter.send(PresenterCommand::SetFitCover(cover))?;
         }
@@ -453,10 +512,62 @@ impl NativeEngineManager {
         if matches!(cmd, DecoderCommand::Open { .. }) {
             self.ensure_decoder_worker()?;
         }
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
+        let presenter_cmd = match &cmd {
+            DecoderCommand::Open {
+                autoplay, start_ms, ..
+            } => {
+                guard.last_playing = *autoplay;
+                Some(PresenterCommand::ResetClock {
+                    position_ms: *start_ms,
+                    playing: *autoplay,
+                    speed: guard.last_speed,
+                })
+            }
+            DecoderCommand::Play => {
+                guard.last_playing = true;
+                Some(PresenterCommand::SetPlaybackState {
+                    playing: true,
+                    speed: guard.last_speed,
+                })
+            }
+            DecoderCommand::Pause => {
+                guard.last_playing = false;
+                Some(PresenterCommand::SetPlaybackState {
+                    playing: false,
+                    speed: guard.last_speed,
+                })
+            }
+            DecoderCommand::SetSpeed { speed } => {
+                if speed.is_finite() {
+                    guard.last_speed = speed.clamp(0.25, 4.0);
+                }
+                Some(PresenterCommand::SetPlaybackState {
+                    playing: guard.last_playing,
+                    speed: guard.last_speed,
+                })
+            }
+            DecoderCommand::Seek { position_ms } => Some(PresenterCommand::ResetClock {
+                position_ms: *position_ms,
+                playing: guard.last_playing,
+                speed: guard.last_speed,
+            }),
+            DecoderCommand::Stop => {
+                guard.last_playing = false;
+                Some(PresenterCommand::ResetClock {
+                    position_ms: 0,
+                    playing: false,
+                    speed: guard.last_speed,
+                })
+            }
+            _ => None,
+        };
+        if let (Some(p_cmd), Some(presenter)) = (presenter_cmd, guard.presenter.as_ref()) {
+            let _ = presenter.send(p_cmd);
+        }
         let Some(worker) = guard.decoder.as_ref() else {
             return Ok(DecoderStatus::default());
         };
@@ -464,20 +575,30 @@ impl NativeEngineManager {
         Ok(worker.status())
     }
 
-    /// Opens a media file on the dedicated FFmpeg decoder thread.
+    /// Opens a media file on the dedicated FFmpeg decoder thread starting at `start_ms`.
     pub fn open_media(
         &self,
         path: String,
         prefer_hw: Option<bool>,
         autoplay: bool,
         loop_enabled: bool,
+        start_ms: u64,
     ) -> Result<DecoderStatus, String> {
         self.ensure_decoder_worker()?;
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
+        guard.last_playing = autoplay;
         let hw = prefer_hw.unwrap_or(guard.config.prefer_hw_decode);
+        let speed = guard.last_speed;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            let _ = presenter.send(PresenterCommand::ResetClock {
+                position_ms: start_ms,
+                playing: autoplay,
+                speed,
+            });
+        }
         let worker = guard
             .decoder
             .as_ref()
@@ -488,6 +609,7 @@ impl NativeEngineManager {
                 prefer_hw: hw,
                 autoplay,
                 loop_enabled,
+                start_ms,
             })
             .map_err(|e| e.to_string())?;
         Ok(worker.status())
@@ -592,10 +714,10 @@ mod tests {
     fn manager_handles_repeated_media_open_and_stop_cleanup() {
         let mgr = NativeEngineManager::from_env();
         let _ = mgr
-            .open_media("/nonexistent/first.mp4".into(), Some(true), false, false)
+            .open_media("/nonexistent/first.mp4".into(), Some(true), false, false, 0)
             .expect("first open command should enqueue");
         let _ = mgr
-            .open_media("/nonexistent/second.mp4".into(), Some(false), false, true)
+            .open_media("/nonexistent/second.mp4".into(), Some(false), false, true, 5000)
             .expect("second open command should enqueue");
         mgr.stop_media().expect("stop_media should shut down cleanly");
         assert_eq!(

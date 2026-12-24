@@ -7,9 +7,9 @@
 
 use super::queue::{AvSyncClock, DecodedFrame, DecodedFrameQueue, PixelFormat, QueueMetrics};
 use super::runtime::discover_runtime_tools_with_dir;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -82,6 +82,8 @@ pub enum DecoderCommand {
         autoplay: bool,
         #[serde(default)]
         loop_enabled: bool,
+        #[serde(default)]
+        start_ms: u64,
     },
     Play,
     Pause,
@@ -124,6 +126,8 @@ pub struct DecoderStatus {
     pub speed: f64,
     pub seek_epoch: u64,
     pub decoded_frames: u64,
+    pub decoder_fps: f64,
+    pub active_pixel_format: Option<PixelFormat>,
     pub fallback_reason: Option<String>,
     pub last_error: Option<String>,
     pub queue: QueueMetrics,
@@ -145,6 +149,8 @@ impl Default for DecoderStatus {
             speed: 1.0,
             seek_epoch: 0,
             decoded_frames: 0,
+            decoder_fps: 0.0,
+            active_pixel_format: None,
             fallback_reason: None,
             last_error: None,
             queue: QueueMetrics::default(),
@@ -288,11 +294,15 @@ pub fn parse_ffprobe_video_json(raw_json: &str) -> Result<ProbedVideoStream, Dec
         ));
     }
 
-    let fps_str = stream
-        .get("r_frame_rate")
-        .or_else(|| stream.get("avg_frame_rate"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("30/1");
+    let r_fps = stream.get("r_frame_rate").and_then(|v| v.as_str()).unwrap_or("");
+    let avg_fps = stream.get("avg_frame_rate").and_then(|v| v.as_str()).unwrap_or("");
+    let fps_str = if !r_fps.is_empty() && r_fps != "0/0" {
+        r_fps
+    } else if !avg_fps.is_empty() && avg_fps != "0/0" {
+        avg_fps
+    } else {
+        "30/1"
+    };
     let fps = parse_rational_fps(fps_str);
 
     let duration_sec = parsed
@@ -445,16 +455,25 @@ fn terminate_child(child: &mut Option<Child>) {
     }
 }
 
+fn wrap_stdout_reader(child: &mut Child, frame_bytes: usize) -> Option<BufReader<ChildStdout>> {
+    let stdout = child.stdout.take()?;
+    let cap = frame_bytes.clamp(256 * 1024, 4 * 1024 * 1024);
+    Some(BufReader::with_capacity(cap, stdout))
+}
+
 struct ActiveSession {
     path: String,
     stream: ProbedVideoStream,
     backend: DecoderBackendKind,
     format: PixelFormat,
     frame_bytes: usize,
-    frame_duration_ms: u64,
-    next_pts_ms: u64,
+    /// Exact frame duration in microseconds (`1_000_000.0 / fps`) so fractional FPS never drifts.
+    frame_duration_us: f64,
+    /// Monotonic next frame PTS in microseconds.
+    next_pts_us: f64,
     frames_from_child: u64,
     child: Option<Child>,
+    stdout_reader: Option<BufReader<ChildStdout>>,
     d3d11va_allowed: bool,
     tried_sw_fallback: bool,
     app_managed_dir: Option<PathBuf>,
@@ -462,21 +481,24 @@ struct ActiveSession {
 
 impl ActiveSession {
     fn restart_pipe(&mut self, seek_ms: u64) -> Result<(), DecoderError> {
+        self.stdout_reader = None;
         terminate_child(&mut self.child);
-        self.next_pts_ms = seek_ms;
+        self.next_pts_us = (seek_ms as f64) * 1000.0;
         self.frames_from_child = 0;
-        let child = spawn_ffmpeg_pipe(
+        let mut child = spawn_ffmpeg_pipe(
             &self.path,
             self.backend,
             self.format,
             seek_ms,
             self.app_managed_dir.as_deref(),
         )?;
+        self.stdout_reader = wrap_stdout_reader(&mut child, self.frame_bytes);
         self.child = Some(child);
         Ok(())
     }
 
     fn shutdown(&mut self) {
+        self.stdout_reader = None;
         terminate_child(&mut self.child);
     }
 }
@@ -528,6 +550,7 @@ impl DecoderWorker {
     fn apply_command(
         cmd: DecoderCommand,
         session: &mut Option<ActiveSession>,
+        pending_frame: &mut Option<DecodedFrame>,
         clock: &mut AvSyncClock,
         frames: &Arc<DecodedFrameQueue>,
         status: &Arc<Mutex<DecoderStatus>>,
@@ -540,7 +563,11 @@ impl DecoderWorker {
                 prefer_hw,
                 autoplay,
                 loop_enabled,
+                start_ms,
             } => {
+                if let Some(f) = pending_frame.take() {
+                    frames.recycle_frame(f);
+                }
                 if let Some(mut old) = session.take() {
                     old.shutdown();
                 }
@@ -554,7 +581,9 @@ impl DecoderWorker {
                     prefer_hw,
                     autoplay,
                     loop_enabled,
+                    start_ms,
                     clock,
+                    frames,
                     status,
                     hw_probe,
                     app_managed_dir,
@@ -587,12 +616,16 @@ impl DecoderWorker {
             DecoderCommand::Pause => {
                 clock.set_playing(false);
                 if let Ok(mut s) = status.lock() {
+                    s.decoder_fps = 0.0;
                     if s.state == DecoderState::Playing {
                         s.state = DecoderState::Paused;
                     }
                 }
             }
             DecoderCommand::Seek { position_ms } => {
+                if let Some(f) = pending_frame.take() {
+                    frames.recycle_frame(f);
+                }
                 let clamped = if let Some(active) = session.as_ref() {
                     if active.stream.duration_ms > 0 {
                         position_ms.min(active.stream.duration_ms)
@@ -640,27 +673,36 @@ impl DecoderWorker {
                 }
             }
             DecoderCommand::Stop => {
+                if let Some(f) = pending_frame.take() {
+                    frames.recycle_frame(f);
+                }
                 clock.set_playing(false);
                 let epoch = clock.seek_to(0);
                 if let Some(active) = session.as_mut() {
                     active.shutdown();
-                    active.next_pts_ms = 0;
+                    active.next_pts_us = 0.0;
                     active.frames_from_child = 0;
                 }
+                frames.retain_epoch(epoch);
                 frames.clear();
                 if let Ok(mut s) = status.lock() {
                     s.state = DecoderState::Stopped;
                     s.position_ms = 0;
                     s.seek_epoch = epoch;
+                    s.decoder_fps = 0.0;
                 }
             }
             DecoderCommand::Shutdown => {
+                if let Some(f) = pending_frame.take() {
+                    frames.recycle_frame(f);
+                }
                 if let Some(mut active) = session.take() {
                     active.shutdown();
                 }
                 frames.close();
                 if let Ok(mut s) = status.lock() {
                     s.state = DecoderState::Stopped;
+                    s.decoder_fps = 0.0;
                 }
                 return false;
             }
@@ -676,8 +718,11 @@ impl DecoderWorker {
     ) {
         let mut hw_probe = probe_ffmpeg_hwaccels_with_dir(app_managed_dir.as_deref());
         let mut session: Option<ActiveSession> = None;
+        let mut pending_frame: Option<DecodedFrame> = None;
         let mut clock = AvSyncClock::default();
         let mut last_tick = Instant::now();
+        let mut fps_window_start = Instant::now();
+        let mut fps_window_frames = 0u64;
 
         loop {
             let drain_timeout = if clock.is_playing() && session.is_some() {
@@ -691,6 +736,7 @@ impl DecoderWorker {
                     let keep_running = Self::apply_command(
                         cmd,
                         &mut session,
+                        &mut pending_frame,
                         &mut clock,
                         &frames,
                         &status,
@@ -706,11 +752,12 @@ impl DecoderWorker {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
 
-            // Drain any extra queued commands promptly before blocking on frame read.
+            // Drain any extra queued commands promptly before blocking on frame read or queue space.
             while let Ok(cmd) = rx.try_recv() {
                 let keep_running = Self::apply_command(
                     cmd,
                     &mut session,
+                    &mut pending_frame,
                     &mut clock,
                     &frames,
                     &status,
@@ -718,6 +765,9 @@ impl DecoderWorker {
                     app_managed_dir.as_deref(),
                 );
                 if !keep_running {
+                    if let Some(f) = pending_frame.take() {
+                        frames.recycle_frame(f);
+                    }
                     if let Some(mut active) = session.take() {
                         active.shutdown();
                     }
@@ -741,45 +791,80 @@ impl DecoderWorker {
                 continue;
             }
 
+            // Natural OS backpressure: if the bounded queue is full because the presenter is
+            // pacing frames in real time, hold the already-decoded frame here and wait briefly
+            // so FFmpeg pauses automatically instead of racing ahead or churning allocations.
+            if let Some(frame) = pending_frame.take() {
+                match frames.push_blocking_timeout(frame, Duration::from_millis(12)) {
+                    Ok(_) => {}
+                    Err(still_pending) => {
+                        pending_frame = Some(still_pending);
+                        continue;
+                    }
+                }
+            }
+
             let Some(active) = session.as_mut() else {
                 continue;
             };
-            let Some(child) = active.child.as_mut() else {
-                continue;
-            };
-            let Some(stdout) = child.stdout.as_mut() else {
+            let Some(reader) = active.stdout_reader.as_mut() else {
                 continue;
             };
 
-            let mut buf = vec![0u8; active.frame_bytes];
-            match read_full_frame(stdout, &mut buf) {
+            let mut buf = frames.take_buffer(active.frame_bytes);
+            match read_full_frame(reader, &mut buf) {
                 Ok(true) => {
-                    let pts_ms = active.next_pts_ms;
-                    active.next_pts_ms = pts_ms.saturating_add(active.frame_duration_ms);
+                    let pts_us = active.next_pts_us.max(0.0).round() as u64;
+                    let dur_us = active.frame_duration_us.round().max(1000.0) as u64;
+                    active.next_pts_us += active.frame_duration_us;
                     active.frames_from_child = active.frames_from_child.saturating_add(1);
-                    let frame = DecodedFrame::cpu_frame(
-                        pts_ms,
-                        active.frame_duration_ms,
+
+                    let frame = DecodedFrame::cpu_frame_us(
+                        pts_us,
+                        dur_us,
                         active.stream.width,
                         active.stream.height,
                         active.format,
                         clock.seek_epoch(),
                         buf,
                     );
-                    frames.push(frame);
+
+                    fps_window_frames = fps_window_frames.saturating_add(1);
+                    let window_elapsed = fps_window_start.elapsed().as_secs_f64();
+                    let updated_fps = if window_elapsed >= 0.5 {
+                        let fps = (fps_window_frames as f64) / window_elapsed;
+                        fps_window_start = Instant::now();
+                        fps_window_frames = 0;
+                        Some(fps)
+                    } else {
+                        None
+                    };
+
                     if let Ok(mut s) = status.lock() {
-                        s.position_ms = pts_ms;
+                        s.position_ms = pts_us / 1000;
                         s.decoded_frames = s.decoded_frames.saturating_add(1);
+                        s.active_pixel_format = Some(active.format);
                         s.state = DecoderState::Playing;
+                        if let Some(fps) = updated_fps {
+                            s.decoder_fps = fps;
+                        }
+                    }
+
+                    match frames.push_blocking_timeout(frame, Duration::from_millis(12)) {
+                        Ok(_) => {}
+                        Err(held) => {
+                            pending_frame = Some(held);
+                        }
                     }
                 }
                 Ok(false) => {
+                    frames.recycle_buffer(buf);
                     // Clean EOF (or failed HW init before first frame).
                     let failed_hw_early = active.backend == DecoderBackendKind::D3d11vaHardware
                         && active.d3d11va_allowed
                         && !active.tried_sw_fallback
                         && active.frames_from_child == 0;
-                    terminate_child(&mut active.child);
+                    active.shutdown();
 
                     if failed_hw_early {
                         active.tried_sw_fallback = true;
@@ -789,11 +874,12 @@ impl DecoderWorker {
                             .format
                             .expected_byte_len(active.stream.width, active.stream.height)
                             .unwrap_or(active.frame_bytes);
-                        let resume_ms = active.next_pts_ms;
+                        let resume_ms = (active.next_pts_us / 1000.0).max(0.0).round() as u64;
                         match active.restart_pipe(resume_ms) {
                             Ok(()) => {
                                 if let Ok(mut s) = status.lock() {
                                     s.backend = active.backend;
+                                    s.active_pixel_format = Some(active.format);
                                     s.fallback_reason = Some(
                                         "D3D11VA failed before first frame; using software decode."
                                             .to_string(),
@@ -804,12 +890,14 @@ impl DecoderWorker {
                                 clock.set_playing(false);
                                 if let Ok(mut s) = status.lock() {
                                     s.state = DecoderState::Error;
+                                    s.decoder_fps = 0.0;
                                     s.last_error = Some(err.to_string());
                                 }
                             }
                         }
                     } else if loop_enabled {
                         let epoch = clock.seek_to(0);
+                        frames.retain_epoch(epoch);
                         if active.restart_pipe(0).is_ok() {
                             if let Ok(mut s) = status.lock() {
                                 s.position_ms = 0;
@@ -820,6 +908,7 @@ impl DecoderWorker {
                             clock.set_playing(false);
                             if let Ok(mut s) = status.lock() {
                                 s.state = DecoderState::Error;
+                                s.decoder_fps = 0.0;
                                 s.last_error = Some("Failed to loop video stream".to_string());
                             }
                         }
@@ -827,32 +916,41 @@ impl DecoderWorker {
                         clock.set_playing(false);
                         if let Ok(mut s) = status.lock() {
                             s.state = DecoderState::EndOfStream;
+                            s.decoder_fps = 0.0;
                         }
                     }
                 }
                 Err(err) => {
-                    terminate_child(&mut active.child);
+                    frames.recycle_buffer(buf);
+                    active.shutdown();
                     clock.set_playing(false);
                     if let Ok(mut s) = status.lock() {
                         s.state = DecoderState::Error;
+                        s.decoder_fps = 0.0;
                         s.last_error = Some(err.to_string());
                     }
                 }
             }
         }
 
+        if let Some(f) = pending_frame.take() {
+            frames.recycle_frame(f);
+        }
         if let Some(mut active) = session.take() {
             active.shutdown();
         }
         frames.close();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_session(
         raw_path: &str,
         prefer_hw: bool,
         autoplay: bool,
         loop_enabled: bool,
+        start_ms: u64,
         clock: &mut AvSyncClock,
+        frames: &Arc<DecodedFrameQueue>,
         status: &Arc<Mutex<DecoderStatus>>,
         hw_probe: &FfmpegHwProbe,
         app_managed_dir: Option<&Path>,
@@ -862,6 +960,7 @@ impl DecoderWorker {
             s.last_error = None;
             s.fallback_reason = None;
             s.decoded_frames = 0;
+            s.decoder_fps = 0.0;
             s.loop_enabled = loop_enabled;
         }
 
@@ -871,6 +970,7 @@ impl DecoderWorker {
                 if let Ok(mut s) = status.lock() {
                     s.state = DecoderState::Error;
                     s.backend = DecoderBackendKind::Unavailable;
+                    s.active_pixel_format = None;
                     s.last_error = Some(err.to_string());
                 }
                 return None;
@@ -885,6 +985,7 @@ impl DecoderWorker {
                 s.state = DecoderState::Error;
                 s.backend = DecoderBackendKind::Unavailable;
                 s.path = Some(validated);
+                s.active_pixel_format = None;
                 s.fallback_reason = Some(
                     "Install the FFmpeg runtime from Settings -> Media Engine or use WebView2 output."
                         .to_string(),
@@ -901,10 +1002,17 @@ impl DecoderWorker {
                     s.state = DecoderState::Error;
                     s.backend = DecoderBackendKind::Unavailable;
                     s.path = Some(validated);
+                    s.active_pixel_format = None;
                     s.last_error = Some(err.to_string());
                 }
                 return None;
             }
+        };
+
+        let clamped_start_ms = if stream.duration_ms > 0 {
+            start_ms.min(stream.duration_ms.saturating_sub(50))
+        } else {
+            start_ms
         };
 
         let (mut backend, mut fallback) =
@@ -918,39 +1026,48 @@ impl DecoderWorker {
             return None;
         };
 
-        let child = match spawn_ffmpeg_pipe(&validated, backend, format, 0, app_managed_dir) {
-            Ok(c) => c,
-            Err(err) if backend == DecoderBackendKind::D3d11vaHardware => {
-                backend = DecoderBackendKind::SoftwareFallback;
-                format = preferred_frame_format(backend);
-                frame_bytes = format
-                    .expected_byte_len(stream.width, stream.height)
-                    .unwrap_or(frame_bytes);
-                fallback = Some(format!("D3D11VA spawn failed: {}; using software decode", err));
-                match spawn_ffmpeg_pipe(&validated, backend, format, 0, app_managed_dir) {
-                    Ok(c) => c,
-                    Err(sw_err) => {
-                        if let Ok(mut s) = status.lock() {
-                            s.state = DecoderState::Error;
-                            s.backend = DecoderBackendKind::Unavailable;
-                            s.last_error = Some(sw_err.to_string());
+        let mut child =
+            match spawn_ffmpeg_pipe(&validated, backend, format, clamped_start_ms, app_managed_dir) {
+                Ok(c) => c,
+                Err(err) if backend == DecoderBackendKind::D3d11vaHardware => {
+                    backend = DecoderBackendKind::SoftwareFallback;
+                    format = preferred_frame_format(backend);
+                    frame_bytes = format
+                        .expected_byte_len(stream.width, stream.height)
+                        .unwrap_or(frame_bytes);
+                    fallback =
+                        Some(format!("D3D11VA spawn failed: {}; using software decode", err));
+                    match spawn_ffmpeg_pipe(
+                        &validated,
+                        backend,
+                        format,
+                        clamped_start_ms,
+                        app_managed_dir,
+                    ) {
+                        Ok(c) => c,
+                        Err(sw_err) => {
+                            if let Ok(mut s) = status.lock() {
+                                s.state = DecoderState::Error;
+                                s.backend = DecoderBackendKind::Unavailable;
+                                s.last_error = Some(sw_err.to_string());
+                            }
+                            return None;
                         }
-                        return None;
                     }
                 }
-            }
-            Err(err) => {
-                if let Ok(mut s) = status.lock() {
-                    s.state = DecoderState::Error;
-                    s.backend = DecoderBackendKind::Unavailable;
-                    s.last_error = Some(err.to_string());
+                Err(err) => {
+                    if let Ok(mut s) = status.lock() {
+                        s.state = DecoderState::Error;
+                        s.backend = DecoderBackendKind::Unavailable;
+                        s.last_error = Some(err.to_string());
+                    }
+                    return None;
                 }
-                return None;
-            }
-        };
+            };
 
-        let frame_duration_ms = (1000.0 / stream.fps.max(1.0)).round().max(1.0) as u64;
-        let epoch = clock.seek_to(0);
+        let frame_duration_us = 1_000_000.0 / stream.fps.max(1.0);
+        let epoch = clock.seek_to(clamped_start_ms);
+        frames.retain_epoch(epoch);
         clock.set_playing(autoplay);
 
         if let Ok(mut s) = status.lock() {
@@ -966,8 +1083,9 @@ impl DecoderWorker {
             s.height = stream.height;
             s.fps = stream.fps;
             s.duration_ms = stream.duration_ms;
-            s.position_ms = 0;
+            s.position_ms = clamped_start_ms;
             s.seek_epoch = epoch;
+            s.active_pixel_format = Some(format);
             s.fallback_reason = fallback;
             s.last_error = None;
         }
@@ -980,26 +1098,29 @@ impl DecoderWorker {
                 backend,
                 format,
                 frame_bytes,
-                frame_duration_ms,
-                next_pts_ms: 0,
+                frame_duration_us,
+                next_pts_us: (clamped_start_ms as f64) * 1000.0,
                 frames_from_child: 0,
                 child: None,
+                stdout_reader: None,
                 d3d11va_allowed: hw_probe.d3d11va_listed,
                 tried_sw_fallback: backend == DecoderBackendKind::SoftwareFallback,
                 app_managed_dir: app_managed_dir.map(Path::to_path_buf),
             });
         }
 
+        let stdout_reader = wrap_stdout_reader(&mut child, frame_bytes);
         Some(ActiveSession {
             path: validated,
             stream,
             backend,
             format,
             frame_bytes,
-            frame_duration_ms,
-            next_pts_ms: 0,
+            frame_duration_us,
+            next_pts_us: (clamped_start_ms as f64) * 1000.0,
             frames_from_child: 0,
             child: Some(child),
+            stdout_reader,
             d3d11va_allowed: hw_probe.d3d11va_listed,
             tried_sw_fallback: backend == DecoderBackendKind::SoftwareFallback,
             app_managed_dir: app_managed_dir.map(Path::to_path_buf),
@@ -1152,6 +1273,7 @@ mod tests {
                 prefer_hw: true,
                 autoplay: false,
                 loop_enabled: false,
+                start_ms: 0,
             })
             .expect("send open failed");
         thread::sleep(Duration::from_millis(80));

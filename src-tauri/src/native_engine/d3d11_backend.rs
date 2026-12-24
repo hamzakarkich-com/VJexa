@@ -7,7 +7,9 @@
 //! into reusable dynamic GPU textures respecting `RowPitch`, and presents frames
 //! with VSync and bounded `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` recovery.
 
-use super::queue::{DecodedFrameQueue, PixelFormat};
+use super::queue::{
+    poll_next_frame_paced, DecodedFrameQueue, PixelFormat, PresentationClock,
+};
 use super::GpuClass;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, SyncSender};
@@ -88,6 +90,9 @@ pub struct NativeRendererStatus {
     pub width: u32,
     pub height: u32,
     pub presented_frames: u64,
+    pub presented_fps: f64,
+    pub decoder_fps: f64,
+    pub clock_drift_ms: f64,
     pub dropped_late_frames: u64,
     pub device_lost_recoveries: u32,
     pub last_frame_format: Option<PixelFormat>,
@@ -139,6 +144,20 @@ pub enum PresenterCommand {
         height: u32,
     },
     SetFrameSource(Option<Arc<DecodedFrameQueue>>),
+    SetPlaybackState {
+        playing: bool,
+        speed: f64,
+    },
+    ResetClock {
+        position_ms: u64,
+        playing: bool,
+        speed: f64,
+    },
+    SetTargetClock {
+        position_ms: u64,
+        playing: bool,
+        speed: f64,
+    },
     SetBlackout(bool),
     SetFitCover(bool),
     SetMirror(bool),
@@ -1104,6 +1123,10 @@ mod win_impl {
             let mut params = LayerRenderParams::default();
             let mut recovery = DeviceLossRecovery::new(3);
             let mut dirty = false;
+            let mut clock = PresentationClock::default();
+            let mut last_clock_tick = Instant::now();
+            let mut fps_window_start = Instant::now();
+            let mut fps_window_presents = 0u64;
 
             loop {
                 while let Ok(cmd) = rx.try_recv() {
@@ -1230,6 +1253,46 @@ mod win_impl {
                         PresenterCommand::SetFrameSource(src) => {
                             frame_source = src;
                         }
+                        PresenterCommand::SetPlaybackState { playing, speed } => {
+                            clock.set_playing(playing);
+                            clock.set_speed(speed);
+                            last_clock_tick = Instant::now();
+                            if !playing {
+                                if let Ok(mut s) = status.lock() {
+                                    s.presented_fps = 0.0;
+                                }
+                            }
+                        }
+                        PresenterCommand::ResetClock {
+                            position_ms,
+                            playing,
+                            speed,
+                        } => {
+                            clock.reset_for_seek(position_ms);
+                            clock.set_playing(playing);
+                            clock.set_speed(speed);
+                            last_clock_tick = Instant::now();
+                            fps_window_start = Instant::now();
+                            fps_window_presents = 0;
+                            if let Ok(mut s) = status.lock() {
+                                s.clock_drift_ms = 0.0;
+                                s.presented_fps = 0.0;
+                            }
+                            dirty = true;
+                        }
+                        PresenterCommand::SetTargetClock {
+                            position_ms,
+                            playing,
+                            speed,
+                        } => {
+                            clock.sync_external_clock(position_ms, playing, speed);
+                            if let Ok(mut s) = status.lock() {
+                                s.clock_drift_ms = clock.last_drift_ms();
+                                if !playing {
+                                    s.presented_fps = 0.0;
+                                }
+                            }
+                        }
                         PresenterCommand::SetBlackout(val) => {
                             blackout = val;
                             dirty = true;
@@ -1300,38 +1363,46 @@ mod win_impl {
                     pump_window_messages();
                 }
 
-                // Drain to newest available decoded frame to keep live VJ latency minimal
-                let mut latest_frame = None;
-                let mut dropped = 0u64;
-                if let Some(q) = frame_source.as_ref() {
-                    while let Some(f) = q.try_pop() {
-                        if latest_frame.is_some() {
-                            dropped += 1;
-                        }
-                        latest_frame = Some(f);
-                    }
-                }
-                if dropped > 0 {
-                    if let Ok(mut s) = status.lock() {
-                        s.dropped_late_frames = s.dropped_late_frames.saturating_add(dropped);
-                    }
-                }
+                // Advance true wall-clock presentation timer (paused / unanchored is a no-op).
+                let now = Instant::now();
+                let elapsed_us = now.duration_since(last_clock_tick).as_secs_f64() * 1_000_000.0;
+                last_clock_tick = now;
+                clock.advance_wall_us(elapsed_us);
 
-                if let Some(frame) = latest_frame {
-                    if let Some(p) = pipeline.as_mut() {
-                        match p.upload_frame(&frame) {
-                            Ok(()) => {
-                                dirty = true;
-                                if let Ok(mut s) = status.lock() {
-                                    s.last_frame_format = Some(frame.format);
+                // PTS-paced frame selection: peeks metadata without popping future frames,
+                // holds current GPU texture until due, drops only genuinely late frames,
+                // and recycles frame buffers back into the bounded queue pool.
+                let mut sleep_ms = if hwnd.is_some() { 4u64 } else { 16u64 };
+                if let Some(q) = frame_source.as_ref() {
+                    let poll = poll_next_frame_paced(q, &mut clock);
+                    sleep_ms = poll.wait_ms.clamp(1, 16);
+
+                    if poll.dropped_late > 0 {
+                        if let Ok(mut s) = status.lock() {
+                            s.dropped_late_frames =
+                                s.dropped_late_frames.saturating_add(poll.dropped_late);
+                        }
+                    }
+
+                    if let Some(frame) = poll.frame_to_upload {
+                        let frame_fmt = frame.format;
+                        if let Some(p) = pipeline.as_mut() {
+                            match p.upload_frame(&frame) {
+                                Ok(()) => {
+                                    dirty = true;
+                                    if let Ok(mut s) = status.lock() {
+                                        s.last_frame_format = Some(frame_fmt);
+                                        s.clock_drift_ms = clock.last_drift_ms();
+                                    }
                                 }
-                            }
-                            Err(err) => {
-                                if let Ok(mut s) = status.lock() {
-                                    s.last_error = Some(err);
+                                Err(err) => {
+                                    if let Ok(mut s) = status.lock() {
+                                        s.last_error = Some(err);
+                                    }
                                 }
                             }
                         }
+                        q.recycle_frame(frame);
                     }
                 }
 
@@ -1341,8 +1412,21 @@ mod win_impl {
                             Ok(()) => {
                                 dirty = false;
                                 recovery.record_recovered();
+                                fps_window_presents = fps_window_presents.saturating_add(1);
+                                let win_elapsed = fps_window_start.elapsed().as_secs_f64();
+                                let updated_fps = if win_elapsed >= 0.5 {
+                                    let fps = (fps_window_presents as f64) / win_elapsed;
+                                    fps_window_start = Instant::now();
+                                    fps_window_presents = 0;
+                                    Some(fps)
+                                } else {
+                                    None
+                                };
                                 if let Ok(mut s) = status.lock() {
                                     s.presented_frames = s.presented_frames.saturating_add(1);
+                                    if let Some(fps) = updated_fps {
+                                        s.presented_fps = fps;
+                                    }
                                 }
                             }
                             Err((device_lost, err)) => {
@@ -1382,6 +1466,7 @@ mod win_impl {
                                     dirty = false;
                                     if let Ok(mut s) = status.lock() {
                                         s.swapchain_active = false;
+                                        s.presented_fps = 0.0;
                                         s.last_error = Some(err);
                                     }
                                 }
@@ -1389,7 +1474,8 @@ mod win_impl {
                         }
                     }
                 } else {
-                    thread::sleep(Duration::from_millis(if hwnd.is_some() { 4 } else { 16 }));
+                    let wait = if hwnd.is_some() { sleep_ms } else { 16 };
+                    thread::sleep(Duration::from_millis(wait));
                 }
             }
         }

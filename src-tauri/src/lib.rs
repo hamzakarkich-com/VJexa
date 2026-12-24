@@ -1063,12 +1063,14 @@ fn native_engine_open(
     prefer_hw: Option<bool>,
     autoplay: Option<bool>,
     loop_enabled: Option<bool>,
+    start_ms: Option<u64>,
 ) -> Result<DecoderStatus, String> {
     state.open_media(
         path,
         prefer_hw,
         autoplay.unwrap_or(false),
         loop_enabled.unwrap_or(false),
+        start_ms.unwrap_or(0),
     )
 }
 
@@ -1173,6 +1175,16 @@ fn native_renderer_set_effects(
     )
 }
 
+#[tauri::command]
+fn native_renderer_sync_clock(
+    state: tauri::State<'_, NativeEngineManager>,
+    position_ms: u64,
+    playing: bool,
+    speed: f64,
+) -> Result<(), String> {
+    state.sync_native_target_clock(position_ms, playing, speed)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -1225,6 +1237,7 @@ pub fn run() {
             native_renderer_set_blackout,
             native_renderer_set_fit,
             native_renderer_set_effects,
+            native_renderer_sync_clock,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");

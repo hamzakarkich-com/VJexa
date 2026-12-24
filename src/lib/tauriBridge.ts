@@ -172,6 +172,9 @@ interface RawNativeRendererStatus {
   width: number;
   height: number;
   presented_frames: number;
+  presented_fps?: number;
+  decoder_fps?: number;
+  clock_drift_ms?: number;
   dropped_late_frames: number;
   device_lost_recoveries: number;
   last_frame_format: string | null;
@@ -191,6 +194,9 @@ function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDi
     width: raw.width ?? 0,
     height: raw.height ?? 0,
     presentedFrames: raw.presented_frames ?? 0,
+    presentedFps: raw.presented_fps ?? 0,
+    decoderFps: raw.decoder_fps ?? 0,
+    clockDriftMs: raw.clock_drift_ms ?? 0,
     droppedLateFrames: raw.dropped_late_frames ?? 0,
     deviceLostRecoveries: raw.device_lost_recoveries ?? 0,
     lastFrameFormat: raw.last_frame_format ?? null,
@@ -409,8 +415,33 @@ export async function nativeRendererSetEffects(params: {
   }
 }
 
+export async function nativeRendererSyncClock(
+  positionMs: number,
+  playing: boolean,
+  speed: number
+): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('native_renderer_sync_clock', {
+      positionMs: Math.max(0, Math.round(positionMs)),
+      playing,
+      speed,
+    });
+  } catch {
+    // non-fatal clock sync error
+  }
+}
+
 export type NativeDecoderCommand =
-  | { type: 'open'; path: string; prefer_hw: boolean; autoplay?: boolean; loop_enabled?: boolean }
+  | {
+      type: 'open';
+      path: string;
+      prefer_hw: boolean;
+      autoplay?: boolean;
+      loop_enabled?: boolean;
+      start_ms?: number;
+    }
   | { type: 'play' }
   | { type: 'pause' }
   | { type: 'seek'; position_ms: number }
@@ -423,7 +454,8 @@ export async function nativeEngineOpen(
   path: string,
   preferHw: boolean,
   autoplay: boolean,
-  loopEnabled: boolean
+  loopEnabled: boolean,
+  startMs = 0
 ): Promise<boolean> {
   const internals = getTauriInternals();
   if (!internals) return false;
@@ -433,6 +465,7 @@ export async function nativeEngineOpen(
       preferHw,
       autoplay,
       loopEnabled,
+      startMs: Math.max(0, Math.round(startMs)),
     });
     return true;
   } catch {
