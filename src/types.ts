@@ -275,6 +275,15 @@ export interface EngineCapabilities {
   notes: string[];
 }
 
+export type CompositorBackend = 'webgl' | 'canvas2d' | 'direct-zero-copy' | 'd3d11';
+
+export interface OutputMetricsPayload {
+  compositorBackend: CompositorBackend;
+  visibleLayers: number;
+  culledLayers: number;
+  lastRenderMs: number;
+}
+
 export interface EngineMetrics {
   activeLayers: number;
   playingVideos: number;
@@ -282,6 +291,10 @@ export interface EngineMetrics {
   imageLayers: number;
   totalErrors: number;
   lastRenderMs: number;
+  compositorBackend: CompositorBackend;
+  visibleLayers: number;
+  culledLayers: number;
+  decoderWarning: string | null;
 }
 
 export interface RecentProject {
@@ -387,7 +400,8 @@ export interface AutosaveRecord {
 }
 
 export interface SceneSyncMessage {
-  type: 'STATE_SNAPSHOT' | 'REQUEST_SNAPSHOT' | 'OUTPUT_CLOSED';
+  type: 'STATE_SNAPSHOT' | 'REQUEST_SNAPSHOT' | 'OUTPUT_CLOSED' | 'OUTPUT_METRICS';
+  outputMetrics?: OutputMetricsPayload;
   layers?: Array<{
     id: string;
     name: string;

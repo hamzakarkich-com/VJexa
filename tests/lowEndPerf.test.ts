@@ -110,7 +110,8 @@ describe('performance mode detection & profiles', () => {
     expect(low.maxOutputCanvasHeight).toBe(720);
     expect(low.smoothingQuality).toBe('low');
     expect(low.previewFpsCap).toBe(15);
-    expect(low.maxBlurPx).toBe(8);
+    expect(low.outputFpsCap).toBe(30);
+    expect(low.maxBlurPx).toBe(4);
     expect(low.disableHeavyCss).toBe(true);
     expect(low.imageCacheMaxBytes).toBe(32 * 1024 * 1024);
 
@@ -120,6 +121,7 @@ describe('performance mode detection & profiles', () => {
     expect(high.maxOutputCanvasHeight).toBe(2160);
     expect(high.smoothingQuality).toBe('high');
     expect(high.previewFpsCap).toBeUndefined();
+    expect(high.outputFpsCap).toBe(60);
     expect(high.maxBlurPx).toBe(20);
     expect(high.disableHeavyCss).toBe(false);
   });
@@ -144,10 +146,10 @@ describe('performance mode detection & profiles', () => {
     });
   });
 
-  it('caps blur > 8px in buildCanvasFilter when maxBlurPx is passed and stays none at defaults', () => {
-    expect(buildCanvasFilter(DEFAULT_LAYER_EFFECTS, 0, 8)).toBe('none');
-    expect(buildCanvasFilter({ blur: 18 }, 0, 8)).toBe('blur(8px)');
-    expect(buildCanvasFilter({ blur: 5 }, 0, 8)).toBe('blur(5px)');
+  it('caps blur > 4px in buildCanvasFilter when maxBlurPx is passed and stays none at defaults', () => {
+    expect(buildCanvasFilter(DEFAULT_LAYER_EFFECTS, 0, 4)).toBe('none');
+    expect(buildCanvasFilter({ blur: 18 }, 0, 4)).toBe('blur(4px)');
+    expect(buildCanvasFilter({ blur: 3 }, 0, 4)).toBe('blur(3px)');
     expect(buildCanvasFilter({ blur: 18 }, 0)).toBe('blur(18px)');
   });
 });

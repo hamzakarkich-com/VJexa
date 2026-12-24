@@ -1,0 +1,581 @@
+import type { BlendMode, FitMode, LayerEffects } from '../types';
+
+export interface WebGLLayerDrawItem {
+  id: string;
+  source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement;
+  sourceKey: string;
+  mediaWidth: number;
+  mediaHeight: number;
+  /** Video playback time (or revision counter for overlay canvases). Pass null for static images. */
+  frameToken: number | string | null;
+  opacity: number;
+  blendMode: BlendMode;
+  effects?: Partial<LayerEffects>;
+  wipeCutoff: number;
+  audioPulse: number;
+  maxBlurPx: number;
+}
+
+export interface WebGLCompositorOptions {
+  /** Override for headless/unit tests. */
+  getContext?: (
+    canvas: HTMLCanvasElement
+  ) => WebGLRenderingContext | WebGL2RenderingContext | null;
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
+}
+
+interface TextureRecord {
+  texture: WebGLTexture;
+  sourceKey: string;
+  frameToken: number | string | null;
+  width: number;
+  height: number;
+}
+
+interface UniformLocations {
+  u_tex: WebGLUniformLocation | null;
+  u_texSize: WebGLUniformLocation | null;
+  u_uvScale: WebGLUniformLocation | null;
+  u_uvOffset: WebGLUniformLocation | null;
+  u_opacity: WebGLUniformLocation | null;
+  u_brightness: WebGLUniformLocation | null;
+  u_contrast: WebGLUniformLocation | null;
+  u_saturation: WebGLUniformLocation | null;
+  u_hueRad: WebGLUniformLocation | null;
+  u_invert: WebGLUniformLocation | null;
+  u_mirror: WebGLUniformLocation | null;
+  u_wipeX: WebGLUniformLocation | null;
+  u_blurPx: WebGLUniformLocation | null;
+  u_isMultiply: WebGLUniformLocation | null;
+}
+
+const VERTEX_SHADER_SRC = `
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+`;
+
+const FRAGMENT_SHADER_SRC = `
+precision mediump float;
+varying vec2 v_uv;
+
+uniform sampler2D u_tex;
+uniform vec2 u_texSize;
+uniform vec2 u_uvScale;
+uniform vec2 u_uvOffset;
+uniform float u_opacity;
+uniform float u_brightness;
+uniform float u_contrast;
+uniform float u_saturation;
+uniform float u_hueRad;
+uniform float u_invert;
+uniform float u_mirror;
+uniform float u_wipeX;
+uniform float u_blurPx;
+uniform float u_isMultiply;
+
+vec3 applyHue(vec3 color, float angle) {
+  float cosA = cos(angle);
+  float sinA = sin(angle);
+  vec3 k = vec3(0.57735, 0.57735, 0.57735);
+  return color * cosA + cross(k, color) * sinA + k * dot(k, color) * (1.0 - cosA);
+}
+
+vec4 sampleTex(vec2 uv) {
+  if (u_blurPx <= 0.05) {
+    return texture2D(u_tex, uv);
+  }
+  vec2 stepUv = (u_blurPx / max(u_texSize, vec2(1.0))) * 0.65;
+  vec4 acc = texture2D(u_tex, uv) * 0.36;
+  acc += texture2D(u_tex, clamp(uv + vec2(stepUv.x, 0.0), 0.0, 1.0)) * 0.16;
+  acc += texture2D(u_tex, clamp(uv - vec2(stepUv.x, 0.0), 0.0, 1.0)) * 0.16;
+  acc += texture2D(u_tex, clamp(uv + vec2(0.0, stepUv.y), 0.0, 1.0)) * 0.16;
+  acc += texture2D(u_tex, clamp(uv - vec2(0.0, stepUv.y), 0.0, 1.0)) * 0.16;
+  return acc;
+}
+
+void main() {
+  if (v_uv.x > u_wipeX) {
+    discard;
+  }
+  vec2 mapped = (v_uv - u_uvOffset) / max(u_uvScale, vec2(0.0001));
+  if (u_mirror > 0.5) {
+    mapped.x = 1.0 - mapped.x;
+  }
+  if (mapped.x < 0.0 || mapped.x > 1.0 || mapped.y < 0.0 || mapped.y > 1.0) {
+    discard;
+  }
+
+  vec4 texel = sampleTex(mapped);
+  vec3 rgb = texel.rgb;
+
+  rgb *= u_brightness;
+  rgb = (rgb - 0.5) * u_contrast + 0.5;
+  float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  rgb = mix(vec3(luma), rgb, u_saturation);
+  if (abs(u_hueRad) > 0.001) {
+    rgb = applyHue(rgb, u_hueRad);
+  }
+  if (u_invert > 0.5) {
+    rgb = vec3(1.0) - rgb;
+  }
+  rgb = clamp(rgb, 0.0, 1.0);
+
+  float a = clamp(texel.a * u_opacity, 0.0, 1.0);
+  if (u_isMultiply > 0.5) {
+    gl_FragColor = vec4(mix(vec3(1.0), rgb, a), 1.0);
+  } else {
+    gl_FragColor = vec4(rgb * a, a);
+  }
+}
+`;
+
+function defaultGetContext(
+  canvas: HTMLCanvasElement
+): WebGLRenderingContext | WebGL2RenderingContext | null {
+  const attrs: WebGLContextAttributes = {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    premultipliedAlpha: true,
+    preserveDrawingBuffer: false,
+    powerPreference: 'default',
+  };
+  try {
+    const gl2 = canvas.getContext('webgl2', attrs);
+    if (gl2) return gl2;
+  } catch {
+    // fall through to WebGL1
+  }
+  try {
+    return (
+      canvas.getContext('webgl', attrs) ||
+      (canvas.getContext('experimental-webgl', attrs) as WebGLRenderingContext | null)
+    );
+  } catch {
+    return null;
+  }
+}
+
+function compileShader(
+  gl: WebGLRenderingContext | WebGL2RenderingContext,
+  type: number,
+  source: string
+): WebGLShader | null {
+  const shader = gl.createShader(type);
+  if (!shader) return null;
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    gl.deleteShader(shader);
+    return null;
+  }
+  return shader;
+}
+
+/**
+ * Lightweight zero-dependency WebGL1/WebGL2 fullscreen-quad compositor.
+ *
+ * Pre-allocates shaders, vertex buffer, and uniform locations once, reuses GPU textures
+ * per layer (never re-uploading unchanged static images or paused videos), handles
+ * `webglcontextlost` / `webglcontextrestored`, and signals callers to fall back
+ * cleanly to Canvas2D whenever WebGL is unavailable.
+ */
+export class WebGLCompositor {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly getContextFn: (
+    canvas: HTMLCanvasElement
+  ) => WebGLRenderingContext | WebGL2RenderingContext | null;
+  private readonly onContextLostCb?: () => void;
+  private readonly onContextRestoredCb?: () => void;
+
+  private gl: WebGLRenderingContext | WebGL2RenderingContext | null = null;
+  private program: WebGLProgram | null = null;
+  private quadBuffer: WebGLBuffer | null = null;
+  private uniforms: UniformLocations | null = null;
+  private textures = new Map<string, TextureRecord>();
+  private activeIdsScratch = new Set<string>();
+  private contextLost = false;
+  private ready = false;
+  private disposed = false;
+
+  private readonly handleContextLost = (e: Event) => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.ready = false;
+    this.textures.clear();
+    this.program = null;
+    this.quadBuffer = null;
+    this.uniforms = null;
+    this.onContextLostCb?.();
+  };
+
+  private readonly handleContextRestored = () => {
+    if (this.disposed) return;
+    this.contextLost = false;
+    this.initPipeline();
+    if (this.ready) {
+      this.onContextRestoredCb?.();
+    }
+  };
+
+  constructor(canvas: HTMLCanvasElement, options?: WebGLCompositorOptions) {
+    this.canvas = canvas;
+    this.getContextFn = options?.getContext ?? defaultGetContext;
+    this.onContextLostCb = options?.onContextLost;
+    this.onContextRestoredCb = options?.onContextRestored;
+
+    if (typeof canvas.addEventListener === 'function') {
+      canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
+      canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
+    }
+
+    this.initPipeline();
+  }
+
+  public isAvailable(): boolean {
+    return this.ready && !this.contextLost && !this.disposed && this.gl !== null;
+  }
+
+  public isContextLost(): boolean {
+    return this.contextLost;
+  }
+
+  public getTextureCount(): number {
+    return this.textures.size;
+  }
+
+  private initPipeline(): void {
+    this.ready = false;
+    const gl = this.getContextFn(this.canvas);
+    if (!gl) {
+      this.gl = null;
+      return;
+    }
+    this.gl = gl;
+
+    const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      return;
+    }
+
+    const program = gl.createProgram();
+    if (!program) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      return;
+    }
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      gl.deleteProgram(program);
+      return;
+    }
+
+    const buffer = gl.createBuffer();
+    if (!buffer) {
+      gl.deleteProgram(program);
+      return;
+    }
+
+    const quad = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+
+    const posLoc = gl.getAttribLocation(program, 'a_pos');
+    if (posLoc < 0) {
+      gl.deleteBuffer(buffer);
+      gl.deleteProgram(program);
+      return;
+    }
+
+    gl.useProgram(program);
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.BLEND);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+
+    this.program = program;
+    this.quadBuffer = buffer;
+    this.uniforms = {
+      u_tex: gl.getUniformLocation(program, 'u_tex'),
+      u_texSize: gl.getUniformLocation(program, 'u_texSize'),
+      u_uvScale: gl.getUniformLocation(program, 'u_uvScale'),
+      u_uvOffset: gl.getUniformLocation(program, 'u_uvOffset'),
+      u_opacity: gl.getUniformLocation(program, 'u_opacity'),
+      u_brightness: gl.getUniformLocation(program, 'u_brightness'),
+      u_contrast: gl.getUniformLocation(program, 'u_contrast'),
+      u_saturation: gl.getUniformLocation(program, 'u_saturation'),
+      u_hueRad: gl.getUniformLocation(program, 'u_hueRad'),
+      u_invert: gl.getUniformLocation(program, 'u_invert'),
+      u_mirror: gl.getUniformLocation(program, 'u_mirror'),
+      u_wipeX: gl.getUniformLocation(program, 'u_wipeX'),
+      u_blurPx: gl.getUniformLocation(program, 'u_blurPx'),
+      u_isMultiply: gl.getUniformLocation(program, 'u_isMultiply'),
+    };
+    if (this.uniforms.u_tex) {
+      gl.uniform1i(this.uniforms.u_tex, 0);
+    }
+    this.ready = true;
+  }
+
+  private getOrUpdateTexture(item: WebGLLayerDrawItem): WebGLTexture | null {
+    const gl = this.gl;
+    if (!gl) return null;
+
+    let rec = this.textures.get(item.id);
+    if (!rec) {
+      const texture = gl.createTexture();
+      if (!texture) return null;
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      rec = {
+        texture,
+        sourceKey: '',
+        frameToken: null,
+        width: 0,
+        height: 0,
+      };
+      this.textures.set(item.id, rec);
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, rec.texture);
+    }
+
+    const sameSource = rec.sourceKey === item.sourceKey;
+    const sameSize = rec.width === item.mediaWidth && rec.height === item.mediaHeight;
+    const sameFrame = rec.frameToken === item.frameToken;
+
+    // Skip GPU upload completely for unchanged static images or videos at the same frame.
+    if (sameSource && sameSize && sameFrame) {
+      return rec.texture;
+    }
+
+    try {
+      if (sameSource && sameSize && rec.width > 0 && rec.height > 0) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, item.source);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, item.source);
+        rec.width = item.mediaWidth;
+        rec.height = item.mediaHeight;
+        rec.sourceKey = item.sourceKey;
+      }
+      rec.frameToken = item.frameToken;
+    } catch {
+      // Cross-origin tainted or mid-transition frame; trigger Canvas2D fallback if persistent.
+      return null;
+    }
+
+    return rec.texture;
+  }
+
+  /**
+   * Draws the ordered (bottom-to-top) layer list in a single GPU pass per layer.
+   * Returns `true` if rendered cleanly via WebGL, or `false` if the caller should
+   * fall back to Canvas2D for this frame.
+   */
+  public render(
+    items: ReadonlyArray<WebGLLayerDrawItem>,
+    cw: number,
+    ch: number,
+    fitMode: FitMode,
+    flashActive: boolean
+  ): boolean {
+    if (!this.isAvailable() || !this.gl || !this.program || !this.uniforms) {
+      return false;
+    }
+    const gl = this.gl;
+    const u = this.uniforms;
+
+    if (this.canvas.width !== cw || this.canvas.height !== ch) {
+      this.canvas.width = cw;
+      this.canvas.height = ch;
+    }
+
+    gl.viewport(0, 0, cw, ch);
+    gl.useProgram(this.program);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.activeTexture(gl.TEXTURE0);
+
+    this.activeIdsScratch.clear();
+
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item.mediaWidth <= 0 || item.mediaHeight <= 0 || item.opacity <= 0.001) continue;
+      this.activeIdsScratch.add(item.id);
+
+      const tex = this.getOrUpdateTexture(item);
+      if (!tex) {
+        return false;
+      }
+
+      const baseScale =
+        fitMode === 'cover'
+          ? Math.max(cw / item.mediaWidth, ch / item.mediaHeight)
+          : Math.min(cw / item.mediaWidth, ch / item.mediaHeight);
+      const scale = baseScale * (item.audioPulse > 0.01 ? 1 + item.audioPulse * 0.045 : 1);
+      const dw = item.mediaWidth * scale;
+      const dh = item.mediaHeight * scale;
+      const uvScaleX = dw / Math.max(1, cw);
+      const uvScaleY = dh / Math.max(1, ch);
+      const uvOffsetX = (1 - uvScaleX) * 0.5;
+      const uvOffsetY = (1 - uvScaleY) * 0.5;
+
+      const fx = item.effects;
+      const pulseBoost = item.audioPulse > 0.01 ? item.audioPulse * 0.35 : 0;
+      const brightness = Math.max(0, (fx?.brightness ?? 100) / 100 + pulseBoost);
+      const contrast = Math.max(0, (fx?.contrast ?? 100) / 100);
+      const saturation = Math.max(0, (fx?.saturation ?? 100) / 100);
+      const hueRad = ((fx?.hue ?? 0) * Math.PI) / 180;
+      const blurPx = Math.min(Math.max(0, fx?.blur ?? 0), item.maxBlurPx);
+
+      let isMultiply = 0;
+      if (item.blendMode === 'screen') {
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR);
+      } else if (item.blendMode === 'add') {
+        gl.blendFunc(gl.ONE, gl.ONE);
+      } else if (item.blendMode === 'multiply') {
+        gl.blendFunc(gl.DST_COLOR, gl.ZERO);
+        isMultiply = 1;
+      } else {
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      }
+
+      if (u.u_texSize) gl.uniform2f(u.u_texSize, item.mediaWidth, item.mediaHeight);
+      if (u.u_uvScale) gl.uniform2f(u.u_uvScale, uvScaleX, uvScaleY);
+      if (u.u_uvOffset) gl.uniform2f(u.u_uvOffset, uvOffsetX, uvOffsetY);
+      if (u.u_opacity) gl.uniform1f(u.u_opacity, item.opacity);
+      if (u.u_brightness) gl.uniform1f(u.u_brightness, brightness);
+      if (u.u_contrast) gl.uniform1f(u.u_contrast, contrast);
+      if (u.u_saturation) gl.uniform1f(u.u_saturation, saturation);
+      if (u.u_hueRad) gl.uniform1f(u.u_hueRad, hueRad);
+      if (u.u_invert) gl.uniform1f(u.u_invert, fx?.invert ? 1 : 0);
+      if (u.u_mirror) gl.uniform1f(u.u_mirror, fx?.mirror ? 1 : 0);
+      if (u.u_wipeX) gl.uniform1f(u.u_wipeX, item.wipeCutoff);
+      if (u.u_blurPx) gl.uniform1f(u.u_blurPx, blurPx);
+      if (u.u_isMultiply) gl.uniform1f(u.u_isMultiply, isMultiply);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    if (flashActive) {
+      gl.clearColor(0.92, 0.92, 0.92, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+
+    this.prune(this.activeIdsScratch);
+    return true;
+  }
+
+  public prune(activeIds: ReadonlySet<string>): void {
+    const gl = this.gl;
+    for (const [id, rec] of this.textures.entries()) {
+      if (!activeIds.has(id)) {
+        if (gl) gl.deleteTexture(rec.texture);
+        this.textures.delete(id);
+      }
+    }
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.ready = false;
+    if (typeof this.canvas.removeEventListener === 'function') {
+      this.canvas.removeEventListener('webglcontextlost', this.handleContextLost, false);
+      this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored, false);
+    }
+    const gl = this.gl;
+    if (gl && !this.contextLost) {
+      for (const rec of this.textures.values()) {
+        gl.deleteTexture(rec.texture);
+      }
+      if (this.quadBuffer) gl.deleteBuffer(this.quadBuffer);
+      if (this.program) gl.deleteProgram(this.program);
+    }
+    this.textures.clear();
+    this.quadBuffer = null;
+    this.program = null;
+    this.uniforms = null;
+    this.gl = null;
+  }
+}
+
+/**
+ * Small reusable helper that caches rendered static text overlays onto an offscreen canvas
+ * so both WebGL and Canvas2D avoid repeating font measurement and rounded-rect drawing on
+ * every video frame.
+ */
+export class OverlayCanvasCache {
+  private entries = new Map<
+    string,
+    { canvas: HTMLCanvasElement; key: string; version: number }
+  >();
+
+  public getOrRender(
+    layerId: string,
+    key: string,
+    cw: number,
+    ch: number,
+    drawFn: (ctx: CanvasRenderingContext2D, w: number, h: number) => void
+  ): { canvas: HTMLCanvasElement; version: number } | null {
+    if (typeof document === 'undefined' || cw <= 0 || ch <= 0) return null;
+    const fullKey = `${cw}x${ch}\x00${key}`;
+    let existing = this.entries.get(layerId);
+    if (existing && existing.key === fullKey) {
+      return { canvas: existing.canvas, version: existing.version };
+    }
+    if (!existing) {
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      existing = { canvas, key: '', version: 0 };
+      this.entries.set(layerId, existing);
+    } else if (existing.canvas.width !== cw || existing.canvas.height !== ch) {
+      existing.canvas.width = cw;
+      existing.canvas.height = ch;
+    }
+    const ctx = existing.canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, cw, ch);
+    drawFn(ctx, cw, ch);
+    existing.key = fullKey;
+    existing.version += 1;
+    return { canvas: existing.canvas, version: existing.version };
+  }
+
+  public prune(activeIds: ReadonlySet<string>): void {
+    for (const [id, entry] of this.entries.entries()) {
+      if (!activeIds.has(id)) {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
+        this.entries.delete(id);
+      }
+    }
+  }
+
+  public clear(): void {
+    for (const entry of this.entries.values()) {
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+    }
+    this.entries.clear();
+  }
+}

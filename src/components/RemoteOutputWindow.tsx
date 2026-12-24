@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { SceneSyncMessage } from '../types';
+import type { BlendMode, CompositorBackend, SceneSyncMessage } from '../types';
 import {
   blendModeToCompositeOp,
   buildCanvasFilter,
@@ -8,6 +8,7 @@ import {
   hasActiveEffects,
   isCrossOriginHttpUrl,
   normalizeSpeed,
+  normalizeVisualizerConfig,
 } from '../lib/media';
 import {
   broadcastSceneSync,
@@ -17,9 +18,16 @@ import {
 import {
   PreScaledImageCache,
   computeSceneVisualSignature,
+  computeVisibleLayers,
+  createVsyncRenderScheduler,
   getDirectMediaLayerId,
   isStaticScene,
 } from '../lib/imageOutput';
+import {
+  OverlayCanvasCache,
+  WebGLCompositor,
+  type WebGLLayerDrawItem,
+} from '../lib/webglCompositor';
 import { drawAudioVisualizer } from '../lib/visualizerRenderer';
 import {
   computeOutputCanvasDimensions,
@@ -27,24 +35,31 @@ import {
   type PerformanceProfile,
 } from '../lib/performance';
 
-type VideoWithRVFC = HTMLVideoElement & {
-  requestVideoFrameCallback?: (cb: () => void) => number;
-  cancelVideoFrameCallback?: (handle: number) => void;
-};
-
 const DRIFT_SEEK_THRESHOLD_SEC = 1.5;
 const DRIFT_SEEK_COOLDOWN_MS = 3000;
+const METRICS_BROADCAST_INTERVAL_MS = 1000;
 
 /**
  * Independent fullscreen output surface used by Tauri's secondary-monitor
  * native window (?window=output). Receives live layer state from the main
- * VJexa control window and presents either a zero-copy GPU <video>/<img> surface
- * (single clean video or image layer) or the full Canvas2D multi-layer compositor
- * with pre-scaled image caching.
+ * VJexa control window and presents:
+ * - Zero-copy GPU `<video>`/`<img>` surface (single clean media layer)
+ * - Lightweight WebGL GPU multi-layer compositor (2+ visible layers)
+ * - Occlusion-culled Canvas2D fallback compositor with pre-scaled image & text caches
+ *
+ * All video frame callbacks are coalesced through a single VSync scheduler
+ * honoring the active PerformanceProfile FPS cap (30 FPS low-end / 60 FPS high).
  */
 export function RemoteOutputWindow() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasGlRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const glCompositorRef = useRef<WebGLCompositor | null>(null);
+  const glDisabledRef = useRef(false);
+  const activeBackendRef = useRef<'webgl' | 'canvas2d'>('canvas2d');
+  const overlayCacheRef = useRef<OverlayCanvasCache | null>(null);
+  const vizRevisionRef = useRef<Map<string, number>>(new Map());
+  const lastVizSigRef = useRef<Map<string, string>>(new Map());
   const hostRef = useRef<HTMLDivElement | null>(null);
   const elementsRef = useRef<Map<string, HTMLVideoElement | HTMLImageElement>>(new Map());
   const imageCacheRef = useRef<PreScaledImageCache | null>(null);
@@ -54,8 +69,10 @@ export function RemoteOutputWindow() {
   const lastSeekSeqRef = useRef<Map<string, number>>(new Map());
   const lastDriftSeekAtRef = useRef<Map<string, number>>(new Map());
   const scheduleRenderRef = useRef<() => void>(() => {});
+  const updateFpsCapRef = useRef<(fps: number) => void>(() => {});
   const directMediaIdRef = useRef<string | null>(null);
   const perfProfileRef = useRef<PerformanceProfile>(resolvePerformanceProfile('auto'));
+  const lastMetricsBroadcastAtRef = useRef<number>(0);
   const stateRef = useRef<SceneSyncMessage>({
     type: 'STATE_SNAPSHOT',
     layers: [],
@@ -100,6 +117,9 @@ export function RemoteOutputWindow() {
         },
       });
     }
+    if (!overlayCacheRef.current) {
+      overlayCacheRef.current = new OverlayCanvasCache();
+    }
 
     const removeElement = (id: string) => {
       const controller = abortControllersRef.current.get(id);
@@ -110,6 +130,8 @@ export function RemoteOutputWindow() {
       lastSeekSeqRef.current.delete(id);
       lastDriftSeekAtRef.current.delete(id);
       filterCacheRef.current.delete(id);
+      vizRevisionRef.current.delete(id);
+      lastVizSigRef.current.delete(id);
       imageCacheRef.current?.invalidate(id);
       const el = elementsRef.current.get(id);
       if (el) {
@@ -153,6 +175,7 @@ export function RemoteOutputWindow() {
         nextProfile.tier !== perfProfileRef.current.tier ||
         nextProfile.mode !== perfProfileRef.current.mode;
       perfProfileRef.current = nextProfile;
+      updateFpsCapRef.current(nextProfile.outputFpsCap);
       if (profileChanged) {
         imageCacheRef.current?.setOptions({
           maxEntries: nextProfile.imageCacheMaxEntries,
@@ -186,11 +209,6 @@ export function RemoteOutputWindow() {
 
       const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
-      // Create or update active layers (always muted in secondary window to prevent double audio).
-      // Note: 'text' layers are drawn directly on canvas. 'camera' layers are intentionally
-      // skipped in the secondary native WebView2 window because MediaStream objects cannot be
-      // transferred over JSON IPC / BroadcastChannel, and reopening getUserMedia in a second
-      // window causes duplicate captures or exclusive-lock failures on Windows capture devices.
       for (const l of snapshot.layers || []) {
         if (l.mediaType === 'text' || l.mediaType === 'camera' || l.mediaType === 'audio') continue;
         let el = elementsRef.current.get(l.id);
@@ -350,9 +368,6 @@ export function RemoteOutputWindow() {
             const targetSec = Math.max(0, l.positionMs / 1000);
             const drift = Math.abs(el.currentTime - targetSec);
             const lastDriftSeekAt = lastDriftSeekAtRef.current.get(l.id) ?? 0;
-            // Apply manual user seeks immediately; only correct automatic heartbeat drift
-            // when severely out of sync (>1.5s) and outside the cooldown window so WebView2
-            // never enters a keyframe seek-stutter loop.
             if (
               isExplicitSeek ||
               (!el.seeking &&
@@ -384,12 +399,18 @@ export function RemoteOutputWindow() {
       const visualChanged = nextSignature !== lastVisualSignatureRef.current;
       lastVisualSignatureRef.current = nextSignature;
 
-      // Skip redundant Canvas2D redraws when:
-      // - A single clean <video> or <img> is rendered directly on the GPU compositor, OR
-      // - Nothing is actively playing/fading/flashing/pulsing and the visual signature didn't change.
       if (nextDirectId) {
         if (prevDirectId !== nextDirectId) {
-          scheduleRenderRef.current();
+          broadcastSceneSync({
+            type: 'OUTPUT_METRICS',
+            outputMetrics: {
+              compositorBackend: 'direct-zero-copy',
+              visibleLayers: 1,
+              culledLayers: Math.max(0, (snapshot.layers || []).filter((l) => l.enabled && l.opacity > 0.001).length - 1),
+              lastRenderMs: 0,
+            },
+          });
+          lastMetricsBroadcastAtRef.current = nowMs;
         }
         return;
       }
@@ -408,13 +429,17 @@ export function RemoteOutputWindow() {
     const els = elementsRef.current;
     const cache = imageCacheRef.current;
     const filterCache = filterCacheRef.current;
+    const overlayCache = overlayCacheRef.current;
     return () => {
       unsub();
       for (const id of [...els.keys()]) {
         removeElement(id);
       }
+      glCompositorRef.current?.dispose();
+      glCompositorRef.current = null;
       cache?.clear();
       filterCache.clear();
+      overlayCache?.clear();
     };
   }, []);
 
@@ -425,38 +450,97 @@ export function RemoteOutputWindow() {
   }, [dims.width, dims.height]);
 
   useEffect(() => {
-    let rafId = 0;
-    let rvfcEntries: Array<{ video: VideoWithRVFC; handle: number }> = [];
     let active = true;
 
-    const cancelPending = () => {
-      if (rafId !== 0) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-      if (rvfcEntries.length > 0) {
-        for (const entry of rvfcEntries) {
-          entry.video.cancelVideoFrameCallback?.(entry.handle);
-        }
-        rvfcEntries = [];
-      }
+    const isHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+    const setVisibleCanvas = (backend: 'webgl' | 'canvas2d') => {
+      if (activeBackendRef.current === backend) return;
+      activeBackendRef.current = backend;
+      const c2d = canvasRef.current;
+      const cgl = canvasGlRef.current;
+      if (c2d) c2d.style.display = backend === 'canvas2d' ? 'block' : 'none';
+      if (cgl) cgl.style.display = backend === 'webgl' ? 'block' : 'none';
     };
 
-    const getCanvasMotionState = (snap: SceneSyncMessage) => {
+    const ensureWebGL = (): WebGLCompositor | null => {
+      if (glDisabledRef.current) return null;
+      const cgl = canvasGlRef.current;
+      if (!cgl) return null;
+      if (!glCompositorRef.current) {
+        const comp = new WebGLCompositor(cgl, {
+          onContextLost: () => {
+            setVisibleCanvas('canvas2d');
+            scheduler.markDirty();
+          },
+          onContextRestored: () => {
+            glDisabledRef.current = false;
+            scheduler.markDirty();
+          },
+        });
+        if (!comp.isAvailable()) {
+          comp.dispose();
+          glDisabledRef.current = true;
+          return null;
+        }
+        glCompositorRef.current = comp;
+      }
+      return glCompositorRef.current.isAvailable() ? glCompositorRef.current : null;
+    };
+
+    const getMediaDims = (layerId: string): { w: number; h: number } | null => {
+      const el = elementsRef.current.get(layerId);
+      if (!el) return null;
+      if (el instanceof HTMLVideoElement) {
+        return el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0
+          ? { w: el.videoWidth, h: el.videoHeight }
+          : null;
+      }
+      return el.complete && el.naturalWidth > 0 && el.naturalHeight > 0
+        ? { w: el.naturalWidth, h: el.naturalHeight }
+        : null;
+    };
+
+    const reportMetrics = (
+      backend: CompositorBackend,
+      visibleLayers: number,
+      culledLayers: number,
+      lastRenderMs: number
+    ) => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - lastMetricsBroadcastAtRef.current < METRICS_BROADCAST_INTERVAL_MS) return;
+      lastMetricsBroadcastAtRef.current = now;
+      broadcastSceneSync({
+        type: 'OUTPUT_METRICS',
+        outputMetrics: {
+          compositorBackend: backend,
+          visibleLayers,
+          culledLayers,
+          lastRenderMs,
+        },
+      });
+    };
+
+    const getCanvasMotionState = (
+      snap: SceneSyncMessage,
+      visibleLayers: NonNullable<SceneSyncMessage['layers']>
+    ) => {
       if (directMediaIdRef.current || snap.blackout) {
         return { shouldLoop: false, rvfcTargets: null as HTMLVideoElement[] | null };
       }
       if (snap.flashActive || (snap.audioPulse ?? 0) > 0.01) {
         return { shouldLoop: true, rvfcTargets: null };
       }
-      const layers = snap.layers || [];
       let hasPlayingVideo = false;
       let hasFade = false;
       const targets: HTMLVideoElement[] = [];
-      for (const l of layers) {
-        if (!l.enabled) continue;
+      for (const l of visibleLayers) {
         if (l.fadingOut || l.fadeFactor < 0.999) {
           hasFade = true;
+        }
+        if (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')) {
+          return { shouldLoop: true, rvfcTargets: null };
         }
         if (l.mediaType === 'video' && l.playing && !l.ended) {
           hasPlayingVideo = true;
@@ -473,44 +557,58 @@ export function RemoteOutputWindow() {
       return { shouldLoop: false, rvfcTargets: null };
     };
 
-    const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    const buildTextKey = (cfg?: {
+      text: string;
+      fontSize: number;
+      color: string;
+      bgColor: string;
+      bgOpacity: number;
+      align: string;
+      position: string;
+    }) => {
+      if (!cfg) return 'default';
+      return `${cfg.text}\x1f${cfg.fontSize}\x1f${cfg.color}\x1f${cfg.bgColor}\x1f${cfg.bgOpacity}\x1f${cfg.align}\x1f${cfg.position}`;
+    };
 
     const render = () => {
       if (!active || isHidden()) return;
       const snap = stateRef.current;
 
-      // Zero-copy direct <video>/<img> fast-path active: skip Canvas2D drawImage copies completely
+      // Zero-copy direct <video>/<img> fast-path active: skip compositor completely
       if (directMediaIdRef.current) {
         return;
       }
 
       const canvas = canvasRef.current;
-      let ctx = ctxRef.current;
-      if (canvas && !ctx) {
-        ctx = canvas.getContext('2d', { alpha: false });
-        ctxRef.current = ctx;
-      }
-      if (canvas && ctx) {
-        const cw = canvas.width;
-        const ch = canvas.height;
-        const profile = perfProfileRef.current;
-        const supportsFilter = 'filter' in ctx;
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.globalAlpha = 1;
-        if ('imageSmoothingQuality' in ctx) {
-          ctx.imageSmoothingQuality = profile.smoothingQuality;
-        }
-        ctx.fillStyle = '#000000';
-        ctx.fillRect(0, 0, cw, ch);
+      const cw = canvas?.width ?? canvasGlRef.current?.width ?? dims.width;
+      const ch = canvas?.height ?? canvasGlRef.current?.height ?? dims.height;
+      const fitMode = snap.fitMode === 'cover' ? 'cover' : 'contain';
+      const profile = perfProfileRef.current;
+      const masterOp = clamp(snap.masterOpacity ?? 100, 0, 100) / 100;
+      const pulse = clamp(snap.audioPulse ?? 0, 0, 1);
+      const transitionType = snap.transitionType ?? 'crossfade';
+      const startMs = typeof performance !== 'undefined' ? performance.now() : 0;
 
-        if (!snap.blackout && (snap.layers?.length ?? 0) > 0) {
-          const ordered = [...(snap.layers || [])].sort((a, b) => a.zIndex - b.zIndex);
-          const masterOp = clamp(snap.masterOpacity ?? 100, 0, 100) / 100;
-          const pulse = clamp(snap.audioPulse ?? 0, 0, 1);
-          const transitionType = snap.transitionType ?? 'crossfade';
+      const cull =
+        !snap.blackout && (snap.layers?.length ?? 0) > 0
+          ? computeVisibleLayers(snap.layers || [], cw, ch, fitMode, {
+              masterOpacity: snap.masterOpacity ?? 100,
+              transitionType,
+              getMediaDimensions: getMediaDims,
+            })
+          : { visible: [] as NonNullable<SceneSyncMessage['layers']>, culledCount: 0, occluderId: null };
 
-          for (const l of ordered) {
-            if (!l.enabled) continue;
+      const visible = cull.visible;
+      const activeOverlayIds = new Set<string>();
+      let renderedWithGl = false;
+
+      // Prefer GPU WebGL compositor when 2+ visible layers need blending
+      if (!snap.blackout && visible.length >= 2) {
+        const glComp = ensureWebGL();
+        if (glComp) {
+          const items: WebGLLayerDrawItem[] = [];
+          const maxBlurPx = profile.maxBlurPx;
+          for (const l of visible) {
             const rawFade = clamp(l.fadeFactor, 0, 1);
             const effectiveFade =
               transitionType === 'dip-to-black'
@@ -518,185 +616,334 @@ export function RemoteOutputWindow() {
                   ? 0
                   : (rawFade - 0.5) * 2
                 : rawFade;
-            const alpha = (clamp(l.opacity, 0, 100) / 100) * masterOp * effectiveFade;
+            const alpha = clamp((clamp(l.opacity, 0, 100) / 100) * masterOp * effectiveFade, 0, 1);
             if (alpha <= 0.001) continue;
+            const wipeCutoff =
+              transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut ? rawFade : 1.0;
+            const blendMode: BlendMode =
+              transitionType === 'additive' && rawFade < 0.999 ? 'add' : l.blendMode;
 
             if (l.mediaType === 'text') {
-              ctx.save();
-              ctx.globalCompositeOperation = blendModeToCompositeOp(l.blendMode);
-              ctx.globalAlpha = clamp(alpha, 0, 1);
-              drawTextOverlay(ctx, cw, ch, l.textConfig);
-              ctx.restore();
+              const overlay = overlayCacheRef.current?.getOrRender(
+                l.id,
+                buildTextKey(l.textConfig),
+                cw,
+                ch,
+                (c, w, h) => drawTextOverlay(c, w, h, l.textConfig)
+              );
+              if (!overlay) continue;
+              activeOverlayIds.add(l.id);
+              items.push({
+                id: l.id,
+                source: overlay.canvas,
+                sourceKey: `text:${l.id}`,
+                mediaWidth: cw,
+                mediaHeight: ch,
+                frameToken: overlay.version,
+                opacity: alpha,
+                blendMode,
+                wipeCutoff,
+                audioPulse: 0,
+                maxBlurPx: 0,
+              });
               continue;
             }
 
             if (l.mediaType === 'audio') {
-              ctx.save();
-              const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
-              if (needsWipeClip) {
-                ctx.beginPath();
-                ctx.rect(0, 0, cw * rawFade, ch);
-                ctx.clip();
-              }
-              ctx.globalCompositeOperation = blendModeToCompositeOp(l.blendMode);
-              ctx.globalAlpha = clamp(alpha, 0, 1);
-              drawAudioVisualizer(ctx, cw, ch, l.visualizerConfig, snap.visualizerFrames?.[l.id]);
-              ctx.restore();
+              const cfg = normalizeVisualizerConfig(l.visualizerConfig);
+              const vizData = snap.visualizerFrames?.[l.id] ?? null;
+              const sig = `${cfg.mode}|${cfg.primaryColor}|${cfg.secondaryColor}|${cfg.sensitivity}|${cfg.thickness}|${cfg.glow ? 1 : 0}|${vizData ? `${Math.round(vizData.bass * 255)},${Math.round(vizData.mid * 255)},${Math.round(vizData.high * 255)},${vizData.bins[0] ?? 0},${vizData.bins[4] ?? 0},${vizData.wave[0] ?? 128}` : 'idle'}`;
+              const prevSig = lastVizSigRef.current.get(l.id);
+              const rev = (vizRevisionRef.current.get(l.id) ?? 0) + (prevSig === sig ? 0 : 1);
+              lastVizSigRef.current.set(l.id, sig);
+              vizRevisionRef.current.set(l.id, rev);
+              const overlay = overlayCacheRef.current?.getOrRender(
+                l.id,
+                `${sig}|${rev}`,
+                cw,
+                ch,
+                (c, w, h) => drawAudioVisualizer(c, w, h, cfg, vizData)
+              );
+              if (!overlay) continue;
+              activeOverlayIds.add(l.id);
+              items.push({
+                id: l.id,
+                source: overlay.canvas,
+                sourceKey: `viz:${l.id}`,
+                mediaWidth: cw,
+                mediaHeight: ch,
+                frameToken: overlay.version,
+                opacity: alpha,
+                blendMode,
+                wipeCutoff,
+                audioPulse: 0,
+                maxBlurPx: 0,
+              });
               continue;
             }
 
             const el = elementsRef.current.get(l.id);
             if (!el) continue;
-
-            let drawSource: CanvasImageSource = el;
-            let mw = 0;
-            let mh = 0;
             if (el instanceof HTMLVideoElement) {
-              if (el.readyState < 2 || el.videoWidth === 0) continue;
-              mw = el.videoWidth;
-              mh = el.videoHeight;
+              if (el.readyState < 2 || el.videoWidth === 0 || el.videoHeight === 0) continue;
+              items.push({
+                id: l.id,
+                source: el,
+                sourceKey: l.sourceUrl || l.id,
+                mediaWidth: el.videoWidth,
+                mediaHeight: el.videoHeight,
+                frameToken: el.currentTime,
+                opacity: alpha,
+                blendMode,
+                effects: l.effects,
+                wipeCutoff,
+                audioPulse: pulse,
+                maxBlurPx,
+              });
             } else {
-              if (!el.complete || el.naturalWidth === 0) continue;
-              mw = el.naturalWidth;
-              mh = el.naturalHeight;
-              if (imageCacheRef.current) {
-                drawSource = imageCacheRef.current.getDrawSource(
-                  l.id,
-                  l.sourceUrl,
-                  el,
-                  cw,
-                  ch,
-                  snap.fitMode === 'cover' ? 'cover' : 'contain'
-                );
-              }
-            }
-
-            const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
-            const compositeOp =
-              transitionType === 'additive' && rawFade < 0.999
-                ? 'lighter'
-                : blendModeToCompositeOp(l.blendMode);
-            const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(l.effects));
-            let filterStr = 'none';
-            if (needsFilter) {
-              const fx = l.effects;
-              const maxBlurPx = perfProfileRef.current.maxBlurPx;
-              const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
-              const cachedFilter = filterCacheRef.current.get(l.id);
-              if (cachedFilter && cachedFilter.key === fKey) {
-                filterStr = cachedFilter.value;
-              } else {
-                filterStr = buildCanvasFilter(l.effects, pulse, maxBlurPx);
-                filterCacheRef.current.set(l.id, { key: fKey, value: filterStr });
-              }
-            } else {
-              filterCacheRef.current.delete(l.id);
-            }
-            const applyFilter = supportsFilter && filterStr !== 'none';
-            const mirror = Boolean(l.effects?.mirror);
-            const clampedAlpha = clamp(alpha, 0, 1);
-
-            const baseScale =
-              snap.fitMode === 'cover'
-                ? Math.max(cw / mw, ch / mh)
-                : Math.min(cw / mw, ch / mh);
-            const scale = baseScale * (pulse > 0.01 ? 1 + pulse * 0.045 : 1);
-            const dw = mw * scale;
-            const dh = mh * scale;
-            const dx = (cw - dw) / 2;
-            const dy = (ch - dh) / 2;
-
-            const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999 || applyFilter || mirror;
-            if (needsState) {
-              ctx.save();
-              if (needsWipeClip) {
-                ctx.beginPath();
-                ctx.rect(0, 0, cw * rawFade, ch);
-                ctx.clip();
-              }
-              if (compositeOp !== 'source-over') {
-                ctx.globalCompositeOperation = compositeOp;
-              }
-              if (clampedAlpha < 0.999) {
-                ctx.globalAlpha = clampedAlpha;
-              }
-              if (applyFilter) {
-                ctx.filter = filterStr;
-              }
-              if (mirror) {
-                ctx.translate(cw, 0);
-                ctx.scale(-1, 1);
-              }
-              ctx.drawImage(drawSource, dx, dy, dw, dh);
-              if (applyFilter) {
-                ctx.filter = 'none';
-              }
-              ctx.restore();
-            } else {
-              ctx.drawImage(drawSource, dx, dy, dw, dh);
+              if (!el.complete || el.naturalWidth === 0 || el.naturalHeight === 0) continue;
+              items.push({
+                id: l.id,
+                source: el,
+                sourceKey: l.sourceUrl || l.id,
+                mediaWidth: el.naturalWidth,
+                mediaHeight: el.naturalHeight,
+                frameToken: null,
+                opacity: alpha,
+                blendMode,
+                effects: l.effects,
+                wipeCutoff,
+                audioPulse: pulse,
+                maxBlurPx,
+              });
             }
           }
 
-          if (snap.flashActive) {
-            ctx.globalCompositeOperation = 'source-over';
-            ctx.globalAlpha = 0.92;
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, cw, ch);
+          renderedWithGl = glComp.render(items, cw, ch, fitMode, Boolean(snap.flashActive));
+          if (renderedWithGl) {
+            setVisibleCanvas('webgl');
+            overlayCacheRef.current?.prune(activeOverlayIds);
+            const drawMs = typeof performance !== 'undefined' ? performance.now() - startMs : 0;
+            reportMetrics('webgl', visible.length, cull.culledCount, drawMs);
           }
+        }
+      }
 
+      if (!renderedWithGl) {
+        setVisibleCanvas('canvas2d');
+        let ctx = ctxRef.current;
+        if (canvas && !ctx) {
+          ctx = canvas.getContext('2d', { alpha: false });
+          ctxRef.current = ctx;
+        }
+        if (canvas && ctx) {
+          const supportsFilter = 'filter' in ctx;
           ctx.globalCompositeOperation = 'source-over';
           ctx.globalAlpha = 1;
+          if ('imageSmoothingQuality' in ctx) {
+            ctx.imageSmoothingQuality = profile.smoothingQuality;
+          }
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, cw, ch);
+
+          if (!snap.blackout && visible.length > 0) {
+            for (const l of visible) {
+              const rawFade = clamp(l.fadeFactor, 0, 1);
+              const effectiveFade =
+                transitionType === 'dip-to-black'
+                  ? rawFade < 0.5
+                    ? 0
+                    : (rawFade - 0.5) * 2
+                  : rawFade;
+              const alpha = (clamp(l.opacity, 0, 100) / 100) * masterOp * effectiveFade;
+              if (alpha <= 0.001) continue;
+
+              if (l.mediaType === 'text') {
+                const clampedAlpha = clamp(alpha, 0, 1);
+                const compositeOp = blendModeToCompositeOp(l.blendMode);
+                const cachedText = overlayCacheRef.current?.getOrRender(
+                  l.id,
+                  buildTextKey(l.textConfig),
+                  cw,
+                  ch,
+                  (c, w, h) => drawTextOverlay(c, w, h, l.textConfig)
+                );
+                if (cachedText) activeOverlayIds.add(l.id);
+                const needsState = compositeOp !== 'source-over' || clampedAlpha < 0.999;
+                if (needsState) {
+                  ctx.save();
+                  if (compositeOp !== 'source-over') ctx.globalCompositeOperation = compositeOp;
+                  if (clampedAlpha < 0.999) ctx.globalAlpha = clampedAlpha;
+                  if (cachedText) ctx.drawImage(cachedText.canvas, 0, 0, cw, ch);
+                  else drawTextOverlay(ctx, cw, ch, l.textConfig);
+                  ctx.restore();
+                } else if (cachedText) {
+                  ctx.drawImage(cachedText.canvas, 0, 0, cw, ch);
+                } else {
+                  drawTextOverlay(ctx, cw, ch, l.textConfig);
+                }
+                continue;
+              }
+
+              if (l.mediaType === 'audio') {
+                const clampedAlpha = clamp(alpha, 0, 1);
+                const compositeOp = blendModeToCompositeOp(l.blendMode);
+                const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
+                const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999;
+                if (needsState) ctx.save();
+                if (needsWipeClip) {
+                  ctx.beginPath();
+                  ctx.rect(0, 0, cw * rawFade, ch);
+                  ctx.clip();
+                }
+                if (compositeOp !== 'source-over') ctx.globalCompositeOperation = compositeOp;
+                if (clampedAlpha < 0.999) ctx.globalAlpha = clampedAlpha;
+                drawAudioVisualizer(ctx, cw, ch, l.visualizerConfig, snap.visualizerFrames?.[l.id]);
+                if (needsState) ctx.restore();
+                continue;
+              }
+
+              const el = elementsRef.current.get(l.id);
+              if (!el) continue;
+
+              let drawSource: CanvasImageSource = el;
+              let mw = 0;
+              let mh = 0;
+              if (el instanceof HTMLVideoElement) {
+                if (el.readyState < 2 || el.videoWidth === 0) continue;
+                mw = el.videoWidth;
+                mh = el.videoHeight;
+              } else {
+                if (!el.complete || el.naturalWidth === 0) continue;
+                mw = el.naturalWidth;
+                mh = el.naturalHeight;
+                if (imageCacheRef.current) {
+                  drawSource = imageCacheRef.current.getDrawSource(
+                    l.id,
+                    l.sourceUrl,
+                    el,
+                    cw,
+                    ch,
+                    fitMode
+                  );
+                }
+              }
+
+              const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
+              const compositeOp =
+                transitionType === 'additive' && rawFade < 0.999
+                  ? 'lighter'
+                  : blendModeToCompositeOp(l.blendMode);
+              const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(l.effects));
+              let filterStr = 'none';
+              if (needsFilter) {
+                const fx = l.effects;
+                const maxBlurPx = profile.maxBlurPx;
+                const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
+                const cachedFilter = filterCacheRef.current.get(l.id);
+                if (cachedFilter && cachedFilter.key === fKey) {
+                  filterStr = cachedFilter.value;
+                } else {
+                  filterStr = buildCanvasFilter(l.effects, pulse, maxBlurPx);
+                  filterCacheRef.current.set(l.id, { key: fKey, value: filterStr });
+                }
+              } else {
+                filterCacheRef.current.delete(l.id);
+              }
+              const applyFilter = supportsFilter && filterStr !== 'none';
+              const mirror = Boolean(l.effects?.mirror);
+              const clampedAlpha = clamp(alpha, 0, 1);
+
+              const baseScale =
+                fitMode === 'cover'
+                  ? Math.max(cw / mw, ch / mh)
+                  : Math.min(cw / mw, ch / mh);
+              const scale = baseScale * (pulse > 0.01 ? 1 + pulse * 0.045 : 1);
+              const dw = mw * scale;
+              const dh = mh * scale;
+              const dx = (cw - dw) / 2;
+              const dy = (ch - dh) / 2;
+
+              const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999 || applyFilter || mirror;
+              if (needsState) {
+                ctx.save();
+                if (needsWipeClip) {
+                  ctx.beginPath();
+                  ctx.rect(0, 0, cw * rawFade, ch);
+                  ctx.clip();
+                }
+                if (compositeOp !== 'source-over') {
+                  ctx.globalCompositeOperation = compositeOp;
+                }
+                if (clampedAlpha < 0.999) {
+                  ctx.globalAlpha = clampedAlpha;
+                }
+                if (applyFilter) {
+                  ctx.filter = filterStr;
+                }
+                if (mirror) {
+                  ctx.translate(cw, 0);
+                  ctx.scale(-1, 1);
+                }
+                ctx.drawImage(drawSource, dx, dy, dw, dh);
+                if (applyFilter) {
+                  ctx.filter = 'none';
+                }
+                ctx.restore();
+              } else {
+                ctx.drawImage(drawSource, dx, dy, dw, dh);
+              }
+            }
+
+            if (snap.flashActive) {
+              ctx.globalCompositeOperation = 'source-over';
+              ctx.globalAlpha = 0.92;
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, cw, ch);
+            }
+
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.globalAlpha = 1;
+          }
+          overlayCacheRef.current?.prune(activeOverlayIds);
+          const drawMs = typeof performance !== 'undefined' ? performance.now() - startMs : 0;
+          reportMetrics('canvas2d', visible.length, cull.culledCount, drawMs);
         }
       }
 
-      const { shouldLoop, rvfcTargets } = getCanvasMotionState(snap);
+      const { shouldLoop, rvfcTargets } = getCanvasMotionState(snap, visible);
       if (!shouldLoop) return;
-      if (
-        rvfcTargets &&
-        rvfcTargets.every((v) => typeof (v as VideoWithRVFC).requestVideoFrameCallback === 'function')
-      ) {
-        const nextEntries: Array<{ video: VideoWithRVFC; handle: number }> = [];
-        for (const raw of rvfcTargets) {
-          const video = raw as VideoWithRVFC;
-          const handle = video.requestVideoFrameCallback!(() => {
-            if (!active) return;
-            cancelPending();
-            render();
-          });
-          nextEntries.push({ video, handle });
-        }
-        rvfcEntries = nextEntries;
+      if (rvfcTargets && rvfcTargets.length > 0) {
+        scheduler.attachVideos(rvfcTargets);
         return;
       }
-      rafId = requestAnimationFrame(() => {
-        rafId = 0;
-        render();
-      });
+      scheduler.markDirty();
     };
 
-    const scheduleRender = () => {
-      if (!active || isHidden()) return;
-      cancelPending();
-      if (directMediaIdRef.current) return;
-      if (rafId === 0) {
-        rafId = requestAnimationFrame(() => {
-          rafId = 0;
-          render();
-        });
-      }
-    };
+    const scheduler = createVsyncRenderScheduler({
+      onRender: render,
+      minIntervalMs: Math.round(1000 / perfProfileRef.current.outputFpsCap),
+      isHidden,
+    });
 
     const onVisibilityChange = () => {
       if (!active) return;
       if (isHidden()) {
-        cancelPending();
+        scheduler.cancel();
       } else {
-        scheduleRender();
+        scheduler.markDirty();
       }
     };
 
-    scheduleRenderRef.current = scheduleRender;
-    scheduleRender();
+    updateFpsCapRef.current = (fps: number) => {
+      scheduler.setMinIntervalMs(fps > 0 ? Math.round(1000 / fps) : 0);
+    };
+    scheduleRenderRef.current = () => {
+      if (!active || isHidden() || directMediaIdRef.current) return;
+      scheduler.markDirty();
+    };
+
+    scheduler.markDirty();
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
@@ -704,12 +951,13 @@ export function RemoteOutputWindow() {
     return () => {
       active = false;
       scheduleRenderRef.current = () => {};
+      updateFpsCapRef.current = () => {};
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
-      cancelPending();
+      scheduler.dispose();
     };
-  }, []);
+  }, [dims.width, dims.height]);
 
   return (
     <div className="group fixed inset-0 flex items-center justify-center bg-black cursor-none overflow-hidden">
@@ -728,6 +976,15 @@ export function RemoteOutputWindow() {
         height={dims.height}
         aria-label="VJexa live fullscreen output"
         className={`h-full w-full bg-black object-contain ${directMediaId ? 'opacity-0' : 'opacity-100'}`}
+        style={{ display: 'block' }}
+      />
+      <canvas
+        ref={canvasGlRef}
+        width={dims.width}
+        height={dims.height}
+        aria-label="VJexa live GPU fullscreen output"
+        className={`h-full w-full bg-black object-contain ${directMediaId ? 'opacity-0' : 'opacity-100'}`}
+        style={{ display: 'none' }}
       />
       <button
         type="button"

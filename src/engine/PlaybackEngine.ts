@@ -1,6 +1,7 @@
 import type {
   BlendMode,
   Clip,
+  CompositorBackend,
   EngineMetrics,
   FitMode,
   LayerState,
@@ -39,8 +40,14 @@ import { drawAudioVisualizer } from '../lib/visualizerRenderer';
 import {
   PreScaledImageCache,
   computeSceneVisualSignature,
+  computeVisibleLayers,
   isStaticScene,
 } from '../lib/imageOutput';
+import {
+  OverlayCanvasCache,
+  type WebGLCompositor,
+  type WebGLLayerDrawItem,
+} from '../lib/webglCompositor';
 import {
   normalizePerformanceMode,
   resolvePerformanceProfile,
@@ -101,6 +108,12 @@ export class PlaybackEngine {
   private lastVisualizerBroadcastAt = 0;
   private totalErrors = 0;
   private lastRenderMs = 0;
+  private compositorBackend: CompositorBackend = 'canvas2d';
+  private lastVisibleLayers = 0;
+  private lastCulledLayers = 0;
+  private overlayCache = new OverlayCanvasCache();
+  private vizRevision = new Map<string, number>();
+  private lastVizSampleSig = new Map<string, string>();
   private canvasCtxCache = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
   private layerSeekSeq = new Map<string, number>();
   private videoProgress = new Map<
@@ -187,14 +200,24 @@ export class PlaybackEngine {
       return null;
     }
     if (typeof HTMLVideoElement === 'undefined') return null;
+    const { visible } = computeVisibleLayers(
+      this.getOrderedLayers(),
+      this.outputWidth,
+      this.outputHeight,
+      this.fitMode,
+      {
+        masterOpacity: this.masterOpacity,
+        transitionType: this.transitionType,
+        getMediaDimensions: (id) => this.getMediaDimensions(id),
+      }
+    );
     const targets: HTMLVideoElement[] = [];
-    for (const layer of this.layers) {
-      if (!layer.enabled) continue;
+    for (const layer of visible) {
       if (layer.mediaType === 'camera') return null;
       if (layer.mediaType === 'audio' && (layer.playing || layer.visualizerConfig?.source === 'mic')) {
         return null;
       }
-      if (layer.mediaType === 'video' && layer.playing) {
+      if (layer.mediaType === 'video' && layer.playing && !layer.ended) {
         const el = this.elements.get(layer.id);
         if (el instanceof HTMLVideoElement) {
           targets.push(el);
@@ -202,6 +225,48 @@ export class PlaybackEngine {
       }
     }
     return targets.length > 0 ? targets : null;
+  }
+
+  private getMediaDimensions(layerId: string): { w: number; h: number } | null {
+    const el = this.elements.get(layerId);
+    if (!el) return null;
+    if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+      return el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0
+        ? { w: el.videoWidth, h: el.videoHeight }
+        : null;
+    }
+    if (typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement) {
+      return el.complete && el.naturalWidth > 0 && el.naturalHeight > 0
+        ? { w: el.naturalWidth, h: el.naturalHeight }
+        : null;
+    }
+    return null;
+  }
+
+  public getDecoderWarning(): string | null {
+    if (this.performanceProfile.tier !== 'low-end') return null;
+    let activeVideos = 0;
+    for (const l of this.layers) {
+      if (l.enabled && l.mediaType === 'video' && l.playing && !l.ended && l.opacity > 0.001) {
+        activeVideos += 1;
+      }
+    }
+    if (activeVideos > 4) {
+      return `${activeVideos} video layers active on Low-End / integrated GPU profile — hardware decoder slots may saturate and drop frames.`;
+    }
+    return null;
+  }
+
+  public recordRenderMetrics(
+    backend: CompositorBackend,
+    visibleLayers: number,
+    culledLayers: number,
+    renderMs: number
+  ): void {
+    this.compositorBackend = backend;
+    this.lastVisibleLayers = visibleLayers;
+    this.lastCulledLayers = culledLayers;
+    this.lastRenderMs = renderMs;
   }
 
   public getMetrics(): EngineMetrics {
@@ -218,6 +283,10 @@ export class PlaybackEngine {
       imageLayers,
       totalErrors: this.totalErrors,
       lastRenderMs: this.lastRenderMs,
+      compositorBackend: this.compositorBackend,
+      visibleLayers: this.lastVisibleLayers,
+      culledLayers: this.lastCulledLayers,
+      decoderWarning: this.getDecoderWarning(),
     };
   }
 
@@ -1447,6 +1516,8 @@ export class PlaybackEngine {
     this.layerSeekSeq.delete(layerId);
     this.filterCache.delete(layerId);
     this.imageCache.invalidate(layerId);
+    this.vizRevision.delete(layerId);
+    this.lastVizSampleSig.delete(layerId);
     this.layers = this.layers.filter((l) => l.id !== layerId);
   }
 
@@ -1476,9 +1547,220 @@ export class PlaybackEngine {
     this.emit();
   }
 
+  private buildTextCacheKey(cfg?: TextLayerConfig): string {
+    if (!cfg) return 'default';
+    return `${cfg.text}\x1f${cfg.fontSize}\x1f${cfg.color}\x1f${cfg.bgColor}\x1f${cfg.bgOpacity}\x1f${cfg.align}\x1f${cfg.position}`;
+  }
+
+  private sampleAudioViz(layer: LayerState): {
+    bins: ArrayLike<number>;
+    wave: ArrayLike<number>;
+    bass: number;
+    mid: number;
+    high: number;
+  } | null {
+    const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
+    if (cfg.source === 'mic') {
+      return this.micVisualizerFrame;
+    }
+    const sample = this.audioAnalyser.sample(layer.id, cfg.smoothing);
+    if (layer.playing) {
+      this.throttledVisualizerSync();
+    }
+    if (!sample) return null;
+    return {
+      bins: sample.bins,
+      wave: sample.waveform,
+      bass: sample.bass,
+      mid: sample.mid,
+      high: sample.high,
+    };
+  }
+
   /**
-   * Composites all enabled layers in real time onto any target canvas
-   * (shared between Preview Monitor and Fullscreen Output canvas).
+   * Returns true when WebGL GPU compositing should be preferred (2+ visible layers).
+   */
+  public shouldUseWebGL(width: number, height: number, fitMode?: FitMode): boolean {
+    if (this.blackout || this.layers.length < 2) return false;
+    const fit = fitMode ?? this.fitMode;
+    const { visible } = computeVisibleLayers(this.getOrderedLayers(), width, height, fit, {
+      masterOpacity: this.masterOpacity,
+      transitionType: this.transitionType,
+      getMediaDimensions: (id) => this.getMediaDimensions(id),
+    });
+    return visible.length >= 2;
+  }
+
+  /**
+   * Composites visible layers via the GPU WebGLCompositor.
+   * Returns `true` when rendered cleanly on GPU, or `false` so the caller can fall back
+   * immediately to `renderToCanvas` (Canvas2D).
+   */
+  public renderWithWebGL(
+    compositor: WebGLCompositor,
+    cw: number,
+    ch: number,
+    options?: Partial<CompositorOptions>
+  ): boolean {
+    if (!compositor.isAvailable()) return false;
+    const start = typeof performance !== 'undefined' ? performance.now() : 0;
+    const fit = options?.fitMode ?? this.fitMode;
+
+    if (this.blackout || this.layers.length === 0) {
+      const ok = compositor.render([], cw, ch, fit, this.flashActive);
+      if (ok) {
+        this.recordRenderMetrics(
+          'webgl',
+          0,
+          0,
+          typeof performance !== 'undefined' ? performance.now() - start : 0
+        );
+      }
+      return ok;
+    }
+
+    const { visible, culledCount } = computeVisibleLayers(
+      this.getOrderedLayers(),
+      cw,
+      ch,
+      fit,
+      {
+        masterOpacity: this.masterOpacity,
+        transitionType: this.transitionType,
+        getMediaDimensions: (id) => this.getMediaDimensions(id),
+      }
+    );
+
+    const masterOp = clamp(this.masterOpacity, 0, 100) / 100;
+    const pulse = this.audioPulse;
+    const items: WebGLLayerDrawItem[] = [];
+    const activeOverlayIds = new Set<string>();
+    const maxBlurPx = this.performanceProfile.maxBlurPx;
+
+    for (const layer of visible) {
+      const rawFade = clamp(layer.fadeFactor, 0, 1);
+      const effectiveFade =
+        this.transitionType === 'dip-to-black'
+          ? rawFade < 0.5
+            ? 0
+            : (rawFade - 0.5) * 2
+          : rawFade;
+      const alpha = clamp((clamp(layer.opacity, 0, 100) / 100) * masterOp * effectiveFade, 0, 1);
+      if (alpha <= 0.001) continue;
+
+      const wipeCutoff =
+        this.transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut ? rawFade : 1.0;
+      const blendMode: BlendMode =
+        this.transitionType === 'additive' && rawFade < 0.999 ? 'add' : layer.blendMode;
+
+      if (layer.mediaType === 'text') {
+        const key = this.buildTextCacheKey(layer.textConfig);
+        const overlay = this.overlayCache.getOrRender(layer.id, key, cw, ch, (c, w, h) => {
+          drawTextOverlay(c, w, h, layer.textConfig);
+        });
+        if (!overlay) continue;
+        activeOverlayIds.add(layer.id);
+        items.push({
+          id: layer.id,
+          source: overlay.canvas,
+          sourceKey: `text:${layer.id}`,
+          mediaWidth: cw,
+          mediaHeight: ch,
+          frameToken: overlay.version,
+          opacity: alpha,
+          blendMode,
+          wipeCutoff,
+          audioPulse: 0,
+          maxBlurPx: 0,
+        });
+        continue;
+      }
+
+      if (layer.mediaType === 'audio') {
+        const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
+        const vizData = this.sampleAudioViz(layer);
+        const sig = `${cfg.mode}|${cfg.primaryColor}|${cfg.secondaryColor}|${cfg.sensitivity}|${cfg.thickness}|${cfg.glow ? 1 : 0}|${vizData ? `${Math.round(vizData.bass * 255)},${Math.round(vizData.mid * 255)},${Math.round(vizData.high * 255)},${vizData.bins[0] ?? 0},${vizData.bins[4] ?? 0},${vizData.wave[0] ?? 128}` : 'idle'}`;
+        const prevSig = this.lastVizSampleSig.get(layer.id);
+        const rev = (this.vizRevision.get(layer.id) ?? 0) + (prevSig === sig ? 0 : 1);
+        this.lastVizSampleSig.set(layer.id, sig);
+        this.vizRevision.set(layer.id, rev);
+        const overlay = this.overlayCache.getOrRender(layer.id, `${sig}|${rev}`, cw, ch, (c, w, h) => {
+          drawAudioVisualizer(c, w, h, cfg, vizData);
+        });
+        if (!overlay) continue;
+        activeOverlayIds.add(layer.id);
+        items.push({
+          id: layer.id,
+          source: overlay.canvas,
+          sourceKey: `viz:${layer.id}`,
+          mediaWidth: cw,
+          mediaHeight: ch,
+          frameToken: overlay.version,
+          opacity: alpha,
+          blendMode,
+          wipeCutoff,
+          audioPulse: 0,
+          maxBlurPx: 0,
+        });
+        continue;
+      }
+
+      const el = this.elements.get(layer.id);
+      if (!el) continue;
+
+      if (typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement) {
+        if (el.readyState < 2 || el.videoWidth === 0 || el.videoHeight === 0) continue;
+        items.push({
+          id: layer.id,
+          source: el,
+          sourceKey: layer.sourceUrl || layer.id,
+          mediaWidth: el.videoWidth,
+          mediaHeight: el.videoHeight,
+          // Always upload on live camera streams (no advancing currentTime) or when video time changes.
+          frameToken: layer.mediaType === 'camera' ? performance.now() : el.currentTime,
+          opacity: alpha,
+          blendMode,
+          effects: layer.effects,
+          wipeCutoff,
+          audioPulse: pulse,
+          maxBlurPx,
+        });
+      } else if (typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement) {
+        if (!el.complete || el.naturalWidth === 0 || el.naturalHeight === 0) continue;
+        items.push({
+          id: layer.id,
+          source: el,
+          sourceKey: layer.sourceUrl || layer.id,
+          mediaWidth: el.naturalWidth,
+          mediaHeight: el.naturalHeight,
+          frameToken: null,
+          opacity: alpha,
+          blendMode,
+          effects: layer.effects,
+          wipeCutoff,
+          audioPulse: pulse,
+          maxBlurPx,
+        });
+      }
+    }
+
+    this.overlayCache.prune(activeOverlayIds);
+
+    const ok = compositor.render(items, cw, ch, fit, this.flashActive);
+    if (ok) {
+      this.recordRenderMetrics(
+        'webgl',
+        visible.length,
+        culledCount,
+        typeof performance !== 'undefined' ? performance.now() - start : 0
+      );
+    }
+    return ok;
+  }
+
+  /**
+   * Composites visible (occlusion-culled) layers in real time onto a Canvas2D target.
+   * Serves as the reliable fallback when WebGL is unavailable or single-layer mode is active.
    */
   public renderToCanvas(canvas: HTMLCanvasElement, options?: Partial<CompositorOptions>): void {
     let ctx = this.canvasCtxCache.get(canvas);
@@ -1502,17 +1784,34 @@ export class PlaybackEngine {
     ctx.fillRect(0, 0, cw, ch);
 
     if (this.blackout || this.layers.length === 0) {
-      this.lastRenderMs = typeof performance !== 'undefined' ? performance.now() - start : 0;
+      this.recordRenderMetrics(
+        'canvas2d',
+        0,
+        0,
+        typeof performance !== 'undefined' ? performance.now() - start : 0
+      );
       return;
     }
 
-    const ordered = this.getOrderedLayers();
+    const { visible, culledCount } = computeVisibleLayers(
+      this.getOrderedLayers(),
+      cw,
+      ch,
+      fit,
+      {
+        masterOpacity: this.masterOpacity,
+        transitionType: this.transitionType,
+        getMediaDimensions: (id) => this.getMediaDimensions(id),
+      }
+    );
+
     const masterOp = clamp(this.masterOpacity, 0, 100) / 100;
     const pulse = this.audioPulse;
     const supportsFilter = 'filter' in ctx;
+    const maxBlurPx = this.performanceProfile.maxBlurPx;
+    const activeOverlayIds = new Set<string>();
 
-    for (const layer of ordered) {
-      if (!layer.enabled) continue;
+    for (const layer of visible) {
       const rawFade = clamp(layer.fadeFactor, 0, 1);
       const effectiveFade =
         this.transitionType === 'dip-to-black'
@@ -1524,45 +1823,51 @@ export class PlaybackEngine {
       if (alpha <= 0.001) continue;
 
       if (layer.mediaType === 'text') {
-        ctx.save();
-        ctx.globalCompositeOperation = blendModeToCompositeOp(layer.blendMode);
-        ctx.globalAlpha = clamp(alpha, 0, 1);
-        drawTextOverlay(ctx, cw, ch, layer.textConfig);
-        ctx.restore();
+        const clampedAlpha = clamp(alpha, 0, 1);
+        const compositeOp = blendModeToCompositeOp(layer.blendMode);
+        const cachedText = this.overlayCache.getOrRender(
+          layer.id,
+          this.buildTextCacheKey(layer.textConfig),
+          cw,
+          ch,
+          (c, w, h) => drawTextOverlay(c, w, h, layer.textConfig)
+        );
+        if (cachedText) {
+          activeOverlayIds.add(layer.id);
+        }
+        const needsState = compositeOp !== 'source-over' || clampedAlpha < 0.999;
+        if (needsState) {
+          ctx.save();
+          if (compositeOp !== 'source-over') ctx.globalCompositeOperation = compositeOp;
+          if (clampedAlpha < 0.999) ctx.globalAlpha = clampedAlpha;
+          if (cachedText) ctx.drawImage(cachedText.canvas, 0, 0, cw, ch);
+          else drawTextOverlay(ctx, cw, ch, layer.textConfig);
+          ctx.restore();
+        } else if (cachedText) {
+          ctx.drawImage(cachedText.canvas, 0, 0, cw, ch);
+        } else {
+          drawTextOverlay(ctx, cw, ch, layer.textConfig);
+        }
         continue;
       }
 
       if (layer.mediaType === 'audio') {
         const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
-        let vizData: { bins: ArrayLike<number>; wave: ArrayLike<number>; bass: number; mid: number; high: number } | null = null;
-        if (cfg.source === 'mic') {
-          vizData = this.micVisualizerFrame;
-        } else {
-          const sample = this.audioAnalyser.sample(layer.id, cfg.smoothing);
-          if (sample) {
-            vizData = {
-              bins: sample.bins,
-              wave: sample.waveform,
-              bass: sample.bass,
-              mid: sample.mid,
-              high: sample.high,
-            };
-          }
-          if (layer.playing) {
-            this.throttledVisualizerSync();
-          }
-        }
-        ctx.save();
+        const vizData = this.sampleAudioViz(layer);
+        const clampedAlpha = clamp(alpha, 0, 1);
+        const compositeOp = blendModeToCompositeOp(layer.blendMode);
         const needsWipeClip = this.transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut;
+        const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999;
+        if (needsState) ctx.save();
         if (needsWipeClip) {
           ctx.beginPath();
           ctx.rect(0, 0, cw * rawFade, ch);
           ctx.clip();
         }
-        ctx.globalCompositeOperation = blendModeToCompositeOp(layer.blendMode);
-        ctx.globalAlpha = clamp(alpha, 0, 1);
+        if (compositeOp !== 'source-over') ctx.globalCompositeOperation = compositeOp;
+        if (clampedAlpha < 0.999) ctx.globalAlpha = clampedAlpha;
         drawAudioVisualizer(ctx, cw, ch, cfg, vizData);
-        ctx.restore();
+        if (needsState) ctx.restore();
         continue;
       }
 
@@ -1595,7 +1900,6 @@ export class PlaybackEngine {
       let filterStr = 'none';
       if (needsFilter) {
         const fx = layer.effects;
-        const maxBlurPx = this.performanceProfile.maxBlurPx;
         const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
         const cached = this.filterCache.get(layer.id);
         if (cached && cached.key === fKey) {
@@ -1652,6 +1956,8 @@ export class PlaybackEngine {
       }
     }
 
+    this.overlayCache.prune(activeOverlayIds);
+
     if (this.flashActive) {
       ctx.globalCompositeOperation = 'source-over';
       ctx.globalAlpha = 0.92;
@@ -1661,7 +1967,12 @@ export class PlaybackEngine {
 
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
-    this.lastRenderMs = typeof performance !== 'undefined' ? performance.now() - start : 0;
+    this.recordRenderMetrics(
+      'canvas2d',
+      visible.length,
+      culledCount,
+      typeof performance !== 'undefined' ? performance.now() - start : 0
+    );
   }
 
   public dispose(): void {
@@ -1671,6 +1982,9 @@ export class PlaybackEngine {
     this.videoProgress.clear();
     this.reloadingLayerIds.clear();
     this.layerSeekSeq.clear();
+    this.vizRevision.clear();
+    this.lastVizSampleSig.clear();
+    this.overlayCache.clear();
     this.audioAnalyser.dispose();
     this.imageCache.clear();
     this.filterCache.clear();

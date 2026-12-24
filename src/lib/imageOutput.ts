@@ -83,6 +83,324 @@ export function isStaticScene(snapshot: SceneSyncMessage): boolean {
   return true;
 }
 
+export interface CullableLayer {
+  id: string;
+  mediaType: string;
+  sourceUrl?: string;
+  name?: string;
+  zIndex: number;
+  enabled: boolean;
+  opacity: number;
+  blendMode: string;
+  fadeFactor: number;
+  fadingOut?: boolean;
+  effects?: Partial<LayerEffects>;
+}
+
+export interface OcclusionCullOptions {
+  masterOpacity?: number;
+  transitionType?: 'crossfade' | 'dip-to-black' | 'additive' | 'wipe';
+  mediaDimensions?: ReadonlyMap<string, { w: number; h: number }>;
+  getMediaDimensions?: (layerId: string) => { w: number; h: number } | null;
+}
+
+export interface OcclusionCullResult<T extends CullableLayer> {
+  /** Layers to draw in bottom-to-top order (zIndex ascending). */
+  visible: T[];
+  /** Count of enabled, non-zero-opacity layers skipped because an opaque full-frame layer sits above them. */
+  culledCount: number;
+  /** Layer ID of the highest guaranteed opaque full-frame occluder, if any. */
+  occluderId: string | null;
+}
+
+const OPAQUE_IMAGE_EXT_RE = /\.(jpe?g|bmp)(\?.*|#.*)?$/i;
+const OPAQUE_IMAGE_DATA_RE = /^data:image\/(jpe?g|bmp)[;,]/i;
+
+/**
+ * Returns true only for image formats that cannot carry an alpha channel.
+ * Conservative by design: PNG/WebP/GIF or unknown URLs return false so logos
+ * and transparent overlays never hide layers underneath.
+ */
+export function isOpaqueImageSource(sourceUrl?: string, name?: string): boolean {
+  const url = (sourceUrl ?? '').trim();
+  const label = (name ?? '').trim();
+  if (OPAQUE_IMAGE_DATA_RE.test(url)) return true;
+  if (OPAQUE_IMAGE_EXT_RE.test(url)) return true;
+  if (!url.startsWith('data:') && OPAQUE_IMAGE_EXT_RE.test(label)) return true;
+  return false;
+}
+
+function getEffectiveFadeFactor(
+  rawFade: number,
+  transitionType?: 'crossfade' | 'dip-to-black' | 'additive' | 'wipe'
+): number {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(rawFade) ? rawFade : 0));
+  if (transitionType === 'dip-to-black') {
+    return clamped < 0.5 ? 0 : (clamped - 0.5) * 2;
+  }
+  return clamped;
+}
+
+/**
+ * Scans ordered layers from top (highest zIndex) to bottom and stops as soon as
+ * a guaranteed opaque, full-frame layer is encountered, skipping every layer
+ * hidden beneath it to eliminate wasted decoding, filtering, and compositing.
+ *
+ * Returns `visible` in bottom-to-top draw order (`zIndex` ascending).
+ */
+export function computeVisibleLayers<T extends CullableLayer>(
+  orderedLayers: ReadonlyArray<T>,
+  cw: number,
+  ch: number,
+  fitMode: FitMode,
+  options?: OcclusionCullOptions
+): OcclusionCullResult<T> {
+  if (!orderedLayers || orderedLayers.length === 0) {
+    return { visible: [], culledCount: 0, occluderId: null };
+  }
+  const masterOpacity = options?.masterOpacity ?? 100;
+  const masterOp = Math.max(0, Math.min(100, Number.isFinite(masterOpacity) ? masterOpacity : 100)) / 100;
+  if (masterOp <= 0.001) {
+    return { visible: [], culledCount: 0, occluderId: null };
+  }
+
+  const transitionType = options?.transitionType ?? 'crossfade';
+  const sortedTopDown = [...orderedLayers].sort((a, b) => b.zIndex - a.zIndex);
+  const visibleTopDown: T[] = [];
+  let culledCount = 0;
+  let occluderId: string | null = null;
+  let occluded = false;
+
+  for (const l of sortedTopDown) {
+    if (!l.enabled) continue;
+    const rawFade = Math.max(0, Math.min(1, Number.isFinite(l.fadeFactor) ? l.fadeFactor : 0));
+    const effectiveFade = getEffectiveFadeFactor(rawFade, transitionType);
+    const alpha = (Math.max(0, Math.min(100, Number.isFinite(l.opacity) ? l.opacity : 0)) / 100) * masterOp * effectiveFade;
+    if (alpha <= 0.001) continue;
+
+    if (occluded) {
+      culledCount += 1;
+      continue;
+    }
+
+    visibleTopDown.push(l);
+
+    const isOpaqueMedia =
+      l.mediaType === 'video' ||
+      (l.mediaType === 'image' && isOpaqueImageSource(l.sourceUrl, l.name));
+    if (!isOpaqueMedia) continue;
+
+    const hasBlur = (l.effects?.blur ?? 0) > 0.001;
+    const isOpaqueFullBlend =
+      l.blendMode === 'normal' &&
+      l.opacity >= 99.9 &&
+      masterOpacity >= 99.9 &&
+      rawFade >= 0.999 &&
+      !l.fadingOut &&
+      !hasBlur;
+    if (!isOpaqueFullBlend) continue;
+
+    if (cw <= 0 || ch <= 0) continue;
+
+    let coversFullFrame = false;
+    if (fitMode === 'cover') {
+      coversFullFrame = true;
+    } else {
+      const dims = options?.getMediaDimensions
+        ? options.getMediaDimensions(l.id)
+        : options?.mediaDimensions?.get(l.id) ?? null;
+      if (dims && dims.w > 0 && dims.h > 0) {
+        const scale = Math.min(cw / dims.w, ch / dims.h);
+        const dw = dims.w * scale;
+        const dh = dims.h * scale;
+        coversFullFrame = dw >= cw * 0.995 && dh >= ch * 0.995;
+      }
+    }
+
+    if (coversFullFrame) {
+      occluded = true;
+      occluderId = l.id;
+    }
+  }
+
+  visibleTopDown.reverse();
+  return { visible: visibleTopDown, culledCount, occluderId };
+}
+
+export interface VideoFrameCallbackTarget {
+  requestVideoFrameCallback?: (cb: () => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+}
+
+export interface VsyncRenderSchedulerOptions {
+  onRender: () => void;
+  minIntervalMs?: number;
+  isHidden?: () => boolean;
+  requestAnimationFrame?: (cb: () => void) => number;
+  cancelAnimationFrame?: (handle: number) => void;
+  setTimeout?: (cb: () => void, ms: number) => number;
+  clearTimeout?: (handle: number) => void;
+  now?: () => number;
+}
+
+export interface VsyncRenderScheduler {
+  /** Marks the frame dirty and schedules at most one VSync-aligned render. */
+  markDirty: () => void;
+  /** Updates the minimum interval (ms) between renders (e.g., 1000/30 for 30 FPS cap). */
+  setMinIntervalMs: (ms: number) => void;
+  /** Arms coalesced requestVideoFrameCallback listeners on active video layers. */
+  attachVideos: (videos: ReadonlyArray<VideoFrameCallbackTarget>) => void;
+  /** Cancels any pending rAF, throttle timer, and video frame callbacks. */
+  cancel: () => void;
+  /** True when a rAF or throttle timer is currently queued. */
+  isPending: () => boolean;
+  /** Permanently disposes the scheduler. */
+  dispose: () => void;
+}
+
+/**
+ * Single-VSync coalesced render scheduler.
+ *
+ * When multiple videos decode frames inside the same display interval (e.g. 4–8 videos
+ * firing requestVideoFrameCallback within 16.6ms), every callback merely flips `dirty = true`
+ * and queues AT MOST one requestAnimationFrame (respecting `minIntervalMs` FPS caps),
+ * completely eliminating the multi-video redraw storm.
+ */
+export function createVsyncRenderScheduler(
+  options: VsyncRenderSchedulerOptions
+): VsyncRenderScheduler {
+  const raf =
+    options.requestAnimationFrame ??
+    ((cb: () => void) => requestAnimationFrame(cb));
+  const cancelRaf =
+    options.cancelAnimationFrame ??
+    ((h: number) => cancelAnimationFrame(h));
+  const setTimer =
+    options.setTimeout ??
+    ((cb: () => void, ms: number) =>
+      typeof window !== 'undefined' ? window.setTimeout(cb, ms) : (setTimeout(cb, ms) as unknown as number));
+  const clearTimer =
+    options.clearTimeout ??
+    ((h: number) => {
+      if (typeof window !== 'undefined') window.clearTimeout(h);
+      else clearTimeout(h);
+    });
+  const nowFn =
+    options.now ??
+    (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
+  const isHidden = options.isHidden ?? (() => false);
+
+  let disposed = false;
+  let dirty = false;
+  let rafId = 0;
+  let timerId: number | null = null;
+  let lastRenderAt = -Infinity;
+  let minIntervalMs =
+    typeof options.minIntervalMs === 'number' && Number.isFinite(options.minIntervalMs) && options.minIntervalMs > 0
+      ? options.minIntervalMs
+      : 0;
+  let watchedVideos: Array<{ target: VideoFrameCallbackTarget; handle: number }> = [];
+
+  const cancelRvfc = () => {
+    if (watchedVideos.length === 0) return;
+    for (const entry of watchedVideos) {
+      entry.target.cancelVideoFrameCallback?.(entry.handle);
+    }
+    watchedVideos = [];
+  };
+
+  const cancelFrame = () => {
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+    if (rafId !== 0) {
+      cancelRaf(rafId);
+      rafId = 0;
+    }
+  };
+
+  const flush = () => {
+    rafId = 0;
+    if (disposed || isHidden()) return;
+    if (!dirty) return;
+    dirty = false;
+    lastRenderAt = nowFn();
+    options.onRender();
+  };
+
+  const scheduleRaf = () => {
+    if (disposed || isHidden()) return;
+    if (rafId !== 0 || timerId !== null) return;
+
+    if (minIntervalMs > 0 && Number.isFinite(lastRenderAt)) {
+      const waitMs = minIntervalMs - (nowFn() - lastRenderAt);
+      if (waitMs > 4) {
+        timerId = setTimer(() => {
+          timerId = null;
+          if (disposed || isHidden() || !dirty) return;
+          if (rafId === 0) {
+            rafId = raf(flush);
+          }
+        }, waitMs);
+        return;
+      }
+    }
+
+    rafId = raf(flush);
+  };
+
+  const markDirty = () => {
+    if (disposed || isHidden()) return;
+    dirty = true;
+    scheduleRaf();
+  };
+
+  const attachVideos = (videos: ReadonlyArray<VideoFrameCallbackTarget>) => {
+    cancelRvfc();
+    if (disposed || isHidden() || videos.length === 0) return;
+
+    const supportsAll = videos.every(
+      (v) => typeof v.requestVideoFrameCallback === 'function'
+    );
+    if (!supportsAll) {
+      markDirty();
+      return;
+    }
+
+    const nextEntries: Array<{ target: VideoFrameCallbackTarget; handle: number }> = [];
+    for (const target of videos) {
+      const handle = target.requestVideoFrameCallback!(() => {
+        if (disposed || isHidden()) return;
+        // Coalesce into a single VSync render — never call onRender() directly here!
+        markDirty();
+      });
+      nextEntries.push({ target, handle });
+    }
+    watchedVideos = nextEntries;
+  };
+
+  return {
+    markDirty,
+    setMinIntervalMs: (ms: number) => {
+      minIntervalMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+    },
+    attachVideos,
+    cancel: () => {
+      dirty = false;
+      cancelFrame();
+      cancelRvfc();
+    },
+    isPending: () => rafId !== 0 || timerId !== null,
+    dispose: () => {
+      disposed = true;
+      dirty = false;
+      cancelFrame();
+      cancelRvfc();
+    },
+  };
+}
+
 function serializeEffects(fx?: LayerEffects): string {
   if (!fx) return '';
   return [

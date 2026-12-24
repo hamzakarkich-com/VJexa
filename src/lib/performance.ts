@@ -16,6 +16,7 @@ export interface PerformanceProfile {
   maxOutputCanvasHeight: number;
   smoothingQuality: 'low' | 'medium' | 'high';
   previewFpsCap: number | undefined;
+  outputFpsCap: number;
   maxBlurPx: number;
   disableHeavyCss: boolean;
   imageCacheMaxEntries: number;
@@ -100,7 +101,8 @@ export function resolvePerformanceProfile(
       maxOutputCanvasHeight: 720,
       smoothingQuality: 'low',
       previewFpsCap: 15,
-      maxBlurPx: 8,
+      outputFpsCap: 30,
+      maxBlurPx: 4,
       disableHeavyCss: true,
       imageCacheMaxEntries: 6,
       imageCacheMaxBytes: 32 * 1024 * 1024,
@@ -115,6 +117,7 @@ export function resolvePerformanceProfile(
     maxOutputCanvasHeight: 2160,
     smoothingQuality: 'high',
     previewFpsCap: undefined,
+    outputFpsCap: 60,
     maxBlurPx: 20,
     disableHeavyCss: false,
     imageCacheMaxEntries: 12,

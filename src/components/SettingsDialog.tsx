@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   AvailableUpdateInfo,
+  CompositorBackend,
   EngineCapabilities,
   EngineMetrics,
   FfmpegInstallProgress,
@@ -67,10 +68,24 @@ import { DialogFrame } from './ui/DialogFrame';
 
 type SettingsTabId = 'output' | 'shortcuts' | 'preferences' | 'engine' | 'updates';
 
+function formatCompositorBackend(backend: CompositorBackend): string {
+  switch (backend) {
+    case 'webgl':
+      return 'WebGL GPU';
+    case 'direct-zero-copy':
+      return 'Direct Zero-Copy';
+    case 'd3d11':
+      return 'Direct3D 11';
+    default:
+      return 'Canvas2D (Fallback)';
+  }
+}
+
 interface SettingsDialogProps {
   settings: OutputSettings;
   shortcuts: Record<ShortcutActionName, string>;
   engineMetrics: EngineMetrics;
+  getLiveEngineMetrics?: () => EngineMetrics;
   updateState: {
     status: UpdateStatus;
     statusMessage: string;
@@ -94,6 +109,7 @@ export function SettingsDialog({
   settings,
   shortcuts,
   engineMetrics,
+  getLiveEngineMetrics,
   updateState,
   onSaveSettings,
   onSaveShortcuts,
@@ -119,6 +135,7 @@ export function SettingsDialog({
   const [testMicLabel, setTestMicLabel] = useState<string | null>(null);
   const [testMicError, setTestMicError] = useState<string | null>(null);
   const [testMicNoSignal, setTestMicNoSignal] = useState(false);
+  const [liveMetrics, setLiveMetrics] = useState<EngineMetrics>(engineMetrics);
   const isTauri = isTauriRuntime();
 
   const [testEngine] = useState<AudioReactiveEngine>(() => new AudioReactiveEngine());
@@ -238,9 +255,13 @@ export function SettingsDialog({
 
   // Lightweight 1Hz status poll while viewing the Media Engine tab (does not re-run ffmpeg -version probes)
   useEffect(() => {
-    if (!isTauri || tab !== 'engine') return;
+    if (tab !== 'engine') return;
     let active = true;
     const poll = () => {
+      if (active && getLiveEngineMetrics) {
+        setLiveMetrics(getLiveEngineMetrics());
+      }
+      if (!isTauri) return;
       nativeGetRendererStatus()
         .then((renderer) => {
           if (!active || !renderer) return;
@@ -248,12 +269,13 @@ export function SettingsDialog({
         })
         .catch(() => {});
     };
+    poll();
     const timer = window.setInterval(poll, 1000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [isTauri, tab]);
+  }, [getLiveEngineMetrics, isTauri, tab]);
 
   const handleInstallFfmpeg = async () => {
     setFfmpegError(null);
@@ -1012,8 +1034,13 @@ export function SettingsDialog({
                 badge: capabilities ? formatBinarySourceLabel(capabilities.ffprobeSource) : null,
               },
               {
+                label: 'Active compositor',
+                value: formatCompositorBackend(liveMetrics.compositorBackend),
+                badge: liveMetrics.compositorBackend === 'webgl' ? 'GPU' : null,
+              },
+              {
                 label: 'Active layers',
-                value: `${engineMetrics.activeLayers} (${engineMetrics.playingVideos} video playing, ${engineMetrics.imageLayers} image)`,
+                value: `${liveMetrics.activeLayers} (${liveMetrics.playingVideos} video playing, ${liveMetrics.imageLayers} image)`,
                 badge: null as string | null,
               },
               {
@@ -1205,23 +1232,39 @@ export function SettingsDialog({
             <div className="mb-2 text-[12px] font-medium text-vj-text-secondary">
               Live render diagnostics
             </div>
-            <div className="grid grid-cols-1 gap-2 font-mono text-[11px] tabular-nums text-vj-text-muted sm:grid-cols-3 sm:gap-3">
+            <div className="grid grid-cols-1 gap-2 font-mono text-[11px] tabular-nums text-vj-text-muted sm:grid-cols-2 sm:gap-3">
               <div>
-                Fading: <span className="text-vj-text">{engineMetrics.fadingLayers}</span>
-              </div>
-              <div>
-                Last draw:{' '}
+                Compositor:{' '}
                 <span className="text-vj-primary-text">
-                  {engineMetrics.lastRenderMs.toFixed(2)} ms
+                  {formatCompositorBackend(liveMetrics.compositorBackend)}
                 </span>
               </div>
               <div>
-                Media errors:{' '}
-                <span className={engineMetrics.totalErrors > 0 ? 'text-vj-danger-text' : 'text-vj-text'}>
-                  {engineMetrics.totalErrors}
+                Visible / Culled:{' '}
+                <span className="text-vj-text">
+                  {liveMetrics.visibleLayers} visible, {liveMetrics.culledLayers} culled
+                </span>
+              </div>
+              <div>
+                Composite draw:{' '}
+                <span className="text-vj-primary-text">
+                  {liveMetrics.lastRenderMs.toFixed(2)} ms
+                </span>
+              </div>
+              <div>
+                Fading: <span className="text-vj-text">{liveMetrics.fadingLayers}</span>
+                {' · '}
+                Errors:{' '}
+                <span className={liveMetrics.totalErrors > 0 ? 'text-vj-danger-text' : 'text-vj-text'}>
+                  {liveMetrics.totalErrors}
                 </span>
               </div>
             </div>
+            {liveMetrics.decoderWarning && (
+              <div className="mt-2.5 rounded-md border border-vj-secondary-border bg-vj-secondary-soft px-2.5 py-2 text-[11px] leading-relaxed text-vj-secondary-text">
+                {liveMetrics.decoderWarning}
+              </div>
+            )}
           </div>
 
           <div className="rounded-lg border border-vj-secondary-border bg-vj-secondary-soft p-3.5 text-[12px] leading-relaxed text-vj-secondary-pale">

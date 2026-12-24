@@ -55,6 +55,7 @@ import type {
   LayerState,
   MediaAsset,
   MonitorInfo,
+  OutputMetricsPayload,
   OutputSettings,
   ProjectData,
   ProjectTemplate,
@@ -396,6 +397,7 @@ function VJexaStudio() {
   const outputOpenRef = useRef(false);
   const nativeOutputActiveRef = useRef(false);
   const d3d11OutputActiveRef = useRef(false);
+  const outputMetricsRef = useRef<OutputMetricsPayload | null>(null);
   const d3d11ImageFallbackRef = useRef(false);
   const settingsRef = useRef<OutputSettings>(initialSettings);
   settingsRef.current = settings;
@@ -769,7 +771,10 @@ function VJexaStudio() {
     const unsubSync = subscribeSceneSync((msg) => {
       if (msg.type === 'REQUEST_SNAPSHOT') {
         engine.pushSyncSnapshot(true);
+      } else if (msg.type === 'OUTPUT_METRICS' && msg.outputMetrics) {
+        outputMetricsRef.current = msg.outputMetrics;
       } else if (msg.type === 'OUTPUT_CLOSED') {
+        outputMetricsRef.current = null;
         const wasD3d11 = d3d11OutputActiveRef.current;
         outputControllerRef.current.clearPending();
         d3d11IpcQueueRef.current.invalidate();
@@ -4914,6 +4919,23 @@ function VJexaStudio() {
           settings={settings}
           shortcuts={shortcuts}
           engineMetrics={engine.getMetrics()}
+          getLiveEngineMetrics={() => {
+            const base = engine.getMetrics();
+            if (d3d11OutputActiveRef.current) {
+              return { ...base, compositorBackend: 'd3d11' as const };
+            }
+            const out = outputOpenRef.current ? outputMetricsRef.current : null;
+            if (out) {
+              return {
+                ...base,
+                compositorBackend: out.compositorBackend,
+                visibleLayers: out.visibleLayers,
+                culledLayers: out.culledLayers,
+                lastRenderMs: out.lastRenderMs,
+              };
+            }
+            return base;
+          }}
           initialTab={settingsInitialTab}
           updateState={{
             status: updateStatus,
