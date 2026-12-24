@@ -209,6 +209,10 @@ export interface OutputSettings {
   computeMode?: ComputeMode;
   ecoPreviewWhileOutputOpen?: boolean;
   permissions?: MediaPermissions;
+  audioInputDeviceId?: string;
+  /** 0.2..3.0 (default 1.0) */
+  audioInputSensitivity?: number;
+  askAudioDeviceOnStart?: boolean;
 }
 
 export interface MonitorInfo {

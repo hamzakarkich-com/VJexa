@@ -148,6 +148,9 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   computeMode: 'auto',
   ecoPreviewWhileOutputOpen: true,
   permissions: { ...DEFAULT_PERMISSIONS },
+  audioInputDeviceId: 'default',
+  audioInputSensitivity: 1.0,
+  askAudioDeviceOnStart: true,
 };
 
 const PREFS_KEY = 'vjexa_preferences_v2';
@@ -782,6 +785,14 @@ export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): 
     ecoPreviewWhileOutputOpen:
       typeof s.ecoPreviewWhileOutputOpen === 'boolean' ? s.ecoPreviewWhileOutputOpen : true,
     permissions: normalizePermissions(s.permissions),
+    audioInputDeviceId:
+      typeof s.audioInputDeviceId === 'string' && s.audioInputDeviceId.trim()
+        ? s.audioInputDeviceId.trim()
+        : 'default',
+    audioInputSensitivity:
+      Math.round(clamp(safeFiniteNumber(s.audioInputSensitivity, 1.0), 0.2, 3.0) * 100) / 100,
+    askAudioDeviceOnStart:
+      typeof s.askAudioDeviceOnStart === 'boolean' ? s.askAudioDeviceOnStart : true,
   };
 }
 

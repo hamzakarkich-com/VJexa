@@ -5,9 +5,12 @@ import {
   Download,
   Keyboard,
   Loader2,
+  Mic,
   Monitor,
   RefreshCw,
   SlidersHorizontal,
+  Square,
+  Volume2,
   X,
 } from 'lucide-react';
 import type {
@@ -45,6 +48,18 @@ import {
   nativeInstallFfmpegRuntime,
   subscribeFfmpegInstallProgress,
 } from '../lib/tauriBridge';
+import {
+  AudioReactiveEngine,
+  DEFAULT_AUDIO_INPUT_DEVICE_ID,
+  MAX_AUDIO_INPUT_SENSITIVITY,
+  MIN_AUDIO_INPUT_SENSITIVITY,
+  describeAudioInputError,
+  getAudioInputKindTag,
+  listAudioInputDevices,
+  normalizeAudioSensitivity,
+  subscribeAudioDeviceChange,
+  type AudioInputDevice,
+} from '../lib/audioReactive';
 import { UpdateCenterTab } from './UpdateCenter';
 import { DialogFrame } from './ui/DialogFrame';
 
@@ -95,7 +110,105 @@ export function SettingsDialog({
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [ffmpegProgress, setFfmpegProgress] = useState<FfmpegInstallProgress | null>(null);
   const [ffmpegError, setFfmpegError] = useState<string | null>(null);
+  const [audioDevices, setAudioDevices] = useState<AudioInputDevice[]>([]);
+  const [refreshingAudioDevices, setRefreshingAudioDevices] = useState(false);
+  const [testingMic, setTestingMic] = useState(false);
+  const [testMicLevel, setTestMicLevel] = useState(0);
+  const [testMicLabel, setTestMicLabel] = useState<string | null>(null);
+  const [testMicError, setTestMicError] = useState<string | null>(null);
+  const [testMicNoSignal, setTestMicNoSignal] = useState(false);
   const isTauri = isTauriRuntime();
+
+  const [testEngine] = useState<AudioReactiveEngine>(() => new AudioReactiveEngine());
+
+  const refreshAudioDevices = useCallback(async () => {
+    setRefreshingAudioDevices(true);
+    try {
+      const list = await listAudioInputDevices();
+      setAudioDevices(list);
+    } catch {
+      // ignore enumeration error before permission
+    } finally {
+      setRefreshingAudioDevices(false);
+    }
+  }, []);
+
+  const stopMicTest = useCallback(() => {
+    testEngine.stop();
+    setTestingMic(false);
+    setTestMicLevel(0);
+    setTestMicLabel(null);
+    setTestMicNoSignal(false);
+  }, [testEngine]);
+
+  const startMicTest = useCallback(
+    async (deviceId: string, sensitivity: number) => {
+      setTestMicError(null);
+      setTestMicNoSignal(false);
+      try {
+        const res = await testEngine.start({ deviceId, sensitivity });
+        setTestingMic(true);
+        setTestMicLabel(res.label);
+        if (res.usedFallback && deviceId !== DEFAULT_AUDIO_INPUT_DEVICE_ID) {
+          setTestMicError(
+            `Saved device unavailable — testing "${res.label}" instead.`
+          );
+        }
+        void refreshAudioDevices();
+      } catch (err) {
+        stopMicTest();
+        setTestMicError(describeAudioInputError(err));
+      }
+    },
+    [refreshAudioDevices, stopMicTest, testEngine]
+  );
+
+  useEffect(() => {
+    void refreshAudioDevices();
+    const unsubDevices = subscribeAudioDeviceChange(() => {
+      void refreshAudioDevices();
+    });
+    return () => {
+      unsubDevices();
+      testEngine.stop();
+    };
+  }, [refreshAudioDevices, testEngine]);
+
+  useEffect(() => {
+    testEngine.setSensitivity(
+      normalizeAudioSensitivity(draftSettings.audioInputSensitivity)
+    );
+  }, [draftSettings.audioInputSensitivity, testEngine]);
+
+  useEffect(() => {
+    if (tab !== 'preferences' && testingMic) {
+      stopMicTest();
+    }
+  }, [stopMicTest, tab, testingMic]);
+
+  useEffect(() => {
+    if (!testingMic) return;
+    let raf = 0;
+    let active = true;
+    let lastSignalAt = Date.now();
+    const tick = () => {
+      if (!active || !testEngine.isRunning()) return;
+      const lvl = testEngine.getRawLevel();
+      setTestMicLevel(lvl);
+      if (lvl > 0.025) {
+        lastSignalAt = Date.now();
+        setTestMicNoSignal(false);
+      } else if (Date.now() - lastSignalAt > 2800) {
+        setTestMicNoSignal(true);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      active = false;
+      cancelAnimationFrame(raf);
+    };
+  }, [testEngine, testingMic]);
 
   const refreshCapabilities = useCallback(async () => {
     setRefreshingCaps(true);
@@ -171,6 +284,7 @@ export function SettingsDialog({
     }
     const width = Math.max(320, Math.min(7680, Math.round(draftSettings.width)));
     const height = Math.max(180, Math.min(4320, Math.round(draftSettings.height)));
+    stopMicTest();
     onSaveSettings({ ...draftSettings, width, height });
     onSaveShortcuts(draftShortcuts);
     onClose();
@@ -559,6 +673,190 @@ export function SettingsDialog({
                 </div>
               </div>
             </label>
+
+            <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <Mic className="mt-0.5 h-4 w-4 shrink-0 text-vj-primary" />
+                  <div>
+                    <div className="text-[12px] font-medium text-vj-text">
+                      Audio Input (Live Mic &amp; Visuals)
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-vj-text-muted">
+                      Pick an external mic / mixer Line-In or PC internal sound (Stereo Mix / Virtual Cable).
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refreshAudioDevices()}
+                  disabled={refreshingAudioDevices}
+                  className="vj-btn vj-btn-secondary h-7 px-2.5 text-[11px]"
+                >
+                  <RefreshCw className={`h-3 w-3 ${refreshingAudioDevices ? 'animate-spin' : ''}`} />
+                  Refresh Devices
+                </button>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="settings-audio-device"
+                  className="mb-1 block text-[11px] font-medium text-vj-text-secondary"
+                >
+                  Input device
+                </label>
+                <select
+                  id="settings-audio-device"
+                  value={draftSettings.audioInputDeviceId ?? DEFAULT_AUDIO_INPUT_DEVICE_ID}
+                  onChange={(e) => {
+                    const nextId = e.target.value || DEFAULT_AUDIO_INPUT_DEVICE_ID;
+                    setDraftSettings((s) => ({ ...s, audioInputDeviceId: nextId }));
+                    if (testingMic) {
+                      void startMicTest(
+                        nextId,
+                        normalizeAudioSensitivity(draftSettings.audioInputSensitivity)
+                      );
+                    }
+                  }}
+                  className="vj-select vj-select-lg"
+                >
+                  <option value={DEFAULT_AUDIO_INPUT_DEVICE_ID}>System Default</option>
+                  {(draftSettings.audioInputDeviceId ?? DEFAULT_AUDIO_INPUT_DEVICE_ID) !==
+                    DEFAULT_AUDIO_INPUT_DEVICE_ID &&
+                    !audioDevices.some(
+                      (d) =>
+                        d.deviceId !== DEFAULT_AUDIO_INPUT_DEVICE_ID &&
+                        d.deviceId === draftSettings.audioInputDeviceId
+                    ) && (
+                      <option value={draftSettings.audioInputDeviceId}>
+                        Saved device (not currently detected)
+                      </option>
+                    )}
+                  {audioDevices
+                    .filter((d) => d.deviceId !== DEFAULT_AUDIO_INPUT_DEVICE_ID)
+                    .map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label} — {getAudioInputKindTag(d.kindHint)}
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div className="space-y-2 rounded-md border border-vj-border bg-vj-surface-dim p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-vj-text-secondary">
+                    <Volume2 className="h-3.5 w-3.5 text-vj-primary" />
+                    <span>Live input level</span>
+                    {testingMic && testMicLabel && (
+                      <span className="truncate font-mono text-[10px] text-vj-text-muted">
+                        ({testMicLabel})
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (testingMic) {
+                        stopMicTest();
+                      } else {
+                        void startMicTest(
+                          draftSettings.audioInputDeviceId ?? DEFAULT_AUDIO_INPUT_DEVICE_ID,
+                          normalizeAudioSensitivity(draftSettings.audioInputSensitivity)
+                        );
+                      }
+                    }}
+                    className={`vj-btn h-7 px-2.5 text-[11px] ${
+                      testingMic ? 'vj-btn-secondary' : 'vj-btn-primary'
+                    }`}
+                  >
+                    {testingMic ? (
+                      <>
+                        <Square className="h-3 w-3" />
+                        Stop Test
+                      </>
+                    ) : (
+                      <>
+                        <Mic className="h-3 w-3" />
+                        Test Mic
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="h-2 w-full overflow-hidden rounded-full bg-vj-canvas">
+                  <div
+                    className={`h-full transition-[width] duration-75 ${
+                      testMicLevel > 0.85
+                        ? 'bg-vj-danger'
+                        : testMicLevel > 0.6
+                          ? 'bg-vj-secondary'
+                          : 'bg-vj-primary'
+                    }`}
+                    style={{ width: `${Math.round(testMicLevel * 100)}%` }}
+                  />
+                </div>
+
+                {testingMic && testMicNoSignal && !testMicError && (
+                  <p className="text-[11px] leading-relaxed text-vj-secondary-text">
+                    No signal detected yet. Check Windows Settings → Privacy &amp; security →
+                    Microphone, and confirm Stereo Mix is not overriding your mic.
+                  </p>
+                )}
+
+                {testMicError && (
+                  <div
+                    role="alert"
+                    className="rounded-md border border-vj-danger-border bg-vj-danger-soft px-2.5 py-2 text-[11px] leading-relaxed text-vj-danger-text"
+                  >
+                    {testMicError}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                  <label
+                    htmlFor="settings-audio-sensitivity"
+                    className="font-medium text-vj-text-secondary"
+                  >
+                    Input sensitivity
+                  </label>
+                  <span className="font-mono font-semibold tabular-nums text-vj-primary-text">
+                    {normalizeAudioSensitivity(draftSettings.audioInputSensitivity).toFixed(1)}x
+                  </span>
+                </div>
+                <input
+                  id="settings-audio-sensitivity"
+                  type="range"
+                  min={MIN_AUDIO_INPUT_SENSITIVITY}
+                  max={MAX_AUDIO_INPUT_SENSITIVITY}
+                  step={0.1}
+                  value={normalizeAudioSensitivity(draftSettings.audioInputSensitivity)}
+                  onChange={(e) =>
+                    setDraftSettings((s) => ({
+                      ...s,
+                      audioInputSensitivity: normalizeAudioSensitivity(Number(e.target.value)),
+                    }))
+                  }
+                  className="vj-slider"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 text-[12px] text-vj-text cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={draftSettings.askAudioDeviceOnStart !== false}
+                  onChange={(e) =>
+                    setDraftSettings((s) => ({
+                      ...s,
+                      askAudioDeviceOnStart: e.target.checked,
+                    }))
+                  }
+                  className="vj-check mt-0.5 shrink-0"
+                />
+                <span>Ask which audio input when starting Live Mic</span>
+              </label>
+            </div>
 
             <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5 space-y-3">
               <div className="flex items-center justify-between gap-2">

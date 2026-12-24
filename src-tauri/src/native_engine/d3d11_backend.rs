@@ -570,15 +570,12 @@ mod win_impl {
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
-            let mut is_hardware = !mode.prefer_warp();
-
             let flags_video = D3D11_CREATE_DEVICE_FLAG(
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
             );
-            let mut hr = if mode.prefer_warp() {
-                HRESULT(-1)
-            } else {
-                unsafe {
+            let mut hw_created = false;
+            if !mode.prefer_warp() {
+                let hw_video_res = unsafe {
                     D3D11CreateDevice(
                         None,
                         D3D_DRIVER_TYPE_HARDWARE,
@@ -590,27 +587,30 @@ mod win_impl {
                         None,
                         Some(&mut context_opt),
                     )
-                }
-            };
-            if !mode.prefer_warp() && hr.is_err() {
-                device_opt = None;
-                context_opt = None;
-                hr = unsafe {
-                    D3D11CreateDevice(
-                        None,
-                        D3D_DRIVER_TYPE_HARDWARE,
-                        None,
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        Some(&levels),
-                        D3D11_SDK_VERSION,
-                        Some(&mut device_opt),
-                        None,
-                        Some(&mut context_opt),
-                    )
                 };
+                if hw_video_res.is_ok() {
+                    hw_created = true;
+                } else {
+                    device_opt = None;
+                    context_opt = None;
+                    let hw_bgra_res = unsafe {
+                        D3D11CreateDevice(
+                            None,
+                            D3D_DRIVER_TYPE_HARDWARE,
+                            None,
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            Some(&levels),
+                            D3D11_SDK_VERSION,
+                            Some(&mut device_opt),
+                            None,
+                            Some(&mut context_opt),
+                        )
+                    };
+                    hw_created = hw_bgra_res.is_ok();
+                }
             }
-            if hr.is_err() {
-                is_hardware = false;
+            let is_hardware = hw_created;
+            if !hw_created {
                 device_opt = None;
                 context_opt = None;
                 unsafe {

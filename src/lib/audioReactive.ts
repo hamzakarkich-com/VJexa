@@ -147,6 +147,194 @@ function resolveAudioContextCtor(): typeof AudioContext | null {
   );
 }
 
+export type AudioInputKindHint = 'external' | 'pc-internal' | 'virtual' | 'default';
+
+export interface AudioInputDevice {
+  deviceId: string;
+  label: string;
+  kindHint: AudioInputKindHint;
+}
+
+export interface AudioInputStartOptions {
+  deviceId?: string;
+  sensitivity?: number;
+}
+
+export interface AudioInputStartResult {
+  deviceId: string;
+  label: string;
+  usedFallback: boolean;
+}
+
+export const DEFAULT_AUDIO_INPUT_DEVICE_ID = 'default';
+export const DEFAULT_AUDIO_INPUT_SENSITIVITY = 1.0;
+export const MIN_AUDIO_INPUT_SENSITIVITY = 0.2;
+export const MAX_AUDIO_INPUT_SENSITIVITY = 3.0;
+
+const PC_INTERNAL_LABEL_RE =
+  /stereo\s*mix|what\s*u\s*hear|wave\s*out|loopback|system\s*audio|mix\s*\(realtek/i;
+const VIRTUAL_LABEL_RE =
+  /vb-?cable|cable\s*output|voicemeeter|virtual\s*audio|virtual\s*cable|virtual\s*mic|blackhole|soundflower/i;
+const DEFAULT_LABEL_RE = /^default\b|^system\s+default$/i;
+
+/**
+ * Classifies an audio input device label to help users distinguish external mics /
+ * mixers from Windows Stereo Mix (PC internal audio) or virtual cables.
+ */
+export function classifyAudioInputLabel(label: string): AudioInputKindHint {
+  const trimmed = label.trim();
+  if (!trimmed) return 'default';
+  if (PC_INTERNAL_LABEL_RE.test(trimmed)) return 'pc-internal';
+  if (VIRTUAL_LABEL_RE.test(trimmed)) return 'virtual';
+  if (DEFAULT_LABEL_RE.test(trimmed)) return 'default';
+  return 'external';
+}
+
+export function getAudioInputKindTag(kindHint: AudioInputKindHint): string {
+  switch (kindHint) {
+    case 'pc-internal':
+      return 'PC Sound';
+    case 'virtual':
+      return 'Virtual';
+    case 'default':
+      return 'System Default';
+    default:
+      return 'Mic / External';
+  }
+}
+
+export function normalizeAudioSensitivity(value?: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_AUDIO_INPUT_SENSITIVITY;
+  }
+  return (
+    Math.round(
+      clamp(value, MIN_AUDIO_INPUT_SENSITIVITY, MAX_AUDIO_INPUT_SENSITIVITY) * 100
+    ) / 100
+  );
+}
+
+/**
+ * Builds an ordered list of getUserMedia constraint candidates.
+ * Always disables voice processing so music bass and dynamics stay intact.
+ * When a specific deviceId is given, falls back exact -> ideal -> default.
+ */
+export function buildAudioInputConstraintsList(
+  deviceId?: string
+): MediaStreamConstraints[] {
+  const baseAudio: MediaTrackConstraints = {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  };
+  const cleanId =
+    typeof deviceId === 'string' && deviceId.trim()
+      ? deviceId.trim()
+      : DEFAULT_AUDIO_INPUT_DEVICE_ID;
+  if (cleanId === DEFAULT_AUDIO_INPUT_DEVICE_ID) {
+    return [{ audio: { ...baseAudio }, video: false }];
+  }
+  return [
+    { audio: { ...baseAudio, deviceId: { exact: cleanId } }, video: false },
+    { audio: { ...baseAudio, deviceId: { ideal: cleanId } }, video: false },
+    { audio: { ...baseAudio }, video: false },
+  ];
+}
+
+function isDeviceFallbackError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return (
+    name === 'OverconstrainedError' ||
+    name === 'NotFoundError' ||
+    name === 'DevicesNotFoundError' ||
+    name === 'ConstraintNotSatisfiedError'
+  );
+}
+
+/**
+ * Lists available audio input devices with clean labels and kind hints.
+ */
+export async function listAudioInputDevices(): Promise<AudioInputDevice[]> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+    return [];
+  }
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const audioInputs = devices.filter((d) => d.kind === 'audioinput');
+  let unnamedIndex = 0;
+  return audioInputs.map((d) => {
+    const rawLabel = (d.label || '').trim();
+    const isDefault = d.deviceId === DEFAULT_AUDIO_INPUT_DEVICE_ID;
+    let label = rawLabel;
+    if (!label) {
+      if (isDefault) {
+        label = 'System Default';
+      } else {
+        unnamedIndex += 1;
+        label = `Microphone ${unnamedIndex}`;
+      }
+    }
+    const kindHint: AudioInputKindHint = isDefault
+      ? 'default'
+      : rawLabel
+        ? classifyAudioInputLabel(rawLabel)
+        : 'external';
+    return {
+      deviceId: d.deviceId,
+      label,
+      kindHint,
+    };
+  });
+}
+
+/**
+ * Subscribes safely to browser/WebView2 audio device plug/unplug events.
+ */
+export function subscribeAudioDeviceChange(listener: () => void): () => void {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.mediaDevices ||
+    typeof navigator.mediaDevices.addEventListener !== 'function'
+  ) {
+    return () => {};
+  }
+  const md = navigator.mediaDevices;
+  md.addEventListener('devicechange', listener);
+  return () => {
+    if (typeof md.removeEventListener === 'function') {
+      md.removeEventListener('devicechange', listener);
+    }
+  };
+}
+
+/**
+ * Converts getUserMedia / Web Audio errors into actionable Windows troubleshooting text.
+ */
+export function describeAudioInputError(err: unknown): string {
+  const name =
+    err && typeof err === 'object' && typeof (err as { name?: unknown }).name === 'string'
+      ? (err as { name: string }).name
+      : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Microphone permission denied. Check Windows Settings → Privacy & security → Microphone, allow desktop apps, and confirm Stereo Mix is not overriding your mic.';
+  }
+  if (
+    name === 'NotFoundError' ||
+    name === 'DevicesNotFoundError' ||
+    name === 'OverconstrainedError'
+  ) {
+    return 'Selected audio input device was not found or was unplugged. Pick another device, click Refresh Devices, and check Windows Settings → Privacy & security → Microphone.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Audio input is busy or unavailable (used exclusively by another app). Close conflicting apps or choose a different device.';
+  }
+  return msg
+    ? `${msg} (Check Windows Settings → Privacy & security → Microphone and verify Stereo Mix is not overriding your mic.)`
+    : 'Unable to open audio input. Check Windows Settings → Privacy & security → Microphone.';
+}
+
 /**
  * Live Microphone / Line-In Web Audio API analyser.
  * Strictly connects `source -> analyser` ONLY (never `ctx.destination`).
@@ -163,9 +351,17 @@ export class AudioReactiveEngine {
     new ArrayBuffer(VISUALIZER_FFT_SIZE)
   );
   private smoothed = 0;
+  private rawLevel = 0;
+  private sensitivity = DEFAULT_AUDIO_INPUT_SENSITIVITY;
+  private activeDeviceId: string | null = null;
+  private activeDeviceLabel: string | null = null;
+  private usedFallbackDevice = false;
   private running = false;
   private startToken = 0;
   private trackEndedCleanups: Array<() => void> = [];
+  private deviceChangeCleanup: (() => void) | null = null;
+  private onDeviceChangeCallback: (() => void) | null = null;
+  private onTrackEndedCallback: (() => void) | null = null;
 
   constructor() {
     this.waveData.fill(128);
@@ -175,29 +371,100 @@ export class AudioReactiveEngine {
     return this.running;
   }
 
+  public setSensitivity(value: number): void {
+    this.sensitivity = normalizeAudioSensitivity(value);
+  }
+
+  public getSensitivity(): number {
+    return this.sensitivity;
+  }
+
+  public getActiveDeviceId(): string | null {
+    return this.activeDeviceId;
+  }
+
+  public getActiveDeviceLabel(): string | null {
+    return this.activeDeviceLabel;
+  }
+
+  public didFallbackToDefault(): boolean {
+    return this.usedFallbackDevice;
+  }
+
+  public setOnDeviceChange(cb: (() => void) | null): void {
+    this.onDeviceChangeCallback = cb;
+  }
+
+  public setOnTrackEnded(cb: (() => void) | null): void {
+    this.onTrackEndedCallback = cb;
+  }
+
   public setSmoothing(smoothing: number): void {
     if (this.analyser) {
       this.analyser.smoothingTimeConstant = clamp(smoothing, 0.1, 0.95);
     }
   }
 
-  public async start(): Promise<void> {
-    if (this.running) return;
+  public async start(
+    options?: AudioInputStartOptions
+  ): Promise<AudioInputStartResult> {
+    if (typeof options?.sensitivity === 'number') {
+      this.setSensitivity(options.sensitivity);
+    }
+    const requestedDeviceId =
+      typeof options?.deviceId === 'string' && options.deviceId.trim()
+        ? options.deviceId.trim()
+        : DEFAULT_AUDIO_INPUT_DEVICE_ID;
+
+    if (this.running) {
+      const sameDevice =
+        options?.deviceId === undefined ||
+        this.activeDeviceId === requestedDeviceId ||
+        (requestedDeviceId === DEFAULT_AUDIO_INPUT_DEVICE_ID &&
+          this.activeDeviceId === DEFAULT_AUDIO_INPUT_DEVICE_ID);
+      if (sameDevice) {
+        return {
+          deviceId: this.activeDeviceId ?? DEFAULT_AUDIO_INPUT_DEVICE_ID,
+          label: this.activeDeviceLabel ?? 'System Default',
+          usedFallback: this.usedFallbackDevice,
+        };
+      }
+      this.stop();
+    }
+
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       throw new Error('Microphone / audio input is not supported in this browser.');
     }
+
     const token = ++this.startToken;
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-      video: false,
-    });
+    const constraintsCandidates = buildAudioInputConstraintsList(requestedDeviceId);
+    let stream: MediaStream | null = null;
+    let usedFallback = false;
+    let lastError: unknown = null;
+
+    for (let i = 0; i < constraintsCandidates.length; i += 1) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraintsCandidates[i]);
+        usedFallback =
+          requestedDeviceId !== DEFAULT_AUDIO_INPUT_DEVICE_ID && i > 0;
+        break;
+      } catch (err) {
+        lastError = err;
+        const canRetry =
+          i < constraintsCandidates.length - 1 && isDeviceFallbackError(err);
+        if (!canRetry) {
+          throw err;
+        }
+      }
+    }
+
+    if (!stream) {
+      throw lastError ?? new Error('Unable to access audio input device.');
+    }
+
     if (token !== this.startToken) {
       stream.getTracks().forEach((t) => t.stop());
-      return;
+      return { deviceId: '', label: '', usedFallback: false };
     }
 
     const AudioCtx = resolveAudioContextCtor();
@@ -216,7 +483,7 @@ export class AudioReactiveEngine {
       if (token !== this.startToken) {
         stream.getTracks().forEach((t) => t.stop());
         void ctx.close().catch(() => {});
-        return;
+        return { deviceId: '', label: '', usedFallback: false };
       }
       const analyser = ctx.createAnalyser();
       analyser.fftSize = VISUALIZER_FFT_SIZE;
@@ -226,21 +493,45 @@ export class AudioReactiveEngine {
       // to prevent speaker feedback / screeching.
       source.connect(analyser);
 
-      this.stream = stream;
-      this.ctx = ctx;
-      this.analyser = analyser;
-      this.source = source;
       const tracks =
         typeof stream.getAudioTracks === 'function'
           ? stream.getAudioTracks()
           : typeof stream.getTracks === 'function'
             ? stream.getTracks()
             : [];
+      const primaryTrack = tracks[0];
+      const trackSettings =
+        primaryTrack && typeof primaryTrack.getSettings === 'function'
+          ? primaryTrack.getSettings()
+          : undefined;
+      const resolvedDeviceId =
+        typeof trackSettings?.deviceId === 'string' && trackSettings.deviceId
+          ? trackSettings.deviceId
+          : usedFallback
+            ? DEFAULT_AUDIO_INPUT_DEVICE_ID
+            : requestedDeviceId;
+      const resolvedLabel =
+        primaryTrack && typeof primaryTrack.label === 'string' && primaryTrack.label.trim()
+          ? primaryTrack.label.trim()
+          : usedFallback || requestedDeviceId === DEFAULT_AUDIO_INPUT_DEVICE_ID
+            ? 'System Default'
+            : 'Audio Input';
+
+      this.stream = stream;
+      this.ctx = ctx;
+      this.analyser = analyser;
+      this.source = source;
+      this.activeDeviceId = resolvedDeviceId;
+      this.activeDeviceLabel = resolvedLabel;
+      this.usedFallbackDevice = usedFallback;
+
       this.trackEndedCleanups = tracks.flatMap((track) => {
         if (typeof track.addEventListener !== 'function') return [];
         const onEnded = () => {
           if (token === this.startToken && this.stream === stream) {
+            const notify = this.onTrackEndedCallback;
             this.stop();
+            notify?.();
           }
         };
         track.addEventListener('ended', onEnded, { once: true });
@@ -252,6 +543,12 @@ export class AudioReactiveEngine {
           },
         ];
       });
+
+      this.deviceChangeCleanup?.();
+      this.deviceChangeCleanup = subscribeAudioDeviceChange(() => {
+        this.onDeviceChangeCallback?.();
+      });
+
       if (this.freqData.length !== analyser.frequencyBinCount) {
         this.freqData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
       }
@@ -260,6 +557,12 @@ export class AudioReactiveEngine {
       }
       this.waveData.fill(128);
       this.running = true;
+
+      return {
+        deviceId: resolvedDeviceId,
+        label: resolvedLabel,
+        usedFallback,
+      };
     } catch (err) {
       if (source) {
         try {
@@ -294,14 +597,52 @@ export class AudioReactiveEngine {
     return this.waveData;
   }
 
+  /**
+   * Returns instantaneous normalized input level (0..1) suitable for a live level meter.
+   */
+  public getRawLevel(): number {
+    if (!this.running || !this.analyser) {
+      this.rawLevel = 0;
+      return 0;
+    }
+    this.analyser.getByteTimeDomainData(this.waveData);
+    const len = this.waveData.length;
+    if (len === 0) {
+      this.rawLevel = 0;
+      return 0;
+    }
+    let sumSq = 0;
+    for (let i = 0; i < len; i += 1) {
+      const norm = (this.waveData[i] - 128) / 128;
+      sumSq += norm * norm;
+    }
+    const rms = Math.sqrt(sumSq / len);
+    this.rawLevel = clamp(rms * 3.0 * this.sensitivity, 0, 1);
+    return this.rawLevel;
+  }
+
   public sampleBands(): AudioBands {
-    return computeFrequencyBands(this.getSpectrumData());
+    const bands = computeFrequencyBands(this.getSpectrumData());
+    if (this.sensitivity === 1) return bands;
+    return {
+      bass: clamp(bands.bass * this.sensitivity, 0, 1),
+      mid: clamp(bands.mid * this.sensitivity, 0, 1),
+      high: clamp(bands.high * this.sensitivity, 0, 1),
+    };
   }
 
   public sampleSpectrum(): AudioAnalysisSample {
     const bins = this.getSpectrumData();
     const waveform = this.getWaveformData();
-    const bands = computeFrequencyBands(bins);
+    const rawBands = computeFrequencyBands(bins);
+    const bands =
+      this.sensitivity === 1
+        ? rawBands
+        : {
+            bass: clamp(rawBands.bass * this.sensitivity, 0, 1),
+            mid: clamp(rawBands.mid * this.sensitivity, 0, 1),
+            high: clamp(rawBands.high * this.sensitivity, 0, 1),
+          };
     const energy = this.updateSmoothedEnergy(bins);
     return {
       energy,
@@ -323,7 +664,7 @@ export class AudioReactiveEngine {
     for (let i = 0; i < bins; i += 1) {
       total += freq[i];
     }
-    const raw = bins > 0 ? total / (bins * 255) : 0;
+    const raw = (bins > 0 ? total / (bins * 255) : 0) * this.sensitivity;
     const shaped = Math.min(1, Math.max(0, (raw - 0.18) / 0.65));
     if (shaped > this.smoothed) {
       this.smoothed = this.smoothed * 0.35 + shaped * 0.65;
@@ -349,8 +690,16 @@ export class AudioReactiveEngine {
     this.startToken += 1;
     this.running = false;
     this.smoothed = 0;
+    this.rawLevel = 0;
+    this.activeDeviceId = null;
+    this.activeDeviceLabel = null;
+    this.usedFallbackDevice = false;
     this.freqData.fill(0);
     this.waveData.fill(128);
+    if (this.deviceChangeCleanup) {
+      this.deviceChangeCleanup();
+      this.deviceChangeCleanup = null;
+    }
     if (this.trackEndedCleanups.length > 0) {
       for (const cleanup of this.trackEndedCleanups) {
         cleanup();

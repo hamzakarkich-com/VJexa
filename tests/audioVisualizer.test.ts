@@ -16,9 +16,13 @@ import {
 import {
   AudioReactiveEngine,
   VISUALIZER_SYNC_BINS,
+  buildAudioInputConstraintsList,
   buildVisualizerSyncFrame,
+  classifyAudioInputLabel,
   computeFrequencyBands,
   downsampleByteArray,
+  getAudioInputKindTag,
+  listAudioInputDevices,
 } from '../src/lib/audioReactive';
 import { drawAudioVisualizer } from '../src/lib/visualizerRenderer';
 import {
@@ -500,5 +504,217 @@ describe('imageOutput helpers with audio visualizer layers', () => {
       ],
     });
     expect(sig1).not.toBe(sig2);
+  });
+});
+
+describe('audio input device selection, fallback, and preferences', () => {
+  it('classifies external mics, Stereo Mix / PC internal, virtual cables, and default labels', () => {
+    expect(classifyAudioInputLabel('Stereo Mix (Realtek(R) Audio)')).toBe('pc-internal');
+    expect(classifyAudioInputLabel('What U Hear')).toBe('pc-internal');
+    expect(classifyAudioInputLabel('Speakers Loopback')).toBe('pc-internal');
+    expect(classifyAudioInputLabel('CABLE Output (VB-Audio Virtual Cable)')).toBe('virtual');
+    expect(classifyAudioInputLabel('VB-Cable Input')).toBe('virtual');
+    expect(classifyAudioInputLabel('Voicemeeter Out B1')).toBe('virtual');
+    expect(classifyAudioInputLabel('Realtek Microphone')).toBe('external');
+    expect(classifyAudioInputLabel('USB Audio Codec')).toBe('external');
+    expect(classifyAudioInputLabel('System Default')).toBe('default');
+    expect(classifyAudioInputLabel('')).toBe('default');
+
+    expect(getAudioInputKindTag('external')).toBe('Mic / External');
+    expect(getAudioInputKindTag('pc-internal')).toBe('PC Sound');
+    expect(getAudioInputKindTag('virtual')).toBe('Virtual');
+    expect(getAudioInputKindTag('default')).toBe('System Default');
+  });
+
+  it('builds exact -> ideal -> default constraints keeping voice processing disabled', () => {
+    const def = buildAudioInputConstraintsList('default');
+    expect(def).toHaveLength(1);
+    expect(def[0].audio).toEqual({
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    });
+    expect(def[0].video).toBe(false);
+
+    const specific = buildAudioInputConstraintsList('usb-mixer-123');
+    expect(specific).toHaveLength(3);
+    expect(specific[0].audio).toEqual({
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      deviceId: { exact: 'usb-mixer-123' },
+    });
+    expect(specific[1].audio).toEqual({
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      deviceId: { ideal: 'usb-mixer-123' },
+    });
+    expect(specific[2].audio).toEqual({
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    });
+  });
+
+  it('enumerates audioinput devices with clean empty-label fallbacks', async () => {
+    vi.stubGlobal('navigator', {
+      mediaDevices: {
+        enumerateDevices: vi.fn(async () => [
+          { kind: 'videoinput', deviceId: 'cam-1', label: 'Webcam' },
+          { kind: 'audioinput', deviceId: 'default', label: '' },
+          { kind: 'audioinput', deviceId: 'mic-1', label: '' },
+          { kind: 'audioinput', deviceId: 'mix-1', label: 'Stereo Mix (Realtek)' },
+          { kind: 'audioinput', deviceId: 'vb-1', label: 'VB-Cable Output' },
+          { kind: 'audioinput', deviceId: 'usb-1', label: 'USB Audio Codec' },
+        ]),
+      },
+    });
+
+    const list = await listAudioInputDevices();
+    expect(list).toEqual([
+      { deviceId: 'default', label: 'System Default', kindHint: 'default' },
+      { deviceId: 'mic-1', label: 'Microphone 1', kindHint: 'external' },
+      { deviceId: 'mix-1', label: 'Stereo Mix (Realtek)', kindHint: 'pc-internal' },
+      { deviceId: 'vb-1', label: 'VB-Cable Output', kindHint: 'virtual' },
+      { deviceId: 'usb-1', label: 'USB Audio Codec', kindHint: 'external' },
+    ]);
+  });
+
+  it('falls back exact -> ideal -> default when saved device is unplugged and never connects to ctx.destination', async () => {
+    const stopTrack = vi.fn();
+    const fakeTrack = {
+      stop: stopTrack,
+      label: 'Realtek Microphone',
+      getSettings: () => ({ deviceId: 'built-in-mic' }),
+    };
+    const fakeStream = {
+      getTracks: () => [fakeTrack],
+      getAudioTracks: () => [fakeTrack],
+    } as unknown as MediaStream;
+
+    const analyserConnect = vi.fn();
+    const sourceConnect = vi.fn();
+    const fakeDestination = { __isDestination: true };
+    const waveFillValue = { val: 128 };
+    const fakeAnalyser = {
+      fftSize: 256,
+      frequencyBinCount: 128,
+      smoothingTimeConstant: 0.72,
+      connect: analyserConnect,
+      disconnect: vi.fn(),
+      getByteFrequencyData: vi.fn((arr: Uint8Array) => arr.fill(80)),
+      getByteTimeDomainData: vi.fn((arr: Uint8Array) => {
+        for (let i = 0; i < arr.length; i += 1) {
+          arr[i] = i % 2 === 0 ? 128 + waveFillValue.val : 128 - waveFillValue.val;
+        }
+      }),
+    };
+    const fakeSource = {
+      connect: sourceConnect,
+      disconnect: vi.fn(),
+    };
+    const fakeClose = vi.fn(async () => {});
+    class FakeAudioContext {
+      state = 'running';
+      destination = fakeDestination;
+      resume = vi.fn(async () => {});
+      close = fakeClose;
+      createAnalyser = vi.fn(() => fakeAnalyser);
+      createMediaStreamSource = vi.fn(() => fakeSource);
+    }
+
+    const addEventListener = vi.fn();
+    const removeEventListener = vi.fn();
+    const getUserMedia = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('missing'), { name: 'OverconstrainedError' }))
+      .mockRejectedValueOnce(Object.assign(new Error('not found'), { name: 'NotFoundError' }))
+      .mockResolvedValueOnce(fakeStream);
+
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia, addEventListener, removeEventListener },
+    });
+    vi.stubGlobal('window', { AudioContext: FakeAudioContext });
+
+    const engine = new AudioReactiveEngine();
+    const res = await engine.start({ deviceId: 'unplugged-usb-mic', sensitivity: 1.5 });
+
+    expect(getUserMedia).toHaveBeenCalledTimes(3);
+    expect(getUserMedia).toHaveBeenNthCalledWith(1, {
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        deviceId: { exact: 'unplugged-usb-mic' },
+      },
+      video: false,
+    });
+    expect(res.usedFallback).toBe(true);
+    expect(res.label).toBe('Realtek Microphone');
+    expect(engine.getActiveDeviceId()).toBe('built-in-mic');
+    expect(engine.getActiveDeviceLabel()).toBe('Realtek Microphone');
+    expect(engine.getSensitivity()).toBe(1.5);
+
+    // CRITICAL: zero speaker feedback / echo
+    expect(sourceConnect).toHaveBeenCalledTimes(1);
+    expect(sourceConnect).toHaveBeenCalledWith(fakeAnalyser);
+    expect(sourceConnect).not.toHaveBeenCalledWith(fakeDestination);
+    expect(analyserConnect).not.toHaveBeenCalled();
+
+    // Live raw level meter responds to amplitude and silence
+    waveFillValue.val = 0;
+    expect(engine.getRawLevel()).toBe(0);
+    waveFillValue.val = 40;
+    expect(engine.getRawLevel()).toBeGreaterThan(0.5);
+
+    // devicechange listener attached and cleanly removed on stop()
+    expect(addEventListener).toHaveBeenCalledWith('devicechange', expect.any(Function));
+    engine.stop();
+    expect(removeEventListener).toHaveBeenCalledWith('devicechange', expect.any(Function));
+    expect(engine.getRawLevel()).toBe(0);
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+    expect(fakeClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry fallback constraints on NotAllowedError permission denial', async () => {
+    const getUserMedia = vi.fn().mockRejectedValueOnce(
+      Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' })
+    );
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+
+    const engine = new AudioReactiveEngine();
+    await expect(engine.start({ deviceId: 'usb-1' })).rejects.toThrow('Permission denied');
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it('sanitizes audioInputDeviceId, audioInputSensitivity, and askAudioDeviceOnStart preferences', () => {
+    const defaults = sanitizeOutputSettings({});
+    expect(defaults.audioInputDeviceId).toBe('default');
+    expect(defaults.audioInputSensitivity).toBe(1.0);
+    expect(defaults.askAudioDeviceOnStart).toBe(true);
+
+    const custom = sanitizeOutputSettings({
+      audioInputDeviceId: '  usb-mixer-42  ',
+      audioInputSensitivity: 2.25,
+      askAudioDeviceOnStart: false,
+    });
+    expect(custom.audioInputDeviceId).toBe('usb-mixer-42');
+    expect(custom.audioInputSensitivity).toBe(2.25);
+    expect(custom.askAudioDeviceOnStart).toBe(false);
+
+    const clamped = sanitizeOutputSettings({
+      audioInputDeviceId: '   ',
+      audioInputSensitivity: 9.9,
+      askAudioDeviceOnStart: 'yes' as unknown as boolean,
+    });
+    expect(clamped.audioInputDeviceId).toBe('default');
+    expect(clamped.audioInputSensitivity).toBe(3.0);
+    expect(clamped.askAudioDeviceOnStart).toBe(true);
+
+    const lowClamped = sanitizeOutputSettings({
+      audioInputSensitivity: 0.01,
+    });
+    expect(lowClamped.audioInputSensitivity).toBe(0.2);
   });
 });

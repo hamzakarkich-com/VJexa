@@ -176,9 +176,16 @@ import {
   type MediaPermissionKind,
 } from './components/PermissionDialog';
 import {
+  AudioInputDialog,
+  type AudioInputDialogSelection,
+} from './components/AudioInputDialog';
+import {
   AudioReactiveEngine,
+  DEFAULT_AUDIO_INPUT_DEVICE_ID,
   TapBpmTracker,
   buildVisualizerSyncFrame,
+  describeAudioInputError,
+  normalizeAudioSensitivity,
 } from './lib/audioReactive';
 import {
   MIDI_TARGETS,
@@ -306,6 +313,10 @@ function VJexaStudio() {
   const [bpm, setBpm] = useState(0);
   const [audioReactOn, setAudioReactOn] = useState(false);
   const [audioEnergy, setAudioEnergy] = useState(0);
+  const [activeAudioLabel, setActiveAudioLabel] = useState<string | null>(null);
+  const [audioInputPrompt, setAudioInputPrompt] = useState<{
+    warningMessage: string | null;
+  } | null>(null);
   const [showEffects, setShowEffects] = useState(false);
   const [textDialogOpen, setTextDialogOpen] = useState(false);
   const [editingTextLayerId, setEditingTextLayerId] = useState<string | null>(null);
@@ -386,6 +397,9 @@ function VJexaStudio() {
   const pendingPermissionRef = useRef<{
     kind: MediaPermissionKind;
     resolve: (allowed: boolean) => void;
+  } | null>(null);
+  const pendingAudioInputRef = useRef<{
+    resolve: (started: boolean) => void;
   } | null>(null);
   const d3d11SyncCacheRef = useRef<D3d11SyncCache>(createD3d11SyncCache());
   const d3d11IpcQueueRef = useRef<D3d11IpcQueue>(new D3d11IpcQueue());
@@ -545,8 +559,15 @@ function VJexaStudio() {
 
   // Audio-reactive live sampling loop (also drives mic-backed visualizer layers)
   useEffect(() => {
+    const audio = audioReactRef.current;
+    audio.setOnTrackEnded(() => {
+      setAudioReactOn(false);
+      setActiveAudioLabel(null);
+      showStatus('Audio input disconnected — select a device to resume Live Mic', 4500);
+    });
     if (!audioReactOn) {
-      audioReactRef.current.stop();
+      audio.stop();
+      setActiveAudioLabel(null);
       engine.setAudioPulse(0);
       engine.setMicVisualizerFrame(null);
       setAudioEnergy(0);
@@ -556,7 +577,7 @@ function VJexaStudio() {
     let active = true;
     const tick = () => {
       if (!active) return;
-      const spectrum = audioReactRef.current.sampleSpectrum();
+      const spectrum = audio.sampleSpectrum();
       setAudioEnergy(spectrum.energy);
       engine.setAudioPulse(spectrum.energy);
       engine.setMicVisualizerFrame(buildVisualizerSyncFrame(spectrum));
@@ -569,30 +590,104 @@ function VJexaStudio() {
       engine.setAudioPulse(0);
       engine.setMicVisualizerFrame(null);
     };
-  }, [audioReactOn, engine]);
+  }, [audioReactOn, engine, showStatus]);
+
+  const openAudioInputPrompt = useCallback((warningMessage: string | null = null): Promise<boolean> => {
+    if (pendingAudioInputRef.current) {
+      pendingAudioInputRef.current.resolve(false);
+      pendingAudioInputRef.current = null;
+    }
+    return new Promise<boolean>((resolve) => {
+      pendingAudioInputRef.current = { resolve };
+      setAudioInputPrompt({ warningMessage });
+    });
+  }, []);
+
+  const handleAudioInputCancel = useCallback(() => {
+    setAudioInputPrompt(null);
+    const pending = pendingAudioInputRef.current;
+    pendingAudioInputRef.current = null;
+    pending?.resolve(false);
+  }, []);
+
+  const handleAudioInputConfirm = useCallback(
+    async (selection: AudioInputDialogSelection) => {
+      const prev = settingsRef.current;
+      const nextSettings: OutputSettings = sanitizeOutputSettings({
+        ...prev,
+        audioInputDeviceId: selection.deviceId || DEFAULT_AUDIO_INPUT_DEVICE_ID,
+        audioInputSensitivity: normalizeAudioSensitivity(selection.sensitivity),
+        askAudioDeviceOnStart: !selection.rememberChoice,
+      });
+      settingsRef.current = nextSettings;
+      setSettings(nextSettings);
+      saveLocalPreferences(nextSettings);
+      void nativeSavePreferences(nextSettings);
+
+      try {
+        const res = await audioReactRef.current.start({
+          deviceId: nextSettings.audioInputDeviceId,
+          sensitivity: nextSettings.audioInputSensitivity,
+        });
+        setAudioInputPrompt(null);
+        setActiveAudioLabel(res.label);
+        setAudioReactOn(true);
+        showStatus(
+          res.usedFallback && nextSettings.audioInputDeviceId !== DEFAULT_AUDIO_INPUT_DEVICE_ID
+            ? `Saved device unavailable — listening on ${res.label}`
+            : `Audio-reactive listening (${res.label})`,
+          3500
+        );
+        const pending = pendingAudioInputRef.current;
+        pendingAudioInputRef.current = null;
+        pending?.resolve(true);
+      } catch (err) {
+        setAudioInputPrompt({ warningMessage: describeAudioInputError(err) });
+      }
+    },
+    [showStatus]
+  );
 
   const startMicAudioReact = useCallback(async (): Promise<boolean> => {
     const allowed = await requestMediaPermission('mic');
     if (!allowed) return false;
+
+    const currentSettings = settingsRef.current;
+    const askOnStart = currentSettings.askAudioDeviceOnStart !== false;
+    const savedDeviceId =
+      currentSettings.audioInputDeviceId || DEFAULT_AUDIO_INPUT_DEVICE_ID;
+    const savedSensitivity = normalizeAudioSensitivity(
+      currentSettings.audioInputSensitivity
+    );
+
+    if (askOnStart) {
+      return openAudioInputPrompt(null);
+    }
+
     try {
-      await audioReactRef.current.start();
+      const res = await audioReactRef.current.start({
+        deviceId: savedDeviceId,
+        sensitivity: savedSensitivity,
+      });
+      if (res.usedFallback && savedDeviceId !== DEFAULT_AUDIO_INPUT_DEVICE_ID) {
+        audioReactRef.current.stop();
+        return openAudioInputPrompt(
+          'Your saved audio input device was not found or was unplugged. Choose another device to continue.'
+        );
+      }
+      setActiveAudioLabel(res.label);
       setAudioReactOn(true);
-      showStatus('Audio-reactive listening (mic / line-in)', 3000);
+      showStatus(`Audio-reactive listening (${res.label})`, 3000);
       return true;
     } catch (err) {
-      showStatus(
-        err instanceof Error
-          ? `Audio input error: ${err.message}`
-          : 'Microphone permission denied. Check Windows Settings → Privacy & security → Microphone.',
-        5500
-      );
-      return false;
+      return openAudioInputPrompt(describeAudioInputError(err));
     }
-  }, [requestMediaPermission, showStatus]);
+  }, [openAudioInputPrompt, requestMediaPermission, showStatus]);
 
   const toggleAudioReact = useCallback(async () => {
     if (audioReactOn) {
       setAudioReactOn(false);
+      setActiveAudioLabel(null);
       showStatus('Audio-reactive disabled', 2000);
       return;
     }
@@ -610,8 +705,13 @@ function VJexaStudio() {
     const audio = audioReactRef.current;
     const midi = midiRef.current;
     return () => {
+      audio.setOnTrackEnded(null);
       audio.stop();
       midi.disconnect();
+      if (pendingAudioInputRef.current) {
+        pendingAudioInputRef.current.resolve(false);
+        pendingAudioInputRef.current = null;
+      }
       if (rawUpdateRef.current) {
         void rawUpdateRef.current.close().catch(() => {});
         rawUpdateRef.current = null;
@@ -2320,12 +2420,36 @@ function VJexaStudio() {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
         }
       }
+      const prevSettings = settingsRef.current;
       if (normalizePermissions(next.permissions).mic === 'deny' && audioReactOn) {
         setAudioReactOn(false);
+        setActiveAudioLabel(null);
+      } else if (audioReactOn) {
+        audioReactRef.current.setSensitivity(
+          normalizeAudioSensitivity(next.audioInputSensitivity)
+        );
+        const prevDev = prevSettings.audioInputDeviceId || DEFAULT_AUDIO_INPUT_DEVICE_ID;
+        const nextDev = next.audioInputDeviceId || DEFAULT_AUDIO_INPUT_DEVICE_ID;
+        if (prevDev !== nextDev) {
+          void audioReactRef.current
+            .start({
+              deviceId: nextDev,
+              sensitivity: normalizeAudioSensitivity(next.audioInputSensitivity),
+            })
+            .then((res) => {
+              setActiveAudioLabel(res.label);
+              showStatus(`Switched audio input to ${res.label}`, 2500);
+            })
+            .catch((err) => {
+              setAudioReactOn(false);
+              setActiveAudioLabel(null);
+              void openAudioInputPrompt(describeAudioInputError(err));
+            });
+        }
       }
       showStatus('Settings saved', 2500);
     },
-    [audioReactOn, engine, showStatus]
+    [audioReactOn, engine, openAudioInputPrompt, showStatus]
   );
 
   const handleSaveShortcuts = useCallback((next: Record<ShortcutActionName, string>) => {
@@ -3864,7 +3988,11 @@ function VJexaStudio() {
                 type="button"
                 aria-pressed={audioReactOn}
                 onClick={() => void toggleAudioReact()}
-                title="Toggle live audio-reactive pulse (mic / line-in)"
+                title={
+                  audioReactOn
+                    ? `Audio-reactive active: ${activeAudioLabel ?? 'Audio Input'} (click to stop)`
+                    : 'Toggle live audio-reactive pulse (mic / line-in / PC sound)'
+                }
                 className={`vj-btn w-full text-[11px] ${
                   audioReactOn
                     ? 'border border-vj-primary bg-vj-primary-soft text-vj-primary-text'
@@ -4724,6 +4852,18 @@ function VJexaStudio() {
           kind={pendingPermission.kind}
           onAccept={(remember) => settlePermissionDialog('accept', remember)}
           onDeny={(remember) => settlePermissionDialog('deny', remember)}
+        />
+      )}
+
+      {/* Quick Audio Input Device Selector Popup */}
+      {audioInputPrompt && (
+        <AudioInputDialog
+          initialDeviceId={settings.audioInputDeviceId || DEFAULT_AUDIO_INPUT_DEVICE_ID}
+          initialSensitivity={normalizeAudioSensitivity(settings.audioInputSensitivity)}
+          initialAskOnStart={settings.askAudioDeviceOnStart !== false}
+          warningMessage={audioInputPrompt.warningMessage}
+          onConfirm={(selection) => void handleAudioInputConfirm(selection)}
+          onCancel={handleAudioInputCancel}
         />
       )}
 
