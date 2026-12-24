@@ -56,6 +56,46 @@ function makeLinearGradient(
 }
 
 /**
+ * Computes a fast, zero-allocation cache signature covering visualizer config
+ * plus every FFT bin and waveform sample (FNV-1a 32-bit hash) so mid/high band
+ * or waveform updates always invalidate cached WebGL overlay textures.
+ */
+export function computeVisualizerFrameSignature(
+  cfg: VisualizerConfig,
+  rawData?: VisualizerRenderData | null
+): string {
+  const base = `${cfg.mode}|${cfg.primaryColor}|${cfg.secondaryColor}|${cfg.sensitivity}|${cfg.smoothing}|${cfg.thickness}|${cfg.glow ? 1 : 0}`;
+  if (!rawData) return `${base}|idle`;
+
+  let hash = 0x811c9dc5;
+  const mix = (value: number) => {
+    const v = Number.isFinite(value) ? (value | 0) : 0;
+    hash ^= v & 0xff;
+    hash = Math.imul(hash, 0x01000193);
+    hash ^= (v >>> 8) & 0xff;
+    hash = Math.imul(hash, 0x01000193);
+  };
+
+  mix(Math.round((rawData.bass ?? 0) * 255));
+  mix(Math.round((rawData.mid ?? 0) * 255));
+  mix(Math.round((rawData.high ?? 0) * 255));
+
+  const bins = rawData.bins ?? [];
+  mix(bins.length);
+  for (let i = 0; i < bins.length; i += 1) {
+    mix(bins[i]);
+  }
+
+  const wave = rawData.wave ?? [];
+  mix(wave.length);
+  for (let i = 0; i < wave.length; i += 1) {
+    mix(wave[i]);
+  }
+
+  return `${base}|${(hash >>> 0).toString(16)}`;
+}
+
+/**
  * Draws a crisp, lag-free real-time audio visualizer onto any Canvas2D context.
  * Supports `waveform`, `bars`, `circle`, and `mirror-bars`, renders safely on
  * empty/silent data, and resets `shadowBlur` to avoid slowing down subsequent layers

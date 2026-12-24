@@ -1374,9 +1374,11 @@ mod win_impl {
             let mut last_clock_tick = Instant::now();
             let mut fps_window_start = Instant::now();
             let mut fps_window_presents = 0u64;
+            let mut deferred_cmds: std::collections::VecDeque<PresenterCommand> =
+                std::collections::VecDeque::new();
 
             loop {
-                while let Ok(cmd) = rx.try_recv() {
+                while let Some(cmd) = deferred_cmds.pop_front().or_else(|| rx.try_recv().ok()) {
                     match cmd {
                         PresenterCommand::OpenOutput {
                             x,
@@ -1892,6 +1894,7 @@ mod win_impl {
                                             Ok(PresenterCommand::Shutdown) => {
                                                 OUTPUT_CLOSE_REQUESTED
                                                     .store(false, Ordering::Release);
+                                                deferred_cmds.clear();
                                                 if lifecycle.handle_shutdown() {
                                                     if let Some(h) = hwnd.take() {
                                                         unsafe {
@@ -1910,6 +1913,7 @@ mod win_impl {
                                             Ok(PresenterCommand::CloseOutput) => {
                                                 OUTPUT_CLOSE_REQUESTED
                                                     .store(false, Ordering::Release);
+                                                deferred_cmds.clear();
                                                 Self::park_output_closed(
                                                     hwnd,
                                                     &mut pipeline,
@@ -1925,7 +1929,13 @@ mod win_impl {
                                                 cancelled_during_backoff = true;
                                                 break;
                                             }
-                                            _ => {}
+                                            Ok(other) => {
+                                                if deferred_cmds.len() >= 64 {
+                                                    deferred_cmds.pop_front();
+                                                }
+                                                deferred_cmds.push_back(other);
+                                            }
+                                            Err(_) => {}
                                         }
                                         thread::sleep(Duration::from_millis(16));
                                     }

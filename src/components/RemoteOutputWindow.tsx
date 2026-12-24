@@ -28,7 +28,10 @@ import {
   WebGLCompositor,
   type WebGLLayerDrawItem,
 } from '../lib/webglCompositor';
-import { drawAudioVisualizer } from '../lib/visualizerRenderer';
+import {
+  computeVisualizerFrameSignature,
+  drawAudioVisualizer,
+} from '../lib/visualizerRenderer';
 import {
   computeOutputCanvasDimensions,
   resolvePerformanceProfile,
@@ -652,7 +655,7 @@ export function RemoteOutputWindow() {
             if (l.mediaType === 'audio') {
               const cfg = normalizeVisualizerConfig(l.visualizerConfig);
               const vizData = snap.visualizerFrames?.[l.id] ?? null;
-              const sig = `${cfg.mode}|${cfg.primaryColor}|${cfg.secondaryColor}|${cfg.sensitivity}|${cfg.thickness}|${cfg.glow ? 1 : 0}|${vizData ? `${Math.round(vizData.bass * 255)},${Math.round(vizData.mid * 255)},${Math.round(vizData.high * 255)},${vizData.bins[0] ?? 0},${vizData.bins[4] ?? 0},${vizData.wave[0] ?? 128}` : 'idle'}`;
+              const sig = computeVisualizerFrameSignature(cfg, vizData);
               const prevSig = lastVizSigRef.current.get(l.id);
               const rev = (vizRevisionRef.current.get(l.id) ?? 0) + (prevSig === sig ? 0 : 1);
               lastVizSigRef.current.set(l.id, sig);

@@ -76,6 +76,48 @@ describe('Native WebView2 media permission policy & IPC ordering', () => {
     ]);
   });
 
+  it('does not lock session deny policy on one-time Deny (remember=false)', async () => {
+    const order: string[] = [];
+    await executePermissionDecisionFlow({
+      kind: 'camera',
+      allow: false,
+      remember: false,
+      nativeRequestId: 7,
+      setPolicy: async (kind, policy) => {
+        order.push(`setPolicy:${kind}:${policy}`);
+      },
+      resolveNativeRequest: async (id, allow, remember) => {
+        order.push(`resolve:${id}:${allow}:${remember}`);
+      },
+      onProceed: (allowed) => {
+        order.push(`proceed:${allowed}`);
+      },
+    });
+
+    expect(order).toEqual(['resolve:7:false:false', 'proceed:false']);
+  });
+
+  it('does not lock session allow policy when resolving a deferred native request once', async () => {
+    const order: string[] = [];
+    await executePermissionDecisionFlow({
+      kind: 'mic',
+      allow: true,
+      remember: false,
+      nativeRequestId: 9,
+      setPolicy: async (kind, policy) => {
+        order.push(`setPolicy:${kind}:${policy}`);
+      },
+      resolveNativeRequest: async (id, allow, remember) => {
+        order.push(`resolve:${id}:${allow}:${remember}`);
+      },
+      onProceed: (allowed) => {
+        order.push(`proceed:${allowed}`);
+      },
+    });
+
+    expect(order).toEqual(['resolve:9:true:false', 'proceed:true']);
+  });
+
   it('formats actionable Windows Privacy Settings errors for Camera and Mic', () => {
     const camDenied = formatMediaAccessError('camera', { name: 'NotAllowedError' });
     expect(camDenied).toContain('Windows Settings → Privacy & security → Camera');

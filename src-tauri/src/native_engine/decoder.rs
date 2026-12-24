@@ -719,8 +719,10 @@ impl DecoderWorker {
                 frames.retain_epoch(epoch);
                 if let Some(active) = session.as_mut() {
                     if let Err(err) = active.restart_pipe(clamped) {
+                        clock.set_playing(false);
                         if let Ok(mut s) = status.lock() {
                             s.state = DecoderState::Error;
+                            s.decoder_fps = 0.0;
                             s.last_error = Some(err.to_string());
                         }
                     } else if let Ok(mut s) = status.lock() {
@@ -1103,6 +1105,7 @@ impl DecoderWorker {
         hw_probe: &FfmpegHwProbe,
         app_managed_dir: Option<&Path>,
     ) -> Option<ActiveSession> {
+        clock.set_playing(false);
         if let Ok(mut s) = status.lock() {
             s.state = DecoderState::Opening;
             s.last_error = None;

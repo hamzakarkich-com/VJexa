@@ -36,7 +36,10 @@ import {
   MediaElementAudioAnalyser,
   buildVisualizerSyncFrame,
 } from '../lib/audioReactive';
-import { drawAudioVisualizer } from '../lib/visualizerRenderer';
+import {
+  computeVisualizerFrameSignature,
+  drawAudioVisualizer,
+} from '../lib/visualizerRenderer';
 import {
   PreScaledImageCache,
   computeSceneVisualSignature,
@@ -1679,7 +1682,7 @@ export class PlaybackEngine {
       if (layer.mediaType === 'audio') {
         const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
         const vizData = this.sampleAudioViz(layer);
-        const sig = `${cfg.mode}|${cfg.primaryColor}|${cfg.secondaryColor}|${cfg.sensitivity}|${cfg.thickness}|${cfg.glow ? 1 : 0}|${vizData ? `${Math.round(vizData.bass * 255)},${Math.round(vizData.mid * 255)},${Math.round(vizData.high * 255)},${vizData.bins[0] ?? 0},${vizData.bins[4] ?? 0},${vizData.wave[0] ?? 128}` : 'idle'}`;
+        const sig = computeVisualizerFrameSignature(cfg, vizData);
         const prevSig = this.lastVizSampleSig.get(layer.id);
         const rev = (this.vizRevision.get(layer.id) ?? 0) + (prevSig === sig ? 0 : 1);
         this.lastVizSampleSig.set(layer.id, sig);

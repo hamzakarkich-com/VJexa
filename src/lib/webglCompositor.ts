@@ -48,6 +48,7 @@ interface UniformLocations {
   u_wipeX: WebGLUniformLocation | null;
   u_blurPx: WebGLUniformLocation | null;
   u_isMultiply: WebGLUniformLocation | null;
+  u_flashAlpha: WebGLUniformLocation | null;
 }
 
 const VERTEX_SHADER_SRC = `
@@ -77,6 +78,7 @@ uniform float u_mirror;
 uniform float u_wipeX;
 uniform float u_blurPx;
 uniform float u_isMultiply;
+uniform float u_flashAlpha;
 
 vec3 applyHue(vec3 color, float angle) {
   float cosA = cos(angle);
@@ -99,6 +101,10 @@ vec4 sampleTex(vec2 uv) {
 }
 
 void main() {
+  if (u_flashAlpha > 0.001) {
+    gl_FragColor = vec4(vec3(u_flashAlpha), u_flashAlpha);
+    return;
+  }
   if (v_uv.x > u_wipeX) {
     discard;
   }
@@ -199,6 +205,7 @@ export class WebGLCompositor {
   private quadBuffer: WebGLBuffer | null = null;
   private uniforms: UniformLocations | null = null;
   private textures = new Map<string, TextureRecord>();
+  private failedUploads = new Map<string, string>();
   private activeIdsScratch = new Set<string>();
   private contextLost = false;
   private ready = false;
@@ -209,6 +216,7 @@ export class WebGLCompositor {
     this.contextLost = true;
     this.ready = false;
     this.textures.clear();
+    this.failedUploads.clear();
     this.program = null;
     this.quadBuffer = null;
     this.uniforms = null;
@@ -327,6 +335,7 @@ export class WebGLCompositor {
       u_wipeX: gl.getUniformLocation(program, 'u_wipeX'),
       u_blurPx: gl.getUniformLocation(program, 'u_blurPx'),
       u_isMultiply: gl.getUniformLocation(program, 'u_isMultiply'),
+      u_flashAlpha: gl.getUniformLocation(program, 'u_flashAlpha'),
     };
     if (this.uniforms.u_tex) {
       gl.uniform1i(this.uniforms.u_tex, 0);
@@ -337,6 +346,11 @@ export class WebGLCompositor {
   private getOrUpdateTexture(item: WebGLLayerDrawItem): WebGLTexture | null {
     const gl = this.gl;
     if (!gl) return null;
+
+    const uploadKey = `${item.sourceKey}|${item.mediaWidth}x${item.mediaHeight}|${item.frameToken ?? 'static'}`;
+    if (this.failedUploads.get(item.id) === uploadKey) {
+      return null;
+    }
 
     let rec = this.textures.get(item.id);
     if (!rec) {
@@ -378,8 +392,15 @@ export class WebGLCompositor {
         rec.sourceKey = item.sourceKey;
       }
       rec.frameToken = item.frameToken;
+      this.failedUploads.delete(item.id);
     } catch {
-      // Cross-origin tainted or mid-transition frame; trigger Canvas2D fallback if persistent.
+      // Cross-origin tainted or mid-transition frame: drop uninitialized GPU texture
+      // and remember this failing frame token to avoid per-frame upload thrashing.
+      if (rec.width === 0 || rec.height === 0) {
+        gl.deleteTexture(rec.texture);
+        this.textures.delete(item.id);
+      }
+      this.failedUploads.set(item.id, uploadKey);
       return null;
     }
 
@@ -472,13 +493,16 @@ export class WebGLCompositor {
       if (u.u_wipeX) gl.uniform1f(u.u_wipeX, item.wipeCutoff);
       if (u.u_blurPx) gl.uniform1f(u.u_blurPx, blurPx);
       if (u.u_isMultiply) gl.uniform1f(u.u_isMultiply, isMultiply);
+      if (u.u_flashAlpha) gl.uniform1f(u.u_flashAlpha, 0);
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
     if (flashActive) {
-      gl.clearColor(0.92, 0.92, 0.92, 1);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      if (u.u_flashAlpha) gl.uniform1f(u.u_flashAlpha, 0.92);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      if (u.u_flashAlpha) gl.uniform1f(u.u_flashAlpha, 0);
     }
 
     this.prune(this.activeIdsScratch);
@@ -491,6 +515,11 @@ export class WebGLCompositor {
       if (!activeIds.has(id)) {
         if (gl) gl.deleteTexture(rec.texture);
         this.textures.delete(id);
+      }
+    }
+    for (const id of this.failedUploads.keys()) {
+      if (!activeIds.has(id)) {
+        this.failedUploads.delete(id);
       }
     }
   }
@@ -511,6 +540,7 @@ export class WebGLCompositor {
       if (this.program) gl.deleteProgram(this.program);
     }
     this.textures.clear();
+    this.failedUploads.clear();
     this.quadBuffer = null;
     this.program = null;
     this.uniforms = null;

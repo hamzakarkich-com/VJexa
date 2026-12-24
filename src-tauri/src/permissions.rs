@@ -215,6 +215,17 @@ pub fn set_media_permission_policy(
     Ok(())
 }
 
+pub(crate) fn apply_resolution_policy(
+    state: &MediaPermissionState,
+    kind: MediaPermissionKind,
+    policy: PermissionPolicy,
+    remember: bool,
+) {
+    if remember {
+        state.set_policy(kind, policy);
+    }
+}
+
 #[tauri::command]
 pub async fn resolve_media_permission_request(
     app: AppHandle,
@@ -230,7 +241,7 @@ pub async fn resolve_media_permission_request(
     };
 
     if let Some(kind) = state.take_pending_kind(request_id) {
-        state.set_policy(kind, policy);
+        apply_resolution_policy(&state, kind, policy, remember);
         if remember {
             let existing = crate::read_preferences_raw(&app);
             let merged = merge_permission_into_prefs_json(existing.as_deref(), kind, policy);
@@ -489,5 +500,20 @@ mod tests {
         let (cam2, mic2) = parse_permissions_from_prefs_json(&from_empty);
         assert_eq!(cam2, PermissionPolicy::Allow);
         assert_eq!(mic2, PermissionPolicy::Ask);
+    }
+
+    #[test]
+    fn resolution_policy_only_persists_when_remember_is_true() {
+        let state = MediaPermissionState::new();
+        assert_eq!(state.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Ask);
+
+        apply_resolution_policy(&state, MediaPermissionKind::Camera, PermissionPolicy::Deny, false);
+        assert_eq!(state.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Ask);
+
+        apply_resolution_policy(&state, MediaPermissionKind::Camera, PermissionPolicy::Allow, false);
+        assert_eq!(state.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Ask);
+
+        apply_resolution_policy(&state, MediaPermissionKind::Camera, PermissionPolicy::Deny, true);
+        assert_eq!(state.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Deny);
     }
 }

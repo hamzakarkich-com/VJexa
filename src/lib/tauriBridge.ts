@@ -759,7 +759,11 @@ export async function executePermissionDecisionFlow(input: {
   onProceed: (allowed: boolean) => void;
 }): Promise<void> {
   const policy: MediaPermissionPolicy = input.allow ? 'allow' : 'deny';
-  await input.setPolicy(input.kind, policy);
+  const shouldSetPolicy =
+    input.remember || (input.allow && input.nativeRequestId === undefined);
+  if (shouldSetPolicy) {
+    await input.setPolicy(input.kind, policy);
+  }
   if (input.nativeRequestId !== undefined) {
     await input.resolveNativeRequest(input.nativeRequestId, input.allow, input.remember);
   }

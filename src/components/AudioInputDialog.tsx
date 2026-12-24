@@ -60,8 +60,10 @@ export function AudioInputDialog({
   const rafRef = useRef<number>(0);
   const lastSignalMsRef = useRef<number>(0);
   const mountedRef = useRef(true);
+  const previewReqIdRef = useRef(0);
 
   const stopPreview = useCallback(() => {
+    previewReqIdRef.current += 1;
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
@@ -90,6 +92,7 @@ export function AudioInputDialog({
 
   const startPreview = useCallback(
     async (deviceId: string, currentSensitivity: number) => {
+      const reqId = ++previewReqIdRef.current;
       setError(null);
       setNoSignal(false);
       if (!previewEngineRef.current) {
@@ -98,8 +101,8 @@ export function AudioInputDialog({
       const engine = previewEngineRef.current;
       try {
         const res = await engine.start({ deviceId, sensitivity: currentSensitivity });
-        if (!mountedRef.current) {
-          engine.stop();
+        if (!mountedRef.current || reqId !== previewReqIdRef.current) {
+          if (!mountedRef.current) engine.stop();
           return;
         }
         setPreviewActive(true);
@@ -115,7 +118,9 @@ export function AudioInputDialog({
 
         if (rafRef.current) cancelAnimationFrame(rafRef.current);
         const tick = () => {
-          if (!mountedRef.current || !engine.isRunning()) return;
+          if (!mountedRef.current || reqId !== previewReqIdRef.current || !engine.isRunning()) {
+            return;
+          }
           const level = engine.getRawLevel();
           setPreviewLevel(level);
           if (level > 0.025) {
@@ -128,7 +133,7 @@ export function AudioInputDialog({
         };
         rafRef.current = requestAnimationFrame(tick);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || reqId !== previewReqIdRef.current) return;
         setPreviewActive(false);
         setPreviewLevel(0);
         setActiveLabel(null);
