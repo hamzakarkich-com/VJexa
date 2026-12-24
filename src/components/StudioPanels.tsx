@@ -15,6 +15,7 @@ import {
   isWebMidiSupported,
 } from '../lib/midi';
 import { DialogFrame } from './ui/DialogFrame';
+import { formatMediaAccessError } from './PermissionDialog';
 
 /* ============================================================================
  * Live Text & Lower-Third Overlay Dialog
@@ -307,11 +308,7 @@ export function CameraLayerDialog({
       onClose();
     } catch (err) {
       if (mountedRef.current) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Camera permission denied or device busy.'
-        );
+        setError(formatMediaAccessError('camera', err));
       }
     } finally {
       if (mountedRef.current) {

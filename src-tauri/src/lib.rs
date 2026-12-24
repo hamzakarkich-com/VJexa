@@ -1,5 +1,6 @@
 #[allow(dead_code)]
 mod native_engine;
+mod permissions;
 mod playback;
 
 use base64::Engine as _;
@@ -705,6 +706,9 @@ async fn open_output_window(
         win
     };
 
+    #[cfg(desktop)]
+    permissions::install_permission_handler(&win, app_handle.clone());
+
     // Keep main window outputOpen state synced even if closed via Alt+F4 or Task Manager
     win.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -1101,10 +1105,22 @@ fn prefs_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("preferences.json"))
 }
 
+pub(crate) fn read_preferences_raw(app: &AppHandle) -> Option<String> {
+    let path = prefs_path(app).ok()?;
+    if !path.exists() {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+pub(crate) fn write_preferences_raw(app: &AppHandle, contents: &str) -> Result<(), String> {
+    let path = prefs_path(app)?;
+    save_file_atomic(&path, contents)
+}
+
 #[tauri::command]
 fn save_preferences(app: AppHandle, contents: String) -> Result<(), String> {
-    let path = prefs_path(&app)?;
-    save_file_atomic(&path, &contents)
+    write_preferences_raw(&app, &contents)
 }
 
 #[tauri::command]
@@ -1304,12 +1320,20 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(PlaybackState::new())
         .manage(NativeEngineManager::from_env())
+        .manage(permissions::MediaPermissionState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init());
 
     #[cfg(desktop)]
     let builder = builder.setup(|app| {
+        if let Some(raw_prefs) = read_preferences_raw(app.handle()) {
+            let perm_state = app.state::<permissions::MediaPermissionState>();
+            perm_state.load_from_prefs_json(&raw_prefs);
+        }
+        if let Some(main_win) = app.get_webview_window("main") {
+            permissions::install_permission_handler(&main_win, app.handle().clone());
+        }
         let native = app.state::<NativeEngineManager>();
         if let Some(managed_dir) = resolve_app_managed_ffmpeg_dir(app.handle()) {
             native.set_app_managed_dir(managed_dir);
@@ -1345,6 +1369,8 @@ pub fn run() {
             load_project_file,
             save_preferences,
             load_preferences,
+            permissions::set_media_permission_policy,
+            permissions::resolve_media_permission_request,
             sync_engine_snapshot,
             get_native_engine_status,
             set_preferred_media_backend,

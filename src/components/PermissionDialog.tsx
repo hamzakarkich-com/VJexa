@@ -29,6 +29,36 @@ export function evaluateStoredPermission(choice: PermissionChoice): 'ask' | 'all
   return 'ask';
 }
 
+/**
+ * Formats getUserMedia errors after VJexa permission was granted, guiding users
+ * to Windows Privacy Settings when the OS globally blocks Camera or Microphone.
+ */
+export function formatMediaAccessError(kind: MediaPermissionKind, err: unknown): string {
+  const name =
+    err && typeof err === 'object' && typeof (err as { name?: unknown }).name === 'string'
+      ? (err as { name: string }).name
+      : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const label = kind === 'mic' ? 'Microphone' : 'Camera';
+  const privacyPath =
+    kind === 'mic'
+      ? 'Windows Settings → Privacy & security → Microphone'
+      : 'Windows Settings → Privacy & security → Camera';
+
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return `${label} access was blocked by your system. Open ${privacyPath}, turn access ON, and allow desktop apps.`;
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
+    return `No available ${label.toLowerCase()} device was found. Check that it is plugged in and enabled in ${privacyPath}.`;
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return `${label} is busy or in use by another app. Close conflicting apps and try again.`;
+  }
+  return msg
+    ? `${msg} (Check ${privacyPath} if access is blocked.)`
+    : `${label} permission denied or device busy. Check ${privacyPath}.`;
+}
+
 interface PermissionDialogProps {
   kind: MediaPermissionKind;
   onAccept: (remember: boolean) => void;

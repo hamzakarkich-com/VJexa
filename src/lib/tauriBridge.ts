@@ -697,6 +697,103 @@ export async function nativeLoadPreferences(): Promise<OutputSettings | null> {
   }
 }
 
+export const PERMISSION_REQUEST_EVENT = 'vjexa-permission-request';
+
+export type MediaPermissionPolicy = 'ask' | 'allow' | 'deny';
+export type NativePermissionKind = 'camera' | 'microphone';
+
+export interface NativePermissionRequest {
+  id: number;
+  kind: 'camera' | 'mic';
+}
+
+export function toNativePermissionKind(kind: 'camera' | 'mic'): NativePermissionKind {
+  return kind === 'mic' ? 'microphone' : 'camera';
+}
+
+export async function nativeSetMediaPermissionPolicy(
+  kind: 'camera' | 'mic',
+  policy: MediaPermissionPolicy
+): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('set_media_permission_policy', {
+      kind: toNativePermissionKind(kind),
+      policy,
+    });
+  } catch {
+    // non-fatal when running outside Windows WebView2 or on older builds
+  }
+}
+
+export async function nativeResolveMediaPermissionRequest(
+  requestId: number,
+  allow: boolean,
+  remember: boolean
+): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('resolve_media_permission_request', {
+      requestId,
+      allow,
+      remember,
+    });
+  } catch {
+    // non-fatal if request was already cleared or timed out
+  }
+}
+
+/**
+ * Deterministic ordering helper ensuring Rust WebView2 policy is updated and
+ * any deferred PermissionRequested event is resolved BEFORE getUserMedia fires.
+ */
+export async function executePermissionDecisionFlow(input: {
+  kind: 'camera' | 'mic';
+  allow: boolean;
+  remember: boolean;
+  nativeRequestId?: number;
+  setPolicy: (kind: 'camera' | 'mic', policy: MediaPermissionPolicy) => Promise<void>;
+  resolveNativeRequest: (requestId: number, allow: boolean, remember: boolean) => Promise<void>;
+  onProceed: (allowed: boolean) => void;
+}): Promise<void> {
+  const policy: MediaPermissionPolicy = input.allow ? 'allow' : 'deny';
+  await input.setPolicy(input.kind, policy);
+  if (input.nativeRequestId !== undefined) {
+    await input.resolveNativeRequest(input.nativeRequestId, input.allow, input.remember);
+  }
+  input.onProceed(input.allow);
+}
+
+export function subscribeMediaPermissionRequests(
+  handler: (request: NativePermissionRequest) => void
+): () => void {
+  const eventMod = getTauriEvent();
+  if (!eventMod) return () => {};
+  let active = true;
+  let unlistenFn: (() => void) | null = null;
+  eventMod
+    .listen<{ id?: unknown; kind?: unknown }>(PERMISSION_REQUEST_EVENT, (ev) => {
+      if (!active || !ev.payload) return;
+      const id = ev.payload.id;
+      const rawKind = ev.payload.kind;
+      if (typeof id !== 'number' || !Number.isFinite(id)) return;
+      if (rawKind === 'camera' || rawKind === 'mic' || rawKind === 'microphone') {
+        handler({ id, kind: rawKind === 'microphone' ? 'mic' : rawKind });
+      }
+    })
+    .then((fn) => {
+      if (!active) fn();
+      else unlistenFn = fn;
+    })
+    .catch(() => {});
+  return () => {
+    active = false;
+    unlistenFn?.();
+  };
+}
+
 // Unified event name shared with Rust src-tauri/src/lib.rs
 const CHANNEL_NAME = 'vjexa-scene-sync';
 let broadcastChannel: BroadcastChannel | null = null;

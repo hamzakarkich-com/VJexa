@@ -116,6 +116,7 @@ import {
   saveShortcuts,
 } from './lib/shortcuts';
 import {
+  executePermissionDecisionFlow,
   isOutputWindow,
   isTauriRuntime,
   nativeCheckFilesExist,
@@ -139,11 +140,14 @@ import {
   nativeRendererSetEffects,
   nativeRendererSetFit,
   nativeRendererSyncClock,
+  nativeResolveMediaPermissionRequest,
   nativeSavePreferences,
   nativeSaveProjectFile,
   nativeScanMediaFolder,
   nativeSetComputeMode,
+  nativeSetMediaPermissionPolicy,
   resolveLocalMediaUrl,
+  subscribeMediaPermissionRequests,
   subscribeSceneSync,
 } from './lib/tauriBridge';
 import {
@@ -326,6 +330,7 @@ function VJexaStudio() {
   const [pendingPermission, setPendingPermission] = useState<{
     kind: MediaPermissionKind;
     resolve: (allowed: boolean) => void;
+    nativeRequestId?: number;
   } | null>(null);
   const [midiDialogOpen, setMidiDialogOpen] = useState(false);
   const [midiConnected, setMidiConnected] = useState(false);
@@ -397,6 +402,7 @@ function VJexaStudio() {
   const pendingPermissionRef = useRef<{
     kind: MediaPermissionKind;
     resolve: (allowed: boolean) => void;
+    nativeRequestId?: number;
   } | null>(null);
   const pendingAudioInputRef = useRef<{
     resolve: (started: boolean) => void;
@@ -510,18 +516,22 @@ function VJexaStudio() {
   }, []);
 
   const requestMediaPermission = useCallback(
-    (kind: MediaPermissionKind): Promise<boolean> => {
+    async (kind: MediaPermissionKind): Promise<boolean> => {
       const currentPerms = normalizePermissions(settingsRef.current.permissions);
       const decision = evaluateStoredPermission(currentPerms[kind]);
-      if (decision === 'allow') return Promise.resolve(true);
+      if (decision === 'allow') {
+        await nativeSetMediaPermissionPolicy(kind, 'allow');
+        return true;
+      }
       if (decision === 'deny') {
+        await nativeSetMediaPermissionPolicy(kind, 'deny');
         showStatus(
           kind === 'mic'
             ? 'Microphone access is blocked in Settings → Preferences'
             : 'Camera access is blocked in Settings → Preferences',
           5000
         );
-        return Promise.resolve(false);
+        return false;
       }
       if (pendingPermissionRef.current) {
         pendingPermissionRef.current.resolve(false);
@@ -536,26 +546,37 @@ function VJexaStudio() {
     [showStatus]
   );
 
-  const settlePermissionDialog = useCallback((decision: 'accept' | 'deny', remember: boolean) => {
-    const pending = pendingPermissionRef.current;
-    pendingPermissionRef.current = null;
-    setPendingPermission(null);
-    if (!pending) return;
-    if (remember) {
-      const prev = settingsRef.current;
-      const perms = normalizePermissions(prev.permissions);
-      const nextChoice = resolvePermissionAction(decision, true, perms[pending.kind]);
-      const nextSettings: OutputSettings = sanitizeOutputSettings({
-        ...prev,
-        permissions: { ...perms, [pending.kind]: nextChoice },
+  const settlePermissionDialog = useCallback(
+    async (decision: 'accept' | 'deny', remember: boolean) => {
+      const pending = pendingPermissionRef.current;
+      pendingPermissionRef.current = null;
+      setPendingPermission(null);
+      if (!pending) return;
+      if (remember) {
+        const prev = settingsRef.current;
+        const perms = normalizePermissions(prev.permissions);
+        const nextChoice = resolvePermissionAction(decision, true, perms[pending.kind]);
+        const nextSettings: OutputSettings = sanitizeOutputSettings({
+          ...prev,
+          permissions: { ...perms, [pending.kind]: nextChoice },
+        });
+        settingsRef.current = nextSettings;
+        setSettings(nextSettings);
+        saveLocalPreferences(nextSettings);
+        void nativeSavePreferences(nextSettings);
+      }
+      await executePermissionDecisionFlow({
+        kind: pending.kind,
+        allow: decision === 'accept',
+        remember,
+        nativeRequestId: pending.nativeRequestId,
+        setPolicy: nativeSetMediaPermissionPolicy,
+        resolveNativeRequest: nativeResolveMediaPermissionRequest,
+        onProceed: pending.resolve,
       });
-      settingsRef.current = nextSettings;
-      setSettings(nextSettings);
-      saveLocalPreferences(nextSettings);
-      void nativeSavePreferences(nextSettings);
-    }
-    pending.resolve(decision === 'accept');
-  }, []);
+    },
+    []
+  );
 
   // Audio-reactive live sampling loop (also drives mic-backed visualizer layers)
   useEffect(() => {
@@ -1093,7 +1114,12 @@ function VJexaStudio() {
       }
     });
 
+    let unsubNativePerm = () => {};
     if (isTauriRuntime()) {
+      const initialPerms = normalizePermissions(settingsRef.current.permissions);
+      void nativeSetMediaPermissionPolicy('camera', initialPerms.camera);
+      void nativeSetMediaPermissionPolicy('mic', initialPerms.mic);
+
       nativeLoadPreferences().then((rawPrefs) => {
         if (active && rawPrefs) {
           const prefs = sanitizeOutputSettings(rawPrefs);
@@ -1113,12 +1139,35 @@ function VJexaStudio() {
           engine.setMaxLayers(finalPrefs.maxLayers);
           engine.setFadeMs(finalPrefs.defaultTransitionMs);
           saveLocalPreferences(finalPrefs);
+          const syncedPerms = normalizePermissions(finalPrefs.permissions);
+          void nativeSetMediaPermissionPolicy('camera', syncedPerms.camera);
+          void nativeSetMediaPermissionPolicy('mic', syncedPerms.mic);
         }
+      });
+
+      unsubNativePerm = subscribeMediaPermissionRequests((req) => {
+        if (!active) return;
+        const prev = pendingPermissionRef.current;
+        if (prev) {
+          if (prev.nativeRequestId !== undefined) {
+            void nativeResolveMediaPermissionRequest(prev.nativeRequestId, false, false);
+          }
+          prev.resolve(false);
+          pendingPermissionRef.current = null;
+        }
+        const entry = {
+          kind: req.kind,
+          nativeRequestId: req.id,
+          resolve: () => {},
+        };
+        pendingPermissionRef.current = entry;
+        setPendingPermission(entry);
       });
     }
 
     return () => {
       active = false;
+      unsubNativePerm();
     };
   }, [engine]);
 
@@ -2449,6 +2498,9 @@ function VJexaStudio() {
       saveLocalPreferences(next);
       void nativeSavePreferences(next);
       if (isTauriRuntime()) {
+        const syncedPerms = normalizePermissions(next.permissions);
+        void nativeSetMediaPermissionPolicy('camera', syncedPerms.camera);
+        void nativeSetMediaPermissionPolicy('mic', syncedPerms.mic);
         const nextMode = normalizeComputeMode(next.computeMode);
         if (nextMode !== normalizeComputeMode(settingsRef.current.computeMode)) {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
@@ -4776,8 +4828,8 @@ function VJexaStudio() {
       {pendingPermission && (
         <PermissionDialog
           kind={pendingPermission.kind}
-          onAccept={(remember) => settlePermissionDialog('accept', remember)}
-          onDeny={(remember) => settlePermissionDialog('deny', remember)}
+          onAccept={(remember) => void settlePermissionDialog('accept', remember)}
+          onDeny={(remember) => void settlePermissionDialog('deny', remember)}
         />
       )}
 
