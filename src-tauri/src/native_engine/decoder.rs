@@ -971,6 +971,11 @@ impl DecoderWorker {
         self.frames.try_pop()
     }
 
+    /// Returns a shared handle to the bounded decoded-frame queue for the D3D11 renderer thread.
+    pub fn frame_queue(&self) -> Arc<DecodedFrameQueue> {
+        Arc::clone(&self.frames)
+    }
+
     pub fn status(&self) -> DecoderStatus {
         let mut snap = self.status.lock().map(|s| s.clone()).unwrap_or_default();
         snap.queue = self.frames.metrics();

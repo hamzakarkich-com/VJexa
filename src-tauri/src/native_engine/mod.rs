@@ -6,13 +6,15 @@
 //! seams behind the `VJEXA_MEDIA_ENGINE` environment variable.
 
 pub mod compositor;
+pub mod d3d11_backend;
 pub mod d3d11_renderer;
 pub mod decoder;
 pub mod queue;
 pub mod runtime;
 
 use compositor::{CompositorSurface, GpuTexturePool};
-use d3d11_renderer::{is_native_d3d11_active, FramePacingConfig};
+use d3d11_backend::{NativeD3d11Presenter, NativeRendererStatus, PresenterCommand};
+use d3d11_renderer::FramePacingConfig;
 use decoder::{
     probe_ffmpeg_hwaccels, DecoderCommand, DecoderStatus, DecoderWorker, FfmpegHwProbe,
 };
@@ -143,6 +145,7 @@ struct ManagerInner {
     config: NativeEngineConfig,
     ffmpeg_probe: FfmpegHwProbe,
     decoder: Option<DecoderWorker>,
+    presenter: Option<NativeD3d11Presenter>,
     texture_pool: GpuTexturePool,
     output_surface: CompositorSurface,
 }
@@ -167,6 +170,7 @@ impl NativeEngineManager {
                 config,
                 ffmpeg_probe: FfmpegHwProbe::default(),
                 decoder: None,
+                presenter: None,
                 texture_pool: GpuTexturePool::new(max_vram),
                 output_surface: CompositorSurface::new("output", 1920, 1080, 1.0, false),
             }),
@@ -193,6 +197,10 @@ impl NativeEngineManager {
                 .map(|l| l.id.clone())
                 .collect();
             guard.texture_pool.retain_layers(&active_ids);
+            if let Some(presenter) = guard.presenter.as_ref() {
+                let _ = presenter.send(PresenterCommand::SetBlackout(snap.blackout));
+                let _ = presenter.send(PresenterCommand::SetFitCover(snap.fit_mode == "cover"));
+            }
         }
     }
 
@@ -238,17 +246,25 @@ impl NativeEngineManager {
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         let native_linked = false;
-        let d3d11_active = is_native_d3d11_active();
+        let d3d11_status = guard
+            .presenter
+            .as_ref()
+            .map(NativeD3d11Presenter::status)
+            .unwrap_or_default();
+        let d3d11_active = d3d11_status.device_created && d3d11_status.swapchain_active;
         let (active_backend, fallback_reason) =
             if guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11
                 && (!native_linked || !d3d11_active)
             {
                 (
                     EngineBackend::Webview2Html5,
-                    Some(
-                        "Native FFmpeg/D3D11 backend is not linked; using WebView2 HTML5 fallback."
-                            .to_string(),
-                    ),
+                    Some(if d3d11_active {
+                        "Native D3D11 swapchain is active, using FFmpeg subprocess pipe (C libav not linked)."
+                            .to_string()
+                    } else {
+                        "Native D3D11 output window is not open; using WebView2 HTML5 fallback."
+                            .to_string()
+                    }),
                 )
             } else {
                 (EngineBackend::Webview2Html5, None)
@@ -276,6 +292,93 @@ impl NativeEngineManager {
             let max_frames = guard.config.max_queued_frames;
             let max_bytes = guard.config.max_queue_bytes;
             guard.decoder = Some(DecoderWorker::spawn(max_frames, max_bytes, 16));
+        }
+        if let (Some(worker), Some(presenter)) = (guard.decoder.as_ref(), guard.presenter.as_ref()) {
+            let _ = presenter.send(PresenterCommand::SetFrameSource(Some(worker.frame_queue())));
+        }
+        Ok(())
+    }
+
+    /// Opens or repositions the native Direct3D 11 borderless output window (HWND).
+    pub fn open_native_output(
+        &self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        always_on_top: bool,
+    ) -> Result<NativeRendererStatus, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if guard.presenter.is_none() {
+            guard.presenter = Some(NativeD3d11Presenter::spawn());
+        }
+        let frame_src = guard.decoder.as_ref().map(DecoderWorker::frame_queue);
+        let presenter = guard
+            .presenter
+            .as_ref()
+            .ok_or_else(|| "D3D11 presenter failed to initialize".to_string())?;
+        presenter.send(PresenterCommand::SetFrameSource(frame_src))?;
+        presenter.send(PresenterCommand::OpenOutput {
+            x,
+            y,
+            width,
+            height,
+            always_on_top,
+        })?;
+        Ok(presenter.status())
+    }
+
+    /// Closes the native Direct3D 11 output window and releases swapchain resources.
+    pub fn close_native_output(&self) -> Result<NativeRendererStatus, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::CloseOutput)?;
+            return Ok(presenter.status());
+        }
+        Ok(NativeRendererStatus {
+            d3d11_compiled: d3d11_backend::is_d3d11_backend_compiled(),
+            ..NativeRendererStatus::default()
+        })
+    }
+
+    pub fn native_renderer_status(&self) -> Result<NativeRendererStatus, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            return Ok(presenter.status());
+        }
+        Ok(NativeRendererStatus {
+            d3d11_compiled: d3d11_backend::is_d3d11_backend_compiled(),
+            ..NativeRendererStatus::default()
+        })
+    }
+
+    pub fn set_native_blackout(&self, blackout: bool) -> Result<(), String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetBlackout(blackout))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_native_fit_cover(&self, cover: bool) -> Result<(), String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetFitCover(cover))?;
         }
         Ok(())
     }
@@ -356,6 +459,9 @@ impl NativeEngineManager {
 impl Drop for NativeEngineManager {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.inner.lock() {
+            if let Some(mut presenter) = guard.presenter.take() {
+                presenter.shutdown();
+            }
             if let Some(mut worker) = guard.decoder.take() {
                 worker.shutdown();
             }

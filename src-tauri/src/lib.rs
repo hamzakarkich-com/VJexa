@@ -849,6 +849,63 @@ fn native_engine_runtime_info(
     state.runtime_tools()
 }
 
+#[tauri::command]
+fn native_renderer_open_output(
+    app: AppHandle,
+    state: tauri::State<'_, NativeEngineManager>,
+    monitor_id: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    fullscreen: Option<bool>,
+) -> Result<native_engine::d3d11_backend::NativeRendererStatus, String> {
+    let monitors = app
+        .available_monitors()
+        .map_err(|e| format!("Could not read monitors: {}", e))?;
+    let selected_idx = monitor_id
+        .strip_prefix("monitor_")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let target = monitors.get(selected_idx).or_else(|| monitors.first());
+    let (x, y, w, h) = if let Some(mon) = target {
+        let pos = mon.position();
+        let size = mon.size();
+        (pos.x, pos.y, size.width.max(320), size.height.max(180))
+    } else {
+        (0, 0, width.unwrap_or(1920).max(320), height.unwrap_or(1080).max(180))
+    };
+    state.open_native_output(x, y, w, h, fullscreen.unwrap_or(true))
+}
+
+#[tauri::command]
+fn native_renderer_close_output(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::d3d11_backend::NativeRendererStatus, String> {
+    state.close_native_output()
+}
+
+#[tauri::command]
+fn native_renderer_status(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::d3d11_backend::NativeRendererStatus, String> {
+    state.native_renderer_status()
+}
+
+#[tauri::command]
+fn native_renderer_set_blackout(
+    state: tauri::State<'_, NativeEngineManager>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.set_native_blackout(enabled)
+}
+
+#[tauri::command]
+fn native_renderer_set_fit(
+    state: tauri::State<'_, NativeEngineManager>,
+    cover: bool,
+) -> Result<(), String> {
+    state.set_native_fit_cover(cover)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -890,6 +947,11 @@ pub fn run() {
             native_engine_control,
             native_engine_decoder_status,
             native_engine_runtime_info,
+            native_renderer_open_output,
+            native_renderer_close_output,
+            native_renderer_status,
+            native_renderer_set_blackout,
+            native_renderer_set_fit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");

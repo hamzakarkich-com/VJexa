@@ -1,0 +1,1447 @@
+//! Real Windows Direct3D 11 GPU renderer & native HWND swapchain presenter.
+//!
+//! Creates a dedicated borderless Win32 output `HWND` (free of any WebView2 child
+//! window overlap) on a dedicated render thread, initializes a real `ID3D11Device`
+//! and `IDXGISwapChain1` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`), compiles HLSL shaders
+//! via `D3DCompile`, uploads decoded `NV12` / `YUV420p` / `BGRA8` / `RGBA8` frames
+//! into reusable dynamic GPU textures respecting `RowPitch`, and presents frames
+//! with VSync and bounded `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` recovery.
+
+use super::queue::{DecodedFrameQueue, PixelFormat};
+use super::GpuClass;
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+
+/// Pixel shader converting 3-plane YUV420p (BT.709 limited range) on the GPU.
+pub const YUV420P_EFFECTS_PS_HLSL: &str = r#"
+Texture2D<float> tex_y : register(t0);
+Texture2D<float> tex_u : register(t1);
+Texture2D<float> tex_v : register(t2);
+SamplerState     samp  : register(s0);
+
+cbuffer LayerEffects : register(b0) {
+    float opacity;
+    float brightness;
+    float contrast;
+    float saturation;
+    float invert_flag;
+    float3 _pad;
+};
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+    float y = (tex_y.Sample(samp, uv) - (16.0 / 255.0)) * (255.0 / 219.0);
+    float u = (tex_u.Sample(samp, uv) - (128.0 / 255.0)) * (255.0 / 224.0);
+    float v = (tex_v.Sample(samp, uv) - (128.0 / 255.0)) * (255.0 / 224.0);
+
+    float3 rgb = float3(
+        y + 1.5748 * v,
+        y - 0.1873 * u - 0.4681 * v,
+        y + 1.8556 * u
+    );
+    rgb = saturate(rgb);
+    rgb *= brightness;
+    rgb = (rgb - 0.5) * contrast + 0.5;
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = lerp(float3(luma, luma, luma), rgb, saturation);
+    rgb = lerp(rgb, 1.0 - rgb, invert_flag);
+    return float4(saturate(rgb), saturate(opacity));
+}
+"#;
+
+/// Pixel shader rendering BGRA8/RGBA8 frames directly on the GPU with basic effects.
+pub const BGRA_EFFECTS_PS_HLSL: &str = r#"
+Texture2D<float4> tex_rgba : register(t0);
+SamplerState      samp     : register(s0);
+
+cbuffer LayerEffects : register(b0) {
+    float opacity;
+    float brightness;
+    float contrast;
+    float saturation;
+    float invert_flag;
+    float3 _pad;
+};
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+    float4 s = tex_rgba.Sample(samp, uv);
+    float3 rgb = s.rgb * brightness;
+    rgb = (rgb - 0.5) * contrast + 0.5;
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = lerp(float3(luma, luma, luma), rgb, saturation);
+    rgb = lerp(rgb, 1.0 - rgb, invert_flag);
+    return float4(saturate(rgb), saturate(s.a * opacity));
+}
+"#;
+
+/// Honest runtime diagnostics reported by the native Direct3D 11 renderer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NativeRendererStatus {
+    pub d3d11_compiled: bool,
+    pub device_created: bool,
+    pub adapter_name: Option<String>,
+    pub gpu_class: Option<GpuClass>,
+    pub is_hardware_adapter: bool,
+    pub nv12_srv_supported: bool,
+    pub swapchain_active: bool,
+    pub output_hwnd_active: bool,
+    pub width: u32,
+    pub height: u32,
+    pub presented_frames: u64,
+    pub dropped_late_frames: u64,
+    pub device_lost_recoveries: u32,
+    pub last_frame_format: Option<PixelFormat>,
+    pub last_error: Option<String>,
+}
+
+/// Visual parameters applied on GPU via HLSL constant buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerRenderParams {
+    pub opacity: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub invert: bool,
+    pub mirror_x: bool,
+    pub cover: bool,
+}
+
+impl Default for LayerRenderParams {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            invert: false,
+            mirror_x: false,
+            cover: false,
+        }
+    }
+}
+
+/// Commands sent to the dedicated D3D11 render thread.
+pub enum PresenterCommand {
+    OpenOutput {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        always_on_top: bool,
+    },
+    ResizeOutput {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    SetFrameSource(Option<Arc<DecodedFrameQueue>>),
+    SetBlackout(bool),
+    SetFitCover(bool),
+    SetMirror(bool),
+    SetEffects {
+        opacity: f32,
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        invert: bool,
+    },
+    CloseOutput,
+    Shutdown,
+}
+
+/// Returns `true` when compiled with the real Windows D3D11 backend.
+pub const fn is_d3d11_backend_compiled() -> bool {
+    cfg!(windows)
+}
+
+/// Converts a `ViewportRect` in pixel coordinates into HLSL `rect_ndc` (`xy = offset, zw = size`).
+/// Direct3D NDC has `x in [-1, 1]` left-to-right and `y in [1, -1]` top-to-bottom.
+pub fn viewport_to_ndc_rect(
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+    dst_w: u32,
+    dst_h: u32,
+) -> [f32; 4] {
+    if dst_w == 0 || dst_h == 0 || vw <= 0.0 || vh <= 0.0 {
+        return [-1.0, 1.0, 2.0, -2.0];
+    }
+    let dw = dst_w as f32;
+    let dh = dst_h as f32;
+    let x0 = (vx / dw) * 2.0 - 1.0;
+    let y0 = 1.0 - (vy / dh) * 2.0;
+    let w = (vw / dw) * 2.0;
+    let h = -(vh / dh) * 2.0;
+    [x0, y0, w, h]
+}
+
+// ============================================================================
+// Windows Direct3D 11 Implementation
+// ============================================================================
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use crate::native_engine::d3d11_renderer::{
+        compute_fit_rect, DeviceLossRecovery, COMPOSITE_LAYER_VS_HLSL, NV12_EFFECTS_PS_HLSL,
+    };
+    use crate::native_engine::queue::DecodedFrame;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+    use windows::core::{s, w, Interface, PCSTR};
+    use windows::Win32::Foundation::{
+        ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    };
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::{
+        ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+        ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
+        ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+        D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
+        D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
+        D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_TEX2D_SRV,
+        D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+        RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, HWND_NOTOPMOST, HWND_TOPMOST,
+        MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WNDCLASSW, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+
+    const OUTPUT_CLASS_NAME: windows::core::PCWSTR = w!("VJexaNativeD3d11Output");
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LayerTransformCb {
+        rect_ndc: [f32; 4],
+        mirror_uv: [f32; 2],
+        _pad: [f32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LayerEffectsCb {
+        opacity: f32,
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        invert_flag: f32,
+        _pad: [f32; 3],
+    }
+
+    #[allow(dead_code)]
+    struct DynamicTexture {
+        tex: ID3D11Texture2D,
+        srv: ID3D11ShaderResourceView,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    }
+
+    struct FrameTextures {
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+        plane0: DynamicTexture,
+        plane1: Option<DynamicTexture>,
+        plane2: Option<DynamicTexture>,
+    }
+
+    struct D3d11Pipeline {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        factory2: IDXGIFactory2,
+        swap_chain: Option<IDXGISwapChain1>,
+        rtv: Option<ID3D11RenderTargetView>,
+        vs: ID3D11VertexShader,
+        ps_nv12: ID3D11PixelShader,
+        ps_yuv420p: ID3D11PixelShader,
+        ps_bgra: ID3D11PixelShader,
+        sampler: ID3D11SamplerState,
+        blend_state: ID3D11BlendState,
+        cb_transform: ID3D11Buffer,
+        cb_effects: ID3D11Buffer,
+        frame_tex: Option<FrameTextures>,
+        width: u32,
+        height: u32,
+        adapter_name: String,
+        gpu_class: GpuClass,
+        is_hardware: bool,
+        nv12_srv_supported: bool,
+        has_frame: bool,
+    }
+
+    unsafe extern "system" fn output_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    fn ensure_window_class(hinstance: HINSTANCE) -> Result<(), String> {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(output_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: OUTPUT_CLASS_NAME,
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassW(&wc) };
+        if atom == 0 {
+            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            if err != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(format!("RegisterClassW failed: {:?}", err));
+            }
+        }
+        Ok(())
+    }
+
+    fn create_output_hwnd(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        always_on_top: bool,
+    ) -> Result<HWND, String> {
+        let hmod = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {}", e))?;
+        let hinstance = HINSTANCE(hmod.0);
+        ensure_window_class(hinstance)?;
+
+        let ex_style = if always_on_top {
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        } else {
+            WS_EX_TOOLWINDOW
+        };
+        let style = WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                OUTPUT_CLASS_NAME,
+                w!("VJexa Native Output"),
+                style,
+                x,
+                y,
+                width.max(320) as i32,
+                height.max(180) as i32,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW failed: {}", e))?;
+
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        Ok(hwnd)
+    }
+
+    fn compile_hlsl(source: &str, target: PCSTR) -> Result<ID3DBlob, String> {
+        let mut blob: Option<ID3DBlob> = None;
+        let mut err_blob: Option<ID3DBlob> = None;
+        let hr = unsafe {
+            D3DCompile(
+                source.as_ptr() as *const c_void,
+                source.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                target,
+                0,
+                0,
+                &mut blob,
+                Some(&mut err_blob),
+            )
+        };
+        if let Err(err) = hr {
+            let detail = if let Some(eb) = err_blob {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        eb.GetBufferPointer() as *const u8,
+                        eb.GetBufferSize(),
+                    )
+                };
+                String::from_utf8_lossy(bytes).trim().to_string()
+            } else {
+                err.to_string()
+            };
+            return Err(format!("HLSL compile failed ({:?}): {}", target, detail));
+        }
+        blob.ok_or_else(|| "HLSL compiler returned empty bytecode blob".to_string())
+    }
+
+    fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+        }
+    }
+
+    fn create_dynamic_texture(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<DynamicTexture, String> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width.max(1),
+            Height: height.max(1),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex_opt: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }
+            .map_err(|e| format!("CreateTexture2D failed: {}", e))?;
+        let tex = tex_opt.ok_or_else(|| "CreateTexture2D returned None".to_string())?;
+
+        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+        unsafe { device.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv_opt)) }
+            .map_err(|e| format!("CreateShaderResourceView failed: {}", e))?;
+        let srv = srv_opt.ok_or_else(|| "CreateShaderResourceView returned None".to_string())?;
+
+        Ok(DynamicTexture {
+            tex,
+            srv,
+            width,
+            height,
+            format,
+        })
+    }
+
+    fn upload_plane(
+        context: &ID3D11DeviceContext,
+        target: &DynamicTexture,
+        src: &[u8],
+        src_row_bytes: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        if src.len() < src_row_bytes.saturating_mul(rows) {
+            return Err("Decoded plane buffer shorter than expected".to_string());
+        }
+        let resource: ID3D11Resource = target
+            .tex
+            .cast()
+            .map_err(|e| format!("Cast texture to resource failed: {}", e))?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context
+                .Map(&resource, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map texture failed: {}", e))?;
+            let dst_pitch = mapped.RowPitch as usize;
+            let dst_base = mapped.pData as *mut u8;
+            if dst_base.is_null() {
+                context.Unmap(&resource, 0);
+                return Err("Mapped texture pointer was null".to_string());
+            }
+            let copy_len = src_row_bytes.min(dst_pitch);
+            for row in 0..rows {
+                let s_ptr = src.as_ptr().add(row * src_row_bytes);
+                let d_ptr = dst_base.add(row * dst_pitch);
+                ptr::copy_nonoverlapping(s_ptr, d_ptr, copy_len);
+            }
+            context.Unmap(&resource, 0);
+        }
+        Ok(())
+    }
+
+    fn create_constant_buffer<T: Copy>(device: &ID3D11Device) -> Result<ID3D11Buffer, String> {
+        let size = ((std::mem::size_of::<T>() + 15) / 16) * 16;
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: size as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut buf_opt: Option<ID3D11Buffer> = None;
+        unsafe { device.CreateBuffer(&desc, None, Some(&mut buf_opt)) }
+            .map_err(|e| format!("CreateBuffer failed: {}", e))?;
+        buf_opt.ok_or_else(|| "CreateBuffer returned None".to_string())
+    }
+
+    fn write_constant_buffer<T: Copy>(
+        context: &ID3D11DeviceContext,
+        buffer: &ID3D11Buffer,
+        value: &T,
+    ) -> Result<(), String> {
+        let resource: ID3D11Resource = buffer
+            .cast()
+            .map_err(|e| format!("Cast constant buffer failed: {}", e))?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context
+                .Map(&resource, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map constant buffer failed: {}", e))?;
+            if !mapped.pData.is_null() {
+                ptr::copy_nonoverlapping(
+                    value as *const T as *const u8,
+                    mapped.pData as *mut u8,
+                    std::mem::size_of::<T>(),
+                );
+            }
+            context.Unmap(&resource, 0);
+        }
+        Ok(())
+    }
+
+    impl D3d11Pipeline {
+        fn new() -> Result<Self, String> {
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            let mut device_opt: Option<ID3D11Device> = None;
+            let mut context_opt: Option<ID3D11DeviceContext> = None;
+            let mut is_hardware = true;
+
+            let flags_video = D3D11_CREATE_DEVICE_FLAG(
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
+            );
+            let mut hr = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    flags_video,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+            };
+            if hr.is_err() {
+                device_opt = None;
+                context_opt = None;
+                hr = unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        None,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device_opt),
+                        None,
+                        Some(&mut context_opt),
+                    )
+                };
+            }
+            if hr.is_err() {
+                is_hardware = false;
+                device_opt = None;
+                context_opt = None;
+                unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_WARP,
+                        None,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device_opt),
+                        None,
+                        Some(&mut context_opt),
+                    )
+                }
+                .map_err(|e| format!("D3D11CreateDevice failed (HW and WARP): {}", e))?;
+            }
+
+            let device = device_opt.ok_or_else(|| "D3D11 device was None".to_string())?;
+            let context = context_opt.ok_or_else(|| "D3D11 context was None".to_string())?;
+
+            let dxgi_device: IDXGIDevice = device
+                .cast()
+                .map_err(|e| format!("Cast IDXGIDevice failed: {}", e))?;
+            let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }
+                .map_err(|e| format!("GetAdapter failed: {}", e))?;
+            let desc = unsafe { adapter.GetDesc() }
+                .map_err(|e| format!("GetAdapterDesc failed: {}", e))?;
+            let name_len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let adapter_name = String::from_utf16_lossy(&desc.Description[..name_len]);
+            let gpu_class = GpuClass::from_adapter_name(&adapter_name);
+
+            let factory2: IDXGIFactory2 = unsafe { adapter.GetParent() }
+                .map_err(|e| format!("GetParent IDXGIFactory2 failed: {}", e))?;
+
+            let r8_support = unsafe { device.CheckFormatSupport(DXGI_FORMAT_R8_UNORM) }.unwrap_or(0);
+            let r8g8_support =
+                unsafe { device.CheckFormatSupport(DXGI_FORMAT_R8G8_UNORM) }.unwrap_or(0);
+            let tex2d_flag = D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32;
+            let nv12_srv_supported =
+                (r8_support & tex2d_flag) != 0 && (r8g8_support & tex2d_flag) != 0;
+
+            let vs_blob = compile_hlsl(COMPOSITE_LAYER_VS_HLSL, s!("vs_5_0"))?;
+            let ps_nv12_blob = compile_hlsl(NV12_EFFECTS_PS_HLSL, s!("ps_5_0"))?;
+            let ps_yuv_blob = compile_hlsl(YUV420P_EFFECTS_PS_HLSL, s!("ps_5_0"))?;
+            let ps_bgra_blob = compile_hlsl(BGRA_EFFECTS_PS_HLSL, s!("ps_5_0"))?;
+
+            let mut vs_opt: Option<ID3D11VertexShader> = None;
+            unsafe { device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs_opt)) }
+                .map_err(|e| format!("CreateVertexShader failed: {}", e))?;
+            let vs = vs_opt.ok_or_else(|| "VertexShader was None".to_string())?;
+
+            let mut ps_nv12_opt: Option<ID3D11PixelShader> = None;
+            unsafe {
+                device.CreatePixelShader(blob_bytes(&ps_nv12_blob), None, Some(&mut ps_nv12_opt))
+            }
+            .map_err(|e| format!("CreatePixelShader (NV12) failed: {}", e))?;
+            let ps_nv12 = ps_nv12_opt.ok_or_else(|| "NV12 PixelShader was None".to_string())?;
+
+            let mut ps_yuv_opt: Option<ID3D11PixelShader> = None;
+            unsafe {
+                device.CreatePixelShader(blob_bytes(&ps_yuv_blob), None, Some(&mut ps_yuv_opt))
+            }
+            .map_err(|e| format!("CreatePixelShader (YUV420p) failed: {}", e))?;
+            let ps_yuv420p = ps_yuv_opt.ok_or_else(|| "YUV420p PixelShader was None".to_string())?;
+
+            let mut ps_bgra_opt: Option<ID3D11PixelShader> = None;
+            unsafe {
+                device.CreatePixelShader(blob_bytes(&ps_bgra_blob), None, Some(&mut ps_bgra_opt))
+            }
+            .map_err(|e| format!("CreatePixelShader (BGRA) failed: {}", e))?;
+            let ps_bgra = ps_bgra_opt.ok_or_else(|| "BGRA PixelShader was None".to_string())?;
+
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler_opt: Option<ID3D11SamplerState> = None;
+            unsafe { device.CreateSamplerState(&sampler_desc, Some(&mut sampler_opt)) }
+                .map_err(|e| format!("CreateSamplerState failed: {}", e))?;
+            let sampler = sampler_opt.ok_or_else(|| "SamplerState was None".to_string())?;
+
+            let mut blend_desc = D3D11_BLEND_DESC::default();
+            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_SRC_ALPHA,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_ZERO,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend_opt: Option<ID3D11BlendState> = None;
+            unsafe { device.CreateBlendState(&blend_desc, Some(&mut blend_opt)) }
+                .map_err(|e| format!("CreateBlendState failed: {}", e))?;
+            let blend_state = blend_opt.ok_or_else(|| "BlendState was None".to_string())?;
+
+            let cb_transform = create_constant_buffer::<LayerTransformCb>(&device)?;
+            let cb_effects = create_constant_buffer::<LayerEffectsCb>(&device)?;
+
+            Ok(Self {
+                device,
+                context,
+                factory2,
+                swap_chain: None,
+                rtv: None,
+                vs,
+                ps_nv12,
+                ps_yuv420p,
+                ps_bgra,
+                sampler,
+                blend_state,
+                cb_transform,
+                cb_effects,
+                frame_tex: None,
+                width: 1920,
+                height: 1080,
+                adapter_name,
+                gpu_class,
+                is_hardware,
+                nv12_srv_supported,
+                has_frame: false,
+            })
+        }
+
+        fn attach_hwnd(&mut self, hwnd: HWND, width: u32, height: u32) -> Result<(), String> {
+            self.detach_swapchain();
+            let w = width.max(320);
+            let h = height.max(180);
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+            };
+            let sc = unsafe { self.factory2.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None) }
+                .map_err(|e| format!("CreateSwapChainForHwnd failed: {}", e))?;
+            self.swap_chain = Some(sc);
+            self.width = w;
+            self.height = h;
+            self.rebuild_rtv()?;
+            Ok(())
+        }
+
+        fn detach_swapchain(&mut self) {
+            unsafe {
+                self.context.OMSetRenderTargets(None, None);
+                self.context.ClearState();
+                self.context.Flush();
+            }
+            self.rtv = None;
+            self.swap_chain = None;
+        }
+
+        fn rebuild_rtv(&mut self) -> Result<(), String> {
+            let sc = self
+                .swap_chain
+                .as_ref()
+                .ok_or_else(|| "Swapchain not initialized".to_string())?;
+            let back_buffer: ID3D11Texture2D = unsafe { sc.GetBuffer(0) }
+                .map_err(|e| format!("SwapChain::GetBuffer failed: {}", e))?;
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            unsafe { self.device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv_opt)) }
+                .map_err(|e| format!("CreateRenderTargetView failed: {}", e))?;
+            self.rtv = rtv_opt;
+            Ok(())
+        }
+
+        fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+            let w = width.max(320);
+            let h = height.max(180);
+            if w == self.width && h == self.height && self.rtv.is_some() {
+                return Ok(());
+            }
+            if let Some(sc) = self.swap_chain.as_ref() {
+                unsafe {
+                    self.context.OMSetRenderTargets(None, None);
+                    self.rtv = None;
+                    sc.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+                        .map_err(|e| format!("ResizeBuffers failed: {}", e))?;
+                }
+                self.width = w;
+                self.height = h;
+                self.rebuild_rtv()?;
+            }
+            Ok(())
+        }
+
+        fn ensure_frame_textures(
+            &mut self,
+            width: u32,
+            height: u32,
+            format: PixelFormat,
+        ) -> Result<&FrameTextures, String> {
+            let needs_recreate = match self.frame_tex.as_ref() {
+                Some(ft) => ft.width != width || ft.height != height || ft.format != format,
+                None => true,
+            };
+            if needs_recreate {
+                let half_w = (width / 2).max(1);
+                let half_h = (height / 2).max(1);
+                let created = match format {
+                    PixelFormat::Nv12 => FrameTextures {
+                        format,
+                        width,
+                        height,
+                        plane0: create_dynamic_texture(&self.device, width, height, DXGI_FORMAT_R8_UNORM)?,
+                        plane1: Some(create_dynamic_texture(
+                            &self.device,
+                            half_w,
+                            half_h,
+                            DXGI_FORMAT_R8G8_UNORM,
+                        )?),
+                        plane2: None,
+                    },
+                    PixelFormat::Yuv420p => FrameTextures {
+                        format,
+                        width,
+                        height,
+                        plane0: create_dynamic_texture(&self.device, width, height, DXGI_FORMAT_R8_UNORM)?,
+                        plane1: Some(create_dynamic_texture(
+                            &self.device,
+                            half_w,
+                            half_h,
+                            DXGI_FORMAT_R8_UNORM,
+                        )?),
+                        plane2: Some(create_dynamic_texture(
+                            &self.device,
+                            half_w,
+                            half_h,
+                            DXGI_FORMAT_R8_UNORM,
+                        )?),
+                    },
+                    PixelFormat::Bgra8 => FrameTextures {
+                        format,
+                        width,
+                        height,
+                        plane0: create_dynamic_texture(
+                            &self.device,
+                            width,
+                            height,
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                        )?,
+                        plane1: None,
+                        plane2: None,
+                    },
+                    PixelFormat::Rgba8 => FrameTextures {
+                        format,
+                        width,
+                        height,
+                        plane0: create_dynamic_texture(
+                            &self.device,
+                            width,
+                            height,
+                            DXGI_FORMAT_R8G8B8A8_UNORM,
+                        )?,
+                        plane1: None,
+                        plane2: None,
+                    },
+                };
+                self.frame_tex = Some(created);
+            }
+            Ok(self.frame_tex.as_ref().unwrap())
+        }
+
+        fn upload_frame(&mut self, frame: &DecodedFrame) -> Result<(), String> {
+            let Some(data) = frame.data.as_ref() else {
+                return Ok(());
+            };
+            let w = frame.width as usize;
+            let h = frame.height as usize;
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            let ft = self.ensure_frame_textures(frame.width, frame.height, frame.format)?;
+            match frame.format {
+                PixelFormat::Nv12 => {
+                    let y_len = w * h;
+                    let half_h = (h + 1) / 2;
+                    let uv_row = ((w + 1) / 2) * 2;
+                    if data.len() < y_len + uv_row * half_h {
+                        return Err("NV12 frame buffer too small".to_string());
+                    }
+                    upload_plane(&self.context, &ft.plane0, &data[..y_len], w, h)?;
+                    if let Some(p1) = ft.plane1.as_ref() {
+                        let uv_slice = &data[y_len..y_len + uv_row * half_h];
+                        upload_plane(&self.context, p1, uv_slice, uv_row, half_h)?;
+                    }
+                }
+                PixelFormat::Yuv420p => {
+                    let y_len = w * h;
+                    let cw = (w + 1) / 2;
+                    let ch = (h + 1) / 2;
+                    let c_len = cw * ch;
+                    if data.len() < y_len + c_len * 2 {
+                        return Err("YUV420p frame buffer too small".to_string());
+                    }
+                    upload_plane(&self.context, &ft.plane0, &data[..y_len], w, h)?;
+                    if let Some(p1) = ft.plane1.as_ref() {
+                        upload_plane(&self.context, p1, &data[y_len..y_len + c_len], cw, ch)?;
+                    }
+                    if let Some(p2) = ft.plane2.as_ref() {
+                        upload_plane(
+                            &self.context,
+                            p2,
+                            &data[y_len + c_len..y_len + c_len * 2],
+                            cw,
+                            ch,
+                        )?;
+                    }
+                }
+                PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                    upload_plane(&self.context, &ft.plane0, data, w * 4, h)?;
+                }
+            }
+            self.has_frame = true;
+            Ok(())
+        }
+
+        fn render_and_present(
+            &mut self,
+            blackout: bool,
+            params: LayerRenderParams,
+            sync_interval: u32,
+        ) -> Result<(), (bool, String)> {
+            let Some(rtv) = self.rtv.as_ref() else {
+                return Ok(());
+            };
+            let Some(sc) = self.swap_chain.as_ref() else {
+                return Ok(());
+            };
+
+            unsafe {
+                self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+
+            if !blackout && self.has_frame {
+                if let Some(ft) = self.frame_tex.as_ref() {
+                    let fit = compute_fit_rect(
+                        ft.width,
+                        ft.height,
+                        self.width,
+                        self.height,
+                        params.cover,
+                    );
+                    let transform = LayerTransformCb {
+                        rect_ndc: viewport_to_ndc_rect(
+                            fit.x,
+                            fit.y,
+                            fit.width,
+                            fit.height,
+                            self.width,
+                            self.height,
+                        ),
+                        mirror_uv: [if params.mirror_x { -1.0 } else { 1.0 }, 1.0],
+                        _pad: [0.0, 0.0],
+                    };
+                    let effects = LayerEffectsCb {
+                        opacity: params.opacity.clamp(0.0, 1.0),
+                        brightness: params.brightness.clamp(0.0, 4.0),
+                        contrast: params.contrast.clamp(0.0, 4.0),
+                        saturation: params.saturation.clamp(0.0, 4.0),
+                        invert_flag: if params.invert { 1.0 } else { 0.0 },
+                        _pad: [0.0; 3],
+                    };
+                    if let Err(e) = write_constant_buffer(&self.context, &self.cb_transform, &transform) {
+                        return Err((false, e));
+                    }
+                    if let Err(e) = write_constant_buffer(&self.context, &self.cb_effects, &effects) {
+                        return Err((false, e));
+                    }
+
+                    let vp = D3D11_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: 0.0,
+                        Width: self.width as f32,
+                        Height: self.height as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+
+                    unsafe {
+                        self.context.RSSetViewports(Some(&[vp]));
+                        self.context.IASetInputLayout(None);
+                        self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                        self.context.VSSetShader(&self.vs, None);
+                        self.context.VSSetConstantBuffers(0, Some(&[Some(self.cb_transform.clone())]));
+                        self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb_effects.clone())]));
+                        self.context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                        self.context.OMSetBlendState(Some(&self.blend_state), None, 0xFFFF_FFFF);
+
+                        match ft.format {
+                            PixelFormat::Nv12 => {
+                                self.context.PSSetShader(&self.ps_nv12, None);
+                                let srvs = [
+                                    Some(ft.plane0.srv.clone()),
+                                    ft.plane1.as_ref().map(|p| p.srv.clone()),
+                                ];
+                                self.context.PSSetShaderResources(0, Some(&srvs));
+                            }
+                            PixelFormat::Yuv420p => {
+                                self.context.PSSetShader(&self.ps_yuv420p, None);
+                                let srvs = [
+                                    Some(ft.plane0.srv.clone()),
+                                    ft.plane1.as_ref().map(|p| p.srv.clone()),
+                                    ft.plane2.as_ref().map(|p| p.srv.clone()),
+                                ];
+                                self.context.PSSetShaderResources(0, Some(&srvs));
+                            }
+                            PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                                self.context.PSSetShader(&self.ps_bgra, None);
+                                let srvs = [Some(ft.plane0.srv.clone())];
+                                self.context.PSSetShaderResources(0, Some(&srvs));
+                            }
+                        }
+
+                        self.context.Draw(4, 0);
+                    }
+                }
+            }
+
+            let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
+            if hr.is_err() {
+                let device_lost = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+                return Err((device_lost, format!("SwapChain::Present failed: {:?}", hr)));
+            }
+            Ok(())
+        }
+    }
+
+    fn pump_window_messages() {
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).into() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    pub struct NativeD3d11Presenter {
+        tx: SyncSender<PresenterCommand>,
+        status: Arc<Mutex<NativeRendererStatus>>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl NativeD3d11Presenter {
+        pub fn spawn() -> Self {
+            let (tx, rx) = mpsc::sync_channel::<PresenterCommand>(32);
+            let status = Arc::new(Mutex::new(NativeRendererStatus {
+                d3d11_compiled: true,
+                ..NativeRendererStatus::default()
+            }));
+            let status_worker = Arc::clone(&status);
+            let join = thread::Builder::new()
+                .name("vjexa-d3d11-presenter".to_string())
+                .spawn(move || Self::render_loop(rx, status_worker))
+                .ok();
+            Self { tx, status, join }
+        }
+
+        fn render_loop(
+            rx: mpsc::Receiver<PresenterCommand>,
+            status: Arc<Mutex<NativeRendererStatus>>,
+        ) {
+            let mut pipeline: Option<D3d11Pipeline> = None;
+            let mut hwnd: Option<HWND> = None;
+            let mut frame_source: Option<Arc<DecodedFrameQueue>> = None;
+            let mut blackout = false;
+            let mut params = LayerRenderParams::default();
+            let mut recovery = DeviceLossRecovery::new(3);
+            let mut dirty = false;
+
+            loop {
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        PresenterCommand::OpenOutput {
+                            x,
+                            y,
+                            width,
+                            height,
+                            always_on_top,
+                        } => {
+                            if pipeline.is_none() {
+                                match D3d11Pipeline::new() {
+                                    Ok(p) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.device_created = true;
+                                            s.adapter_name = Some(p.adapter_name.clone());
+                                            s.gpu_class = Some(p.gpu_class);
+                                            s.is_hardware_adapter = p.is_hardware;
+                                            s.nv12_srv_supported = p.nv12_srv_supported;
+                                            s.last_error = None;
+                                        }
+                                        pipeline = Some(p);
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.device_created = false;
+                                            s.last_error = Some(err);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            if let Some(existing) = hwnd {
+                                unsafe {
+                                    let insert_after = if always_on_top {
+                                        HWND_TOPMOST
+                                    } else {
+                                        HWND_NOTOPMOST
+                                    };
+                                    let _ = SetWindowPos(
+                                        existing,
+                                        insert_after,
+                                        x,
+                                        y,
+                                        width.max(320) as i32,
+                                        height.max(180) as i32,
+                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                    );
+                                }
+                                if let Some(p) = pipeline.as_mut() {
+                                    if let Err(err) = p.resize(width, height) {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.last_error = Some(err);
+                                        }
+                                    }
+                                }
+                            } else {
+                                match create_output_hwnd(x, y, width, height, always_on_top) {
+                                    Ok(h) => {
+                                        hwnd = Some(h);
+                                        if let Some(p) = pipeline.as_mut() {
+                                            if let Err(err) = p.attach_hwnd(h, width, height) {
+                                                if let Ok(mut s) = status.lock() {
+                                                    s.swapchain_active = false;
+                                                    s.last_error = Some(err);
+                                                }
+                                            } else if let Ok(mut s) = status.lock() {
+                                                s.swapchain_active = true;
+                                                s.output_hwnd_active = true;
+                                                s.width = p.width;
+                                                s.height = p.height;
+                                                s.last_error = None;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.output_hwnd_active = false;
+                                            s.last_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            dirty = true;
+                        }
+                        PresenterCommand::ResizeOutput {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } => {
+                            if let Some(h) = hwnd {
+                                unsafe {
+                                    let _ = SetWindowPos(
+                                        h,
+                                        None,
+                                        x,
+                                        y,
+                                        width.max(320) as i32,
+                                        height.max(180) as i32,
+                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                    );
+                                }
+                            }
+                            if let Some(p) = pipeline.as_mut() {
+                                match p.resize(width, height) {
+                                    Ok(()) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.width = p.width;
+                                            s.height = p.height;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.last_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            dirty = true;
+                        }
+                        PresenterCommand::SetFrameSource(src) => {
+                            frame_source = src;
+                        }
+                        PresenterCommand::SetBlackout(val) => {
+                            blackout = val;
+                            dirty = true;
+                        }
+                        PresenterCommand::SetFitCover(cover) => {
+                            params.cover = cover;
+                            dirty = true;
+                        }
+                        PresenterCommand::SetMirror(mirror) => {
+                            params.mirror_x = mirror;
+                            dirty = true;
+                        }
+                        PresenterCommand::SetEffects {
+                            opacity,
+                            brightness,
+                            contrast,
+                            saturation,
+                            invert,
+                        } => {
+                            params.opacity = opacity;
+                            params.brightness = brightness;
+                            params.contrast = contrast;
+                            params.saturation = saturation;
+                            params.invert = invert;
+                            dirty = true;
+                        }
+                        PresenterCommand::CloseOutput => {
+                            if let Some(p) = pipeline.as_mut() {
+                                p.detach_swapchain();
+                            }
+                            if let Some(h) = hwnd.take() {
+                                unsafe {
+                                    let _ = DestroyWindow(h);
+                                }
+                            }
+                            if let Ok(mut s) = status.lock() {
+                                s.swapchain_active = false;
+                                s.output_hwnd_active = false;
+                            }
+                            dirty = false;
+                        }
+                        PresenterCommand::Shutdown => {
+                            if let Some(p) = pipeline.as_mut() {
+                                p.detach_swapchain();
+                            }
+                            pipeline = None;
+                            if let Some(h) = hwnd.take() {
+                                unsafe {
+                                    let _ = DestroyWindow(h);
+                                }
+                            }
+                            if let Ok(mut s) = status.lock() {
+                                s.swapchain_active = false;
+                                s.output_hwnd_active = false;
+                                s.device_created = false;
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                if hwnd.is_some() {
+                    pump_window_messages();
+                }
+
+                // Drain to newest available decoded frame to keep live VJ latency minimal
+                let mut latest_frame = None;
+                let mut dropped = 0u64;
+                if let Some(q) = frame_source.as_ref() {
+                    while let Some(f) = q.try_pop() {
+                        if latest_frame.is_some() {
+                            dropped += 1;
+                        }
+                        latest_frame = Some(f);
+                    }
+                }
+                if dropped > 0 {
+                    if let Ok(mut s) = status.lock() {
+                        s.dropped_late_frames = s.dropped_late_frames.saturating_add(dropped);
+                    }
+                }
+
+                if let Some(frame) = latest_frame {
+                    if let Some(p) = pipeline.as_mut() {
+                        match p.upload_frame(&frame) {
+                            Ok(()) => {
+                                dirty = true;
+                                if let Ok(mut s) = status.lock() {
+                                    s.last_frame_format = Some(frame.format);
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut s) = status.lock() {
+                                    s.last_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if dirty && hwnd.is_some() {
+                    if let Some(p) = pipeline.as_mut() {
+                        match p.render_and_present(blackout, params, 1) {
+                            Ok(()) => {
+                                dirty = false;
+                                recovery.record_recovered();
+                                if let Ok(mut s) = status.lock() {
+                                    s.presented_frames = s.presented_frames.saturating_add(1);
+                                }
+                            }
+                            Err((device_lost, err)) => {
+                                if device_lost && recovery.record_device_lost() {
+                                    let delay = Duration::from_millis(recovery.backoff_ms());
+                                    if let Ok(mut s) = status.lock() {
+                                        s.device_lost_recoveries =
+                                            s.device_lost_recoveries.saturating_add(1);
+                                        s.last_error = Some(format!(
+                                            "{} (recreating device, attempt {})",
+                                            err, recovery.attempts
+                                        ));
+                                    }
+                                    p.detach_swapchain();
+                                    pipeline = None;
+                                    let wake = Instant::now() + delay;
+                                    while Instant::now() < wake {
+                                        pump_window_messages();
+                                        thread::sleep(Duration::from_millis(16));
+                                    }
+                                    if let (Some(h), Ok(mut new_p)) = (hwnd, D3d11Pipeline::new()) {
+                                        let w = status.lock().map(|s| s.width).unwrap_or(1920);
+                                        let hh = status.lock().map(|s| s.height).unwrap_or(1080);
+                                        if new_p.attach_hwnd(h, w, hh).is_ok() {
+                                            if let Ok(mut s) = status.lock() {
+                                                s.device_created = true;
+                                                s.swapchain_active = true;
+                                                s.adapter_name = Some(new_p.adapter_name.clone());
+                                                s.is_hardware_adapter = new_p.is_hardware;
+                                                s.last_error = None;
+                                            }
+                                            pipeline = Some(new_p);
+                                            dirty = true;
+                                        }
+                                    }
+                                } else {
+                                    dirty = false;
+                                    if let Ok(mut s) = status.lock() {
+                                        s.swapchain_active = false;
+                                        s.last_error = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(if hwnd.is_some() { 4 } else { 16 }));
+                }
+            }
+        }
+
+        pub fn send(&self, cmd: PresenterCommand) -> Result<(), String> {
+            self.tx
+                .try_send(cmd)
+                .map_err(|_| "D3D11 presenter command channel full or closed".to_string())
+        }
+
+        pub fn status(&self) -> NativeRendererStatus {
+            self.status
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default()
+        }
+
+        pub fn shutdown(&mut self) {
+            let _ = self.tx.send(PresenterCommand::Shutdown);
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for NativeD3d11Presenter {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win_impl::NativeD3d11Presenter;
+
+// ============================================================================
+// Non-Windows Fallback Stub
+// ============================================================================
+
+#[cfg(not(windows))]
+pub struct NativeD3d11Presenter {
+    status: Arc<Mutex<NativeRendererStatus>>,
+}
+
+#[cfg(not(windows))]
+impl NativeD3d11Presenter {
+    pub fn spawn() -> Self {
+        Self {
+            status: Arc::new(Mutex::new(NativeRendererStatus {
+                d3d11_compiled: false,
+                last_error: Some(
+                    "Native Direct3D 11 renderer is only available on Windows.".to_string(),
+                ),
+                ..NativeRendererStatus::default()
+            })),
+        }
+    }
+
+    pub fn send(&self, _cmd: PresenterCommand) -> Result<(), String> {
+        Err("Native Direct3D 11 renderer is only available on Windows.".to_string())
+    }
+
+    pub fn status(&self) -> NativeRendererStatus {
+        self.status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn shutdown(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ndc_rect_maps_fullscreen_and_letterbox_correctly() {
+        let full = viewport_to_ndc_rect(0.0, 0.0, 1920.0, 1080.0, 1920, 1080);
+        assert!((full[0] - (-1.0)).abs() < 1e-4);
+        assert!((full[1] - 1.0).abs() < 1e-4);
+        assert!((full[2] - 2.0).abs() < 1e-4);
+        assert!((full[3] - (-2.0)).abs() < 1e-4);
+
+        let letterbox = viewport_to_ndc_rect(0.0, 135.0, 1920.0, 810.0, 1920, 1080);
+        assert!((letterbox[0] - (-1.0)).abs() < 1e-4);
+        assert!((letterbox[1] - 0.75).abs() < 1e-4);
+        assert!((letterbox[3] - (-1.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn extra_hlsl_shaders_have_valid_entry_points() {
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("tex_u"));
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("tex_v"));
+        assert!(BGRA_EFFECTS_PS_HLSL.contains("tex_rgba"));
+    }
+}
