@@ -260,9 +260,15 @@ export class PlaybackEngine {
         const playing = !el.paused && !el.ended;
         const ended = !layer.loop && el.ended;
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const durForStall = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+        const nearEnd = durForStall > 0 && el.currentTime >= durForStall - 0.15;
         if (
           layer.mediaType === 'video' &&
+          layer.playing &&
           playing &&
+          !el.seeking &&
+          !el.ended &&
+          !nearEnd &&
           (el.readyState >= 2 || el.currentTime > 0.05) &&
           !this.blackout
         ) {
@@ -283,30 +289,32 @@ export class PlaybackEngine {
             tracker.lastAdvanceAt = nowMs;
             tracker.recoveryAttempts += 1;
             const resumeAt = Number.isFinite(el.currentTime) ? el.currentTime : 0;
-            const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+            const dur = durForStall;
             if (tracker.recoveryAttempts === 1) {
-              // Attempt 1: soft resume when paused
-              if (el.paused) {
+              // Attempt 1: soft resume only if the element unexpectedly paused
+              if (el.paused && layer.playing && !layer.ended) {
                 el.play?.()?.catch?.(() => {});
               }
             } else if (tracker.recoveryAttempts === 2) {
-              // Attempt 2: micro-seek nudge to break stuck WebView2 Range/MediaFoundation buffers
-              if (el.readyState >= 2) {
-                const nudged = dur > 0 ? Math.min(dur - 0.05, resumeAt + 0.05) : resumeAt;
-                try {
-                  if (nudged > 0) {
+              // Attempt 2: forward-only micro-seek nudge away from EOF to unstick WebView2 buffers
+              if (el.readyState >= 2 && !el.seeking && layer.playing && !layer.ended) {
+                const canNudgeForward = dur === 0 || resumeAt + 0.05 < dur - 0.1;
+                if (canNudgeForward) {
+                  const nudged = resumeAt + 0.05;
+                  try {
                     el.currentTime = nudged;
                     tracker.lastTime = nudged;
+                  } catch {
+                    // ignore seek race
                   }
-                } catch {
-                  // ignore seek race
                 }
               }
-              el.play?.()?.catch?.(() => {});
-            } else if (tracker.recoveryAttempts === 3 && layer.sourceUrl) {
-              // Attempt 3: reload stream and restore exact playback position
+              if (layer.playing && !layer.ended && !this.blackout) {
+                el.play?.()?.catch?.(() => {});
+              }
+            } else if (tracker.recoveryAttempts === 3 && layer.sourceUrl && layer.playing && !layer.ended) {
+              // Attempt 3: reload stream and restore exact playback position only if still playing
               const targetLayerId = layer.id;
-              const shouldResume = layer.playing && !layer.ended && !this.blackout;
               this.reloadingLayerIds.add(targetLayerId);
               const onReady = () => {
                 this.reloadingLayerIds.delete(targetLayerId);
@@ -319,10 +327,11 @@ export class PlaybackEngine {
                 } catch {
                   // ignore seek race
                 }
-                if (shouldResume && !this.blackout && !cur.ended) {
-                  cur.playing = true;
+                if (cur.playing && !this.blackout && !cur.ended) {
                   el.play?.()?.catch?.(() => {});
                   this.emit();
+                } else {
+                  el.pause?.();
                 }
               };
               const controller = this.abortControllers.get(layer.id);

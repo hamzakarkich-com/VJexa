@@ -80,6 +80,7 @@ import {
   TRANSITION_TYPES,
   assetToClip,
   clearAutosave,
+  computeModePreferHw,
   createDeck,
   detectMediaType,
   downloadJsonFile,
@@ -93,6 +94,7 @@ import {
   loadAutosave,
   loadLocalPreferences,
   loadRecentProjects,
+  normalizeComputeMode,
   normalizeLayerEffects,
   normalizePermissions,
   normalizeSpeed,
@@ -142,10 +144,13 @@ import {
   nativeSavePreferences,
   nativeSaveProjectFile,
   nativeScanMediaFolder,
+  nativeSetComputeMode,
   resolveLocalMediaUrl,
   subscribeSceneSync,
 } from './lib/tauriBridge';
 import {
+  D3d11IpcQueue,
+  classifyD3d11HealthStatus,
   createD3d11SyncCache,
   planD3d11Sync,
   type D3d11SyncCache,
@@ -383,6 +388,7 @@ function VJexaStudio() {
     resolve: (allowed: boolean) => void;
   } | null>(null);
   const d3d11SyncCacheRef = useRef<D3d11SyncCache>(createD3d11SyncCache());
+  const d3d11IpcQueueRef = useRef<D3d11IpcQueue>(new D3d11IpcQueue());
   const exportInProgressRef = useRef(false);
   const exportAbortRef = useRef<AbortController | null>(null);
   const loadTokenRef = useRef(0);
@@ -643,6 +649,7 @@ function VJexaStudio() {
         engine.pushSyncSnapshot(true);
       } else if (msg.type === 'OUTPUT_CLOSED') {
         outputControllerRef.current.clearPending();
+        d3d11IpcQueueRef.current.invalidate();
         nativeOutputActiveRef.current = false;
         d3d11OutputActiveRef.current = false;
         d3d11ImageFallbackRef.current = false;
@@ -672,16 +679,19 @@ function VJexaStudio() {
         window.clearTimeout(statusTimerRef.current);
       }
       if (d3d11OutputActiveRef.current) {
-        void nativeRendererCloseOutput().catch(() => {});
-        void nativeEngineControl({ type: 'stop' });
+        d3d11IpcQueueRef.current.invalidate();
+        void d3d11IpcQueueRef.current.enqueueForce(async () => {
+          await nativeRendererCloseOutput().catch(() => {});
+          await nativeEngineControl({ type: 'stop' });
+        });
       }
       revokeAllBlobUrls();
     };
   }, [revokeAllBlobUrls]);
 
   // Lightweight health monitor while experimental D3D11 Output is open:
-  // if the GPU device/swapchain is lost permanently (e.g., driver reset or sleep/resume),
-  // fall back cleanly to WebView2 Output instead of leaving a black screen.
+  // - External window close (Alt+F4 / Task Manager): reset UI state cleanly without reopening WebView2.
+  // - Fatal GPU device/swapchain loss: fall back cleanly to WebView2 Output instead of a black screen.
   useEffect(() => {
     if (!d3d11OutputActive) return;
     let cancelled = false;
@@ -690,16 +700,30 @@ function VJexaStudio() {
       void nativeGetRendererStatus()
         .then(async (rStatus) => {
           if (cancelled || !d3d11OutputActiveRef.current || d3d11ImageFallbackRef.current) return;
-          if (!rStatus) return;
-          const fatalLoss = !rStatus.swapchainActive && Boolean(rStatus.lastError);
-          if (!fatalLoss) return;
+          const health = classifyD3d11HealthStatus(rStatus);
+          if (health === 'healthy') return;
+
           d3d11ImageFallbackRef.current = true;
+          d3d11IpcQueueRef.current.invalidate();
           try {
-            await nativeRendererCloseOutput().catch(() => {});
-            await nativeEngineControl({ type: 'stop' });
+            await d3d11IpcQueueRef.current.enqueueForce(async () => {
+              await nativeRendererCloseOutput().catch(() => {});
+              await nativeEngineControl({ type: 'stop' });
+            });
             d3d11SyncCacheRef.current = createD3d11SyncCache();
             d3d11OutputActiveRef.current = false;
             setD3d11OutputActive(false);
+
+            if (health === 'closed-externally') {
+              outputControllerRef.current.clearPending();
+              nativeOutputActiveRef.current = false;
+              outputOpenRef.current = false;
+              setNativeOutputActive(false);
+              setOutputOpen(false);
+              showStatus('Direct3D 11 Output closed', 2500);
+              return;
+            }
+
             const opened = await nativeOpenOutputWindow(
               settingsRef.current.selectedMonitorId,
               settingsRef.current.width,
@@ -713,7 +737,7 @@ function VJexaStudio() {
               setOutputOpen(true);
               engine.pushSyncSnapshot(true);
               showStatus(
-                `Direct3D 11 stopped (${rStatus.lastError}) — switched to WebView2 Output`,
+                `Direct3D 11 stopped (${rStatus?.lastError ?? 'device lost'}) — switched to WebView2 Output`,
                 6500
               );
             } else {
@@ -722,7 +746,7 @@ function VJexaStudio() {
               setNativeOutputActive(false);
               setOutputOpen(false);
               showStatus(
-                `Direct3D 11 stopped (${rStatus.lastError}) — output closed`,
+                `Direct3D 11 stopped (${rStatus?.lastError ?? 'device lost'}) — output closed`,
                 6500
               );
             }
@@ -754,6 +778,7 @@ function VJexaStudio() {
     if (needsWebViewOutput) {
       if (d3d11ImageFallbackRef.current) return;
       d3d11ImageFallbackRef.current = true;
+      d3d11IpcQueueRef.current.invalidate();
       const reasonLabel = hasVisibleAudioLayer(layers)
         ? 'audio visualizer layers'
         : 'image layers';
@@ -762,8 +787,10 @@ function VJexaStudio() {
       const outH = settings.height;
       void (async () => {
         try {
-          await nativeRendererCloseOutput().catch(() => {});
-          await nativeEngineControl({ type: 'stop' });
+          await d3d11IpcQueueRef.current.enqueueForce(async () => {
+            await nativeRendererCloseOutput().catch(() => {});
+            await nativeEngineControl({ type: 'stop' });
+          });
           d3d11SyncCacheRef.current = createD3d11SyncCache();
           d3d11OutputActiveRef.current = false;
           setD3d11OutputActive(false);
@@ -838,48 +865,62 @@ function VJexaStudio() {
     );
     d3d11SyncCacheRef.current = plan.nextCache;
 
+    const queue = d3d11IpcQueueRef.current;
+    const epoch = queue.currentEpoch();
+    const preferHw = computeModePreferHw(settings.computeMode);
+
     if (plan.setBlackout !== null) {
-      void nativeRendererSetBlackout(plan.setBlackout);
+      const nextBlackout = plan.setBlackout;
+      void queue.enqueue(() => nativeRendererSetBlackout(nextBlackout), epoch);
     }
     if (plan.setFitCover !== null) {
-      void nativeRendererSetFit(plan.setFitCover);
+      const nextCover = plan.setFitCover;
+      void queue.enqueue(() => nativeRendererSetFit(nextCover), epoch);
     }
     if (plan.setEffects) {
-      void nativeRendererSetEffects(plan.setEffects);
+      const nextEffects = plan.setEffects;
+      void queue.enqueue(() => nativeRendererSetEffects(nextEffects), epoch);
     }
     if (plan.stopMedia) {
-      void nativeEngineControl({ type: 'stop' });
+      void queue.enqueue(() => nativeEngineControl({ type: 'stop' }), epoch);
       return;
     }
     if (plan.openMedia) {
-      void nativeEngineOpen(
-        plan.openMedia.path,
-        true,
-        plan.openMedia.autoplay,
-        plan.openMedia.loopEnabled,
-        plan.openMedia.startMs
-      );
-      if (Math.abs(plan.openMedia.speed - 1) > 0.001) {
-        void nativeEngineControl({ type: 'set_speed', speed: plan.openMedia.speed });
-      }
+      const openReq = plan.openMedia;
+      void queue.enqueue(async () => {
+        const ok = await nativeEngineOpen(
+          openReq.path,
+          preferHw,
+          openReq.autoplay,
+          openReq.loopEnabled,
+          openReq.startMs
+        );
+        if (ok && Math.abs(openReq.speed - 1) > 0.001) {
+          await nativeEngineControl({ type: 'set_speed', speed: openReq.speed });
+        }
+      }, epoch);
       return;
     }
     if (plan.setLoop !== null) {
-      void nativeEngineControl({ type: 'set_loop', enabled: plan.setLoop });
+      const nextLoop = plan.setLoop;
+      void queue.enqueue(() => nativeEngineControl({ type: 'set_loop', enabled: nextLoop }), epoch);
     }
     if (plan.setSpeed !== null) {
-      void nativeEngineControl({ type: 'set_speed', speed: plan.setSpeed });
+      const nextSpeed = plan.setSpeed;
+      void queue.enqueue(() => nativeEngineControl({ type: 'set_speed', speed: nextSpeed }), epoch);
     }
     if (plan.setPlaying !== null) {
-      void nativeEngineControl({ type: plan.setPlaying ? 'play' : 'pause' });
+      const cmdType = plan.setPlaying ? 'play' : 'pause';
+      void queue.enqueue(() => nativeEngineControl({ type: cmdType }), epoch);
     }
     if (plan.seekMs !== null) {
-      void nativeEngineControl({ type: 'seek', position_ms: plan.seekMs });
+      const nextPos = plan.seekMs;
+      void queue.enqueue(() => nativeEngineControl({ type: 'seek', position_ms: nextPos }), epoch);
     } else if (plan.syncClock) {
-      void nativeRendererSyncClock(
-        plan.syncClock.positionMs,
-        plan.syncClock.playing,
-        plan.syncClock.speed
+      const nextClock = plan.syncClock;
+      void queue.enqueue(
+        () => nativeRendererSyncClock(nextClock.positionMs, nextClock.playing, nextClock.speed),
+        epoch
       );
     }
   }, [
@@ -888,6 +929,7 @@ function VJexaStudio() {
     blackout,
     masterOpacity,
     settings.fitMode,
+    settings.computeMode,
     settings.selectedMonitorId,
     settings.width,
     settings.height,
@@ -2087,6 +2129,8 @@ function VJexaStudio() {
           await new Promise((resolve) => window.setTimeout(resolve, 140));
           const rStatus = await nativeGetRendererStatus();
           if (rStatus?.d3d11Compiled && rStatus.deviceCreated && rStatus.swapchainActive && !rStatus.lastError) {
+            d3d11SyncCacheRef.current = createD3d11SyncCache();
+            d3d11IpcQueueRef.current.invalidate();
             d3d11OutputActiveRef.current = true;
             nativeOutputActiveRef.current = true;
             outputOpenRef.current = true;
@@ -2172,7 +2216,9 @@ function VJexaStudio() {
     outputOpenRef.current = true;
     setOutputOpen(true);
     window.setTimeout(() => {
-      outputOverlayRef.current?.requestFullscreen?.().catch(() => {});
+      if (outputOpenRef.current) {
+        outputOverlayRef.current?.requestFullscreen?.().catch(() => {});
+      }
     }, 30);
     showStatus('Fullscreen output active (press Esc to exit)', 3000);
     return true;
@@ -2181,15 +2227,12 @@ function VJexaStudio() {
   const performCloseOutput = useCallback(async (): Promise<boolean> => {
     let closeFailed = false;
     if (d3d11OutputActiveRef.current) {
+      d3d11IpcQueueRef.current.invalidate();
       try {
-        await nativeRendererCloseOutput();
-        await nativeEngineControl({ type: 'stop' });
-        d3d11SyncCacheRef.current = createD3d11SyncCache();
-        d3d11OutputActiveRef.current = false;
-        d3d11ImageFallbackRef.current = false;
-        nativeOutputActiveRef.current = false;
-        setD3d11OutputActive(false);
-        setNativeOutputActive(false);
+        await d3d11IpcQueueRef.current.enqueueForce(async () => {
+          await nativeRendererCloseOutput();
+          await nativeEngineControl({ type: 'stop' });
+        });
       } catch (err) {
         closeFailed = true;
         showStatus(
@@ -2198,6 +2241,13 @@ function VJexaStudio() {
             : 'Could not close Direct3D 11 output',
           5000
         );
+      } finally {
+        d3d11SyncCacheRef.current = createD3d11SyncCache();
+        d3d11OutputActiveRef.current = false;
+        d3d11ImageFallbackRef.current = false;
+        nativeOutputActiveRef.current = false;
+        setD3d11OutputActive(false);
+        setNativeOutputActive(false);
       }
     } else if (nativeOutputActiveRef.current) {
       try {
@@ -2260,6 +2310,16 @@ function VJexaStudio() {
       engine.setFadeMs(next.defaultTransitionMs);
       saveLocalPreferences(next);
       void nativeSavePreferences(next);
+      if (isTauriRuntime()) {
+        const nextMode = normalizeComputeMode(next.computeMode);
+        if (nextMode !== normalizeComputeMode(settingsRef.current.computeMode)) {
+          d3d11SyncCacheRef.current = createD3d11SyncCache();
+          void nativeSetComputeMode(nextMode);
+        }
+        if (next.outputEngine !== settingsRef.current.outputEngine) {
+          d3d11SyncCacheRef.current = createD3d11SyncCache();
+        }
+      }
       if (normalizePermissions(next.permissions).mic === 'deny' && audioReactOn) {
         setAudioReactOn(false);
       }

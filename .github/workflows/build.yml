@@ -418,7 +418,7 @@ jobs:
           - Version label: ``$env:BUILD_LABEL_VER``
           - Channel: **Stable** (automatically updated on every push to ``main``)
           - Installers (NSIS/MSI) bundle verified static LGPL FFmpeg & ffprobe binaries (BtbN/FFmpeg-Builds, LGPL v2.1+).
-          - Versioned releases remain clean under their own version tags (e.g. ``v0.2.1``, ``v1.0.0``).
+          - Versioned releases remain clean under their own version tags (e.g. ``v0.2.2``, ``v1.0.0``).
           "@
           Set-Content -Path "stable-notes.md" -Value $body -Encoding UTF8
           $global:LASTEXITCODE = 0

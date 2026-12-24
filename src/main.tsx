@@ -1,6 +1,7 @@
 import { lazy, StrictMode, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { isOutputWindow, isTauriRuntime } from './lib/tauriBridge';
 
 const App = lazy(() => import('./App.tsx'));
@@ -49,9 +50,11 @@ function Root() {
 
   if (outputMode) {
     return (
-      <Suspense fallback={<div className="fixed inset-0 bg-black" />}>
-        <RemoteOutputWindow />
-      </Suspense>
+      <ErrorBoundary title="Output window stopped unexpectedly">
+        <Suspense fallback={<div className="fixed inset-0 bg-black" />}>
+          <RemoteOutputWindow />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -66,14 +69,18 @@ function Root() {
   };
 
   return (
-    <Suspense fallback={<ViewFallback />}>
-      {studioMode ? <App /> : <LandingPage onLaunchStudio={launchStudio} />}
-    </Suspense>
+    <ErrorBoundary title="VJexa hit an unexpected error">
+      <Suspense fallback={<ViewFallback />}>
+        {studioMode ? <App /> : <LandingPage onLaunchStudio={launchStudio} />}
+      </Suspense>
+    </ErrorBoundary>
   );
 }
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <Root />
+    <ErrorBoundary>
+      <Root />
+    </ErrorBoundary>
   </StrictMode>
 );

@@ -254,3 +254,74 @@ export function evaluateSustainedDriftSeek(
     nextLastSeekAtMs: prev.lastSeekAtMs,
   };
 }
+
+export type D3d11HealthState = 'healthy' | 'closed-externally' | 'fatal-device-loss';
+
+/**
+ * Classifies a native D3D11 renderer status snapshot so the UI cleanly distinguishes
+ * a user closing the window externally (Alt+F4 / Task Manager) from a fatal GPU
+ * device/swapchain loss that should trigger WebView2 fallback.
+ */
+export function classifyD3d11HealthStatus(
+  status: {
+    swapchainActive: boolean;
+    outputHwndActive: boolean;
+    lastError?: string | null;
+  } | null
+): D3d11HealthState {
+  if (!status) return 'healthy';
+  if (!status.swapchainActive && Boolean(status.lastError)) {
+    return 'fatal-device-loss';
+  }
+  if (!status.outputHwndActive && !status.swapchainActive && !status.lastError) {
+    return 'closed-externally';
+  }
+  return 'healthy';
+}
+
+/**
+ * Strict FIFO async command serializer for native D3D11 / decoder IPC calls.
+ * Prevents races such as `set_speed`, `seek`, or `pause` arriving before an
+ * in-flight `openMedia` finishes creating the worker. Calling `invalidate()`
+ * increments the session epoch so stale queued commands from before a close
+ * or fallback are skipped immediately without running.
+ */
+export class D3d11IpcQueue {
+  private tail: Promise<void> = Promise.resolve();
+  private epoch = 0;
+
+  public currentEpoch(): number {
+    return this.epoch;
+  }
+
+  public invalidate(): number {
+    this.epoch += 1;
+    return this.epoch;
+  }
+
+  public enqueue(task: () => Promise<unknown> | void, expectedEpoch = this.epoch): Promise<void> {
+    const next = this.tail.then(async () => {
+      if (expectedEpoch !== this.epoch) return;
+      try {
+        await task();
+      } catch {
+        // Non-fatal individual IPC errors must never break the FIFO chain.
+      }
+    });
+    this.tail = next;
+    return next;
+  }
+
+  public enqueueForce(task: () => Promise<unknown> | void): Promise<void> {
+    const next = this.tail.then(async () => {
+      try {
+        await task();
+      } catch {
+        // Keep queue alive even when cleanup IPC rejects.
+      }
+    });
+    this.tail = next;
+    return next;
+  }
+}
+

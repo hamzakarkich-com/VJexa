@@ -415,6 +415,17 @@ export async function nativeRendererSetEffects(params: {
   }
 }
 
+export async function nativeSetComputeMode(mode: 'auto' | 'gpu' | 'cpu'): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    await internals.invoke('set_native_compute_mode', { mode });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function nativeRendererSyncClock(
   positionMs: number,
   playing: boolean,

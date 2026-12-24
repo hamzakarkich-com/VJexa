@@ -136,12 +136,17 @@ export function RemoteOutputWindow() {
 
     const syncElements = (snapshot: SceneSyncMessage) => {
       stateRef.current = snapshot;
-      if (snapshot.outputWidth && snapshot.outputHeight) {
-        setDims((prev) =>
-          prev.w === snapshot.outputWidth && prev.h === snapshot.outputHeight
-            ? prev
-            : { w: snapshot.outputWidth!, h: snapshot.outputHeight! }
-        );
+      if (
+        typeof snapshot.outputWidth === 'number' &&
+        Number.isFinite(snapshot.outputWidth) &&
+        snapshot.outputWidth > 0 &&
+        typeof snapshot.outputHeight === 'number' &&
+        Number.isFinite(snapshot.outputHeight) &&
+        snapshot.outputHeight > 0
+      ) {
+        const nextW = Math.round(clamp(snapshot.outputWidth, 320, 7680));
+        const nextH = Math.round(clamp(snapshot.outputHeight, 180, 4320));
+        setDims((prev) => (prev.w === nextW && prev.h === nextH ? prev : { w: nextW, h: nextH }));
       }
       const nextIds = new Set((snapshot.layers || []).map((l) => l.id));
 
@@ -161,6 +166,14 @@ export function RemoteOutputWindow() {
       for (const l of snapshot.layers || []) {
         if (l.mediaType === 'text' || l.mediaType === 'camera' || l.mediaType === 'audio') continue;
         let el = elementsRef.current.get(l.id);
+        if (
+          el &&
+          ((l.mediaType === 'video' && !(el instanceof HTMLVideoElement)) ||
+            (l.mediaType === 'image' && !(el instanceof HTMLImageElement)))
+        ) {
+          removeElement(l.id);
+          el = undefined;
+        }
         if (!el) {
           const controller = new AbortController();
           abortControllersRef.current.set(l.id, controller);
@@ -278,6 +291,7 @@ export function RemoteOutputWindow() {
             lastSeekSeqRef.current.set(l.id, l.seekSeq ?? 0);
             lastDriftSeekAtRef.current.delete(l.id);
           }
+          el.muted = true;
           el.loop = l.loop;
           const nextSpeed = normalizeSpeed(l.speed);
           if (Math.abs(el.playbackRate - nextSpeed) > 0.001) {
@@ -313,7 +327,9 @@ export function RemoteOutputWindow() {
             // never enters a keyframe seek-stutter loop.
             if (
               isExplicitSeek ||
-              (drift > DRIFT_SEEK_THRESHOLD_SEC && nowMs - lastDriftSeekAt >= DRIFT_SEEK_COOLDOWN_MS)
+              (!el.seeking &&
+                drift > DRIFT_SEEK_THRESHOLD_SEC &&
+                nowMs - lastDriftSeekAt >= DRIFT_SEEK_COOLDOWN_MS)
             ) {
               try {
                 el.currentTime = Number.isFinite(el.duration) && el.duration > 0
@@ -417,7 +433,7 @@ export function RemoteOutputWindow() {
         if (l.mediaType === 'video' && l.playing && !l.ended) {
           hasPlayingVideo = true;
           const el = elementsRef.current.get(l.id);
-          if (el instanceof HTMLVideoElement) {
+          if (el instanceof HTMLVideoElement && el.readyState >= 2 && !el.paused) {
             targets.push(el);
           }
         }

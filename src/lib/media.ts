@@ -145,6 +145,8 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   gridSize: 'normal',
   autosaveEnabled: true,
   outputEngine: 'webview2',
+  computeMode: 'auto',
+  ecoPreviewWhileOutputOpen: true,
   permissions: { ...DEFAULT_PERMISSIONS },
 };
 
@@ -156,6 +158,19 @@ const MAX_RECENT_PROJECTS = 8;
 export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
+}
+
+export function safeFiniteNumber(value: unknown, fallback: number): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
 }
 
 export function normalizeBlendMode(value: unknown): BlendMode {
@@ -188,13 +203,13 @@ export function normalizeSpeed(value: unknown): number {
 }
 
 export function normalizeLayerEffects(input?: Partial<LayerEffects> | null): LayerEffects {
-  const e = input ?? {};
+  const e = input && typeof input === 'object' ? input : {};
   return {
-    brightness: Math.round(clamp(Number(e.brightness ?? 100), 0, 200)),
-    contrast: Math.round(clamp(Number(e.contrast ?? 100), 0, 200)),
-    saturation: Math.round(clamp(Number(e.saturation ?? 100), 0, 200)),
-    hue: Math.round(clamp(Number(e.hue ?? 0), 0, 360)),
-    blur: Math.round(clamp(Number(e.blur ?? 0), 0, 20) * 10) / 10,
+    brightness: Math.round(clamp(safeFiniteNumber(e.brightness, 100), 0, 200)),
+    contrast: Math.round(clamp(safeFiniteNumber(e.contrast, 100), 0, 200)),
+    saturation: Math.round(clamp(safeFiniteNumber(e.saturation, 100), 0, 200)),
+    hue: Math.round(clamp(safeFiniteNumber(e.hue, 0), 0, 360)),
+    blur: Math.round(clamp(safeFiniteNumber(e.blur, 0), 0, 20) * 10) / 10,
     invert: Boolean(e.invert),
     mirror: Boolean(e.mirror),
   };
@@ -258,13 +273,17 @@ export function normalizeVisualizerConfig(
 }
 
 export function normalizeTextConfig(input?: Partial<TextLayerConfig> | null): TextLayerConfig {
-  const t = input ?? {};
+  const t = input && typeof input === 'object' ? input : {};
   return {
     text: typeof t.text === 'string' ? t.text : DEFAULT_TEXT_CONFIG.text,
-    fontSize: Math.round(clamp(Number(t.fontSize ?? DEFAULT_TEXT_CONFIG.fontSize), 18, 220)),
+    fontSize: Math.round(
+      clamp(safeFiniteNumber(t.fontSize, DEFAULT_TEXT_CONFIG.fontSize), 18, 220)
+    ),
     color: typeof t.color === 'string' && t.color ? t.color : DEFAULT_TEXT_CONFIG.color,
     bgColor: typeof t.bgColor === 'string' && t.bgColor ? t.bgColor : DEFAULT_TEXT_CONFIG.bgColor,
-    bgOpacity: Math.round(clamp(Number(t.bgOpacity ?? DEFAULT_TEXT_CONFIG.bgOpacity), 0, 100)),
+    bgOpacity: Math.round(
+      clamp(safeFiniteNumber(t.bgOpacity, DEFAULT_TEXT_CONFIG.bgOpacity), 0, 100)
+    ),
     align: t.align === 'left' || t.align === 'right' ? t.align : 'center',
     position: t.position === 'top' || t.position === 'center' ? t.position : 'bottom',
   };
@@ -726,19 +745,42 @@ export function probeAndThumbnail(
   });
 }
 
+export function normalizeComputeMode(raw?: unknown): 'auto' | 'gpu' | 'cpu' {
+  if (raw === 'gpu' || raw === 'cpu' || raw === 'auto') return raw;
+  return 'auto';
+}
+
+export function computeModePreferHw(mode?: 'auto' | 'gpu' | 'cpu'): boolean {
+  return normalizeComputeMode(mode) !== 'cpu';
+}
+
 export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): OutputSettings {
-  const s = input ?? {};
+  const s = input && typeof input === 'object' ? input : {};
   return {
-    width: Math.round(clamp(Number(s.width ?? DEFAULT_OUTPUT_SETTINGS.width), 320, 7680)),
-    height: Math.round(clamp(Number(s.height ?? DEFAULT_OUTPUT_SETTINGS.height), 180, 4320)),
+    width: Math.round(clamp(safeFiniteNumber(s.width, DEFAULT_OUTPUT_SETTINGS.width), 320, 7680)),
+    height: Math.round(clamp(safeFiniteNumber(s.height, DEFAULT_OUTPUT_SETTINGS.height), 180, 4320)),
     fitMode: s.fitMode === 'cover' ? 'cover' : 'contain',
-    defaultTransitionMs: Math.round(clamp(Number(s.defaultTransitionMs ?? DEFAULT_OUTPUT_SETTINGS.defaultTransitionMs), 0, 10000)),
-    selectedMonitorId: typeof s.selectedMonitorId === 'string' && s.selectedMonitorId ? s.selectedMonitorId : 'primary',
-    maxLayers: Math.round(clamp(Number(s.maxLayers ?? DEFAULT_OUTPUT_SETTINGS.maxLayers), 1, 16)),
+    defaultTransitionMs: Math.round(
+      clamp(
+        safeFiniteNumber(s.defaultTransitionMs, DEFAULT_OUTPUT_SETTINGS.defaultTransitionMs),
+        0,
+        10000
+      )
+    ),
+    selectedMonitorId:
+      typeof s.selectedMonitorId === 'string' && s.selectedMonitorId
+        ? s.selectedMonitorId
+        : 'primary',
+    maxLayers: Math.round(
+      clamp(safeFiniteNumber(s.maxLayers, DEFAULT_OUTPUT_SETTINGS.maxLayers), 1, 16)
+    ),
     confirmDeletes: typeof s.confirmDeletes === 'boolean' ? s.confirmDeletes : true,
     gridSize: normalizeGridSize(s.gridSize),
     autosaveEnabled: typeof s.autosaveEnabled === 'boolean' ? s.autosaveEnabled : true,
     outputEngine: s.outputEngine === 'd3d11' ? 'd3d11' : 'webview2',
+    computeMode: normalizeComputeMode(s.computeMode),
+    ecoPreviewWhileOutputOpen:
+      typeof s.ecoPreviewWhileOutputOpen === 'boolean' ? s.ecoPreviewWhileOutputOpen : true,
     permissions: normalizePermissions(s.permissions),
   };
 }
@@ -1010,100 +1052,142 @@ export function parseProjectJson(text: string): ProjectData {
     throw new Error('This file is not a valid VJexa project.');
   }
 
-  const decks: ProjectData['decks'] = raw.decks.map((d, dIdx) => ({
-    id: d.id || uid(),
-    name: typeof d.name === 'string' && d.name.trim() ? d.name : `Deck ${dIdx + 1}`,
-    clips: (Array.isArray(d.clips) ? d.clips : []).map((c) => {
-      const path = String(c.path || '');
-      const detected = detectMediaType(path);
-      const inferredType: MediaType =
-        c.mediaType === 'audio' || detected === 'audio'
-          ? 'audio'
-          : c.mediaType === 'image' || detected === 'image'
-            ? 'image'
-            : 'video';
-      return {
-        id: String(c.id || uid()),
-        assetId: String(c.assetId || uid()),
-        path,
-        name: String(c.name || stripExtension(getFileName(path)) || 'Untitled Clip'),
-        folder: String(c.folder || getFolderName(path)),
-        mediaType: inferredType,
-        extension: String(c.extension || getExtension(path)),
-        width: typeof c.width === 'number' && c.width > 0 ? c.width : undefined,
-        height: typeof c.height === 'number' && c.height > 0 ? c.height : undefined,
-        codec: typeof c.codec === 'string' ? c.codec : undefined,
-        hasAudio: typeof c.hasAudio === 'boolean' ? c.hasAudio : inferredType === 'audio' ? true : undefined,
-        duration: String(c.duration || (inferredType === 'image' ? 'Still' : '')),
-        durationSec: typeof c.durationSec === 'number' && c.durationSec >= 0 ? c.durationSec : 0,
-        volume: clamp(
-          typeof c.volume === 'number'
-            ? c.volume
-            : inferredType === 'video' || inferredType === 'audio'
-              ? 100
-              : 0,
-          0,
-          100
-        ),
-        opacity: clamp(typeof c.opacity === 'number' ? c.opacity : 100, 0, 100),
-        blendMode: normalizeBlendMode(c.blendMode),
-        loop: typeof c.loop === 'boolean' ? c.loop : false,
-        mute: Boolean(c.mute),
-        speed: normalizeSpeed(c.speed),
-        inPointSec:
-          typeof c.inPointSec === 'number' && Number.isFinite(c.inPointSec) && c.inPointSec >= 0
-            ? c.inPointSec
-            : undefined,
-        outPointSec:
-          typeof c.outPointSec === 'number' && Number.isFinite(c.outPointSec) && c.outPointSec > 0
-            ? c.outPointSec
-            : undefined,
-        effects: c.effects ? normalizeLayerEffects(c.effects as Partial<LayerEffects>) : undefined,
-        colorTag: normalizeColorTag(c.colorTag),
-        textConfig: c.textConfig
-          ? normalizeTextConfig(c.textConfig as Partial<TextLayerConfig>)
-          : undefined,
-        visualizerConfig: c.visualizerConfig
-          ? normalizeVisualizerConfig(c.visualizerConfig as Partial<VisualizerConfig>)
-          : inferredType === 'audio'
-            ? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' }
-            : undefined,
-        fav: Boolean(c.fav),
-      };
-    }),
-  }));
+  const rawDecks = (raw.decks as unknown[]).filter(
+    (d): d is { id?: unknown; name?: unknown; clips?: unknown } =>
+      Boolean(d && typeof d === 'object' && !Array.isArray(d))
+  );
+  if (rawDecks.length === 0) {
+    throw new Error('This file is not a valid VJexa project.');
+  }
 
-  const media: ProjectData['media'] = Array.isArray(raw.media)
-    ? raw.media.map((m) => {
-        const mPath = String(m.path || '');
-        const detected = detectMediaType(mPath);
+  const decks: ProjectData['decks'] = rawDecks.map((d, dIdx) => ({
+    id: typeof d.id === 'string' && d.id ? d.id : uid(),
+    name: typeof d.name === 'string' && d.name.trim() ? d.name : `Deck ${dIdx + 1}`,
+    clips: (Array.isArray(d.clips) ? (d.clips as unknown[]) : [])
+      .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && !Array.isArray(c)))
+      .map((c) => {
+        const path = typeof c.path === 'string' ? c.path : '';
+        const detected = detectMediaType(path);
         const inferredType: MediaType =
-          m.mediaType === 'audio' || detected === 'audio'
+          c.mediaType === 'audio' || detected === 'audio'
             ? 'audio'
-            : m.mediaType === 'image' || detected === 'image'
+            : c.mediaType === 'image' || detected === 'image'
               ? 'image'
               : 'video';
         return {
-          id: String(m.id || uid()),
-          path: mPath,
-          name: String(m.name || stripExtension(getFileName(mPath))),
-          folder: String(m.folder || getFolderName(mPath)),
+          id: typeof c.id === 'string' && c.id ? c.id : uid(),
+          assetId: typeof c.assetId === 'string' && c.assetId ? c.assetId : uid(),
+          path,
+          name:
+            typeof c.name === 'string' && c.name
+              ? c.name
+              : stripExtension(getFileName(path)) || 'Untitled Clip',
+          folder: typeof c.folder === 'string' && c.folder ? c.folder : getFolderName(path),
           mediaType: inferredType,
-          extension: String(m.extension || getExtension(mPath)),
-          width: typeof m.width === 'number' && m.width > 0 ? m.width : undefined,
-          height: typeof m.height === 'number' && m.height > 0 ? m.height : undefined,
-          codec: typeof m.codec === 'string' ? m.codec : undefined,
+          extension:
+            typeof c.extension === 'string' && c.extension ? c.extension : getExtension(path),
+          width:
+            typeof c.width === 'number' && Number.isFinite(c.width) && c.width > 0
+              ? c.width
+              : undefined,
+          height:
+            typeof c.height === 'number' && Number.isFinite(c.height) && c.height > 0
+              ? c.height
+              : undefined,
+          codec: typeof c.codec === 'string' ? c.codec : undefined,
           hasAudio:
-            typeof m.hasAudio === 'boolean'
-              ? m.hasAudio
+            typeof c.hasAudio === 'boolean'
+              ? c.hasAudio
               : inferredType === 'audio'
                 ? true
                 : undefined,
-          duration: String(m.duration || ''),
-          durationSec: typeof m.durationSec === 'number' && m.durationSec >= 0 ? m.durationSec : 0,
-          fav: Boolean(m.fav),
+          duration: typeof c.duration === 'string' ? c.duration : inferredType === 'image' ? 'Still' : '',
+          durationSec:
+            typeof c.durationSec === 'number' && Number.isFinite(c.durationSec) && c.durationSec >= 0
+              ? c.durationSec
+              : 0,
+          volume: clamp(
+            safeFiniteNumber(c.volume, inferredType === 'video' || inferredType === 'audio' ? 100 : 0),
+            0,
+            100
+          ),
+          opacity: clamp(safeFiniteNumber(c.opacity, 100), 0, 100),
+          blendMode: normalizeBlendMode(c.blendMode),
+          loop: typeof c.loop === 'boolean' ? c.loop : false,
+          mute: Boolean(c.mute),
+          speed: normalizeSpeed(c.speed),
+          inPointSec:
+            typeof c.inPointSec === 'number' && Number.isFinite(c.inPointSec) && c.inPointSec >= 0
+              ? c.inPointSec
+              : undefined,
+          outPointSec:
+            typeof c.outPointSec === 'number' && Number.isFinite(c.outPointSec) && c.outPointSec > 0
+              ? c.outPointSec
+              : undefined,
+          effects:
+            c.effects && typeof c.effects === 'object'
+              ? normalizeLayerEffects(c.effects as Partial<LayerEffects>)
+              : undefined,
+          colorTag: normalizeColorTag(c.colorTag),
+          textConfig:
+            c.textConfig && typeof c.textConfig === 'object'
+              ? normalizeTextConfig(c.textConfig as Partial<TextLayerConfig>)
+              : undefined,
+          visualizerConfig:
+            c.visualizerConfig && typeof c.visualizerConfig === 'object'
+              ? normalizeVisualizerConfig(c.visualizerConfig as Partial<VisualizerConfig>)
+              : inferredType === 'audio'
+                ? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' }
+                : undefined,
+          fav: Boolean(c.fav),
         };
-      })
+      }),
+  }));
+
+  const media: ProjectData['media'] = Array.isArray(raw.media)
+    ? raw.media
+        .filter((m): m is MediaAsset => Boolean(m && typeof m === 'object' && !Array.isArray(m)))
+        .map((m) => {
+          const mPath = typeof m.path === 'string' ? m.path : '';
+          const detected = detectMediaType(mPath);
+          const inferredType: MediaType =
+            m.mediaType === 'audio' || detected === 'audio'
+              ? 'audio'
+              : m.mediaType === 'image' || detected === 'image'
+                ? 'image'
+                : 'video';
+          return {
+            id: typeof m.id === 'string' && m.id ? m.id : uid(),
+            path: mPath,
+            name:
+              typeof m.name === 'string' && m.name ? m.name : stripExtension(getFileName(mPath)),
+            folder: typeof m.folder === 'string' && m.folder ? m.folder : getFolderName(mPath),
+            mediaType: inferredType,
+            extension:
+              typeof m.extension === 'string' && m.extension ? m.extension : getExtension(mPath),
+            width:
+              typeof m.width === 'number' && Number.isFinite(m.width) && m.width > 0
+                ? m.width
+                : undefined,
+            height:
+              typeof m.height === 'number' && Number.isFinite(m.height) && m.height > 0
+                ? m.height
+                : undefined,
+            codec: typeof m.codec === 'string' ? m.codec : undefined,
+            hasAudio:
+              typeof m.hasAudio === 'boolean'
+                ? m.hasAudio
+                : inferredType === 'audio'
+                  ? true
+                  : undefined,
+            duration: typeof m.duration === 'string' ? m.duration : '',
+            durationSec:
+              typeof m.durationSec === 'number' && Number.isFinite(m.durationSec) && m.durationSec >= 0
+                ? m.durationSec
+                : 0,
+            fav: Boolean(m.fav),
+          };
+        })
     : decks.flatMap((d) =>
         d.clips.map((c) => ({
           id: c.assetId,
@@ -1132,31 +1216,65 @@ export function parseProjectJson(text: string): ProjectData {
 
   const sanitizedSettings = sanitizeOutputSettings(raw.settings);
 
+  const normalizeLayerMediaType = (value: unknown, path: string): MediaType => {
+    if (value === 'video' || value === 'image' || value === 'text' || value === 'camera' || value === 'audio') {
+      return value;
+    }
+    return detectMediaType(path) ?? 'video';
+  };
+
   return {
     version: 2,
     appVersion: typeof raw.appVersion === 'string' ? raw.appVersion : undefined,
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : 'show.json',
     savedAt: typeof raw.savedAt === 'string' ? raw.savedAt : new Date().toISOString(),
     parallel: raw.parallel !== undefined ? Boolean(raw.parallel) : false,
-    masterOpacity: clamp(typeof raw.masterOpacity === 'number' ? raw.masterOpacity : 100, 0, 100),
-    masterVolume: clamp(typeof raw.masterVolume === 'number' ? raw.masterVolume : 100, 0, 100),
+    masterOpacity: clamp(safeFiniteNumber(raw.masterOpacity, 100), 0, 100),
+    masterVolume: clamp(safeFiniteNumber(raw.masterVolume, 100), 0, 100),
     masterMute: Boolean(raw.masterMute),
-    fadeMs:
-      typeof raw.fadeMs === 'number'
-        ? Math.round(clamp(raw.fadeMs, 0, 10000))
-        : sanitizedSettings.defaultTransitionMs,
+    fadeMs: Math.round(
+      clamp(safeFiniteNumber(raw.fadeMs, sanitizedSettings.defaultTransitionMs), 0, 10000)
+    ),
     settings: sanitizedSettings,
     media: dedupedMedia,
     decks,
     layers: Array.isArray(raw.layers)
       ? raw.layers
-          .filter((l): l is LayerState => Boolean(l && typeof l === 'object'))
-          .map((l) => ({
-            ...l,
-            volume: clamp(typeof l.volume === 'number' ? l.volume : 100, 0, 100),
-            opacity: clamp(typeof l.opacity === 'number' ? l.opacity : 100, 0, 100),
-            blendMode: normalizeBlendMode(l.blendMode),
-          }))
+          .filter((l): l is LayerState => Boolean(l && typeof l === 'object' && !Array.isArray(l)))
+          .map((l, idx) => {
+            const path = typeof l.path === 'string' ? l.path : '';
+            const mediaType = normalizeLayerMediaType(l.mediaType, path);
+            return {
+              ...l,
+              id: typeof l.id === 'string' && l.id ? l.id : uid(),
+              name: typeof l.name === 'string' && l.name.trim() ? l.name : `Layer ${idx + 1}`,
+              clipId: typeof l.clipId === 'string' ? l.clipId : null,
+              path,
+              mediaType,
+              zIndex: Math.round(safeFiniteNumber(l.zIndex, idx)),
+              enabled: typeof l.enabled === 'boolean' ? l.enabled : true,
+              loop: typeof l.loop === 'boolean' ? l.loop : false,
+              mute: Boolean(l.mute),
+              speed: normalizeSpeed(l.speed),
+              volume: clamp(safeFiniteNumber(l.volume, 100), 0, 100),
+              opacity: clamp(safeFiniteNumber(l.opacity, 100), 0, 100),
+              blendMode: normalizeBlendMode(l.blendMode),
+              effects:
+                l.effects && typeof l.effects === 'object'
+                  ? normalizeLayerEffects(l.effects)
+                  : undefined,
+              textConfig:
+                l.textConfig && typeof l.textConfig === 'object'
+                  ? normalizeTextConfig(l.textConfig)
+                  : undefined,
+              visualizerConfig:
+                l.visualizerConfig && typeof l.visualizerConfig === 'object'
+                  ? normalizeVisualizerConfig(l.visualizerConfig)
+                  : mediaType === 'audio'
+                    ? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' }
+                    : undefined,
+            };
+          })
       : [],
   };
 }

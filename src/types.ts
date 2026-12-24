@@ -193,6 +193,8 @@ export interface LayerState {
   error?: string;
 }
 
+export type ComputeMode = 'auto' | 'gpu' | 'cpu';
+
 export interface OutputSettings {
   width: number;
   height: number;
@@ -204,6 +206,8 @@ export interface OutputSettings {
   gridSize: GridSize;
   autosaveEnabled: boolean;
   outputEngine?: OutputEngineMode;
+  computeMode?: ComputeMode;
+  ecoPreviewWhileOutputOpen?: boolean;
   permissions?: MediaPermissions;
 }
 

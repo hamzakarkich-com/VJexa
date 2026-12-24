@@ -77,10 +77,38 @@ impl GpuClass {
     }
 }
 
+/// User-selectable decode & render compute policy for the native engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ComputeMode {
+    /// Prefer hardware D3D11VA + DXGI GPU, automatically falling back to software/WARP.
+    #[default]
+    Auto,
+    /// Strongly prefer hardware GPU decode & rendering (with honest error/fallback if unavailable).
+    Gpu,
+    /// Force CPU software FFmpeg decode & WARP software D3D11 rendering to eliminate GPU spikes.
+    Cpu,
+}
+
+impl ComputeMode {
+    pub fn prefer_hw_decode(self, gpu_class: GpuClass) -> bool {
+        match self {
+            Self::Cpu => false,
+            Self::Gpu => true,
+            Self::Auto => !matches!(gpu_class, GpuClass::Software),
+        }
+    }
+
+    pub fn prefer_warp(self) -> bool {
+        matches!(self, Self::Cpu)
+    }
+}
+
 /// Tuned resource budget shared by decoder queues and frame pacing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeEngineConfig {
     pub preferred_backend: EngineBackend,
+    pub compute_mode: ComputeMode,
     pub gpu_class: GpuClass,
     pub prefer_hw_decode: bool,
     pub max_queued_frames: usize,
@@ -94,8 +122,9 @@ impl NativeEngineConfig {
         if gpu_class.is_integrated() || matches!(gpu_class, GpuClass::Software) {
             Self {
                 preferred_backend: EngineBackend::Webview2Html5,
+                compute_mode: ComputeMode::Auto,
                 gpu_class,
-                prefer_hw_decode: !matches!(gpu_class, GpuClass::Software),
+                prefer_hw_decode: ComputeMode::Auto.prefer_hw_decode(gpu_class),
                 max_queued_frames: 4,
                 max_queue_bytes: 32 * 1024 * 1024,
                 pacing: FramePacingConfig::balanced_for_integrated_gpu(refresh_hz),
@@ -103,6 +132,7 @@ impl NativeEngineConfig {
         } else {
             Self {
                 preferred_backend: EngineBackend::Webview2Html5,
+                compute_mode: ComputeMode::Auto,
                 gpu_class,
                 prefer_hw_decode: true,
                 max_queued_frames: 6,
@@ -151,6 +181,7 @@ struct ManagerInner {
     texture_pool: GpuTexturePool,
     output_surface: CompositorSurface,
     last_playing: bool,
+    last_loop_enabled: bool,
     last_speed: f64,
     last_blackout: Option<bool>,
     last_fit_cover: Option<bool>,
@@ -181,6 +212,7 @@ impl NativeEngineManager {
                 texture_pool: GpuTexturePool::new(max_vram),
                 output_surface: CompositorSurface::new("output", 1920, 1080, 1.0, false),
                 last_playing: false,
+                last_loop_enabled: false,
                 last_speed: 1.0,
                 last_blackout: None,
                 last_fit_cover: None,
@@ -359,6 +391,8 @@ impl NativeEngineManager {
             .presenter
             .as_ref()
             .ok_or_else(|| "D3D11 presenter failed to initialize".to_string())?;
+        let compute_mode = guard.config.compute_mode;
+        presenter.send(PresenterCommand::SetComputeMode(compute_mode))?;
         presenter.send(PresenterCommand::SetFrameSource(frame_src))?;
         presenter.send(PresenterCommand::OpenOutput {
             x,
@@ -368,6 +402,39 @@ impl NativeEngineManager {
             always_on_top,
         })?;
         Ok(presenter.status())
+    }
+
+    /// Updates `Auto / GPU / CPU` mode dynamically, notifying D3D11 and restarting any
+    /// active FFmpeg decoder cleanly at the current position without zombie processes.
+    pub fn set_compute_mode(&self, mode: ComputeMode) -> Result<NativeEngineConfig, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        guard.config.compute_mode = mode;
+        guard.config.prefer_hw_decode = mode.prefer_hw_decode(guard.config.gpu_class);
+        let hw = guard.config.prefer_hw_decode;
+
+        if let Some(presenter) = guard.presenter.as_ref() {
+            let _ = presenter.send(PresenterCommand::SetComputeMode(mode));
+        }
+
+        if let Some(worker) = guard.decoder.as_ref() {
+            let ds = worker.status();
+            if let Some(active_path) = ds.path {
+                let is_playing = guard.last_playing;
+                let loop_enabled = guard.last_loop_enabled;
+                let _ = worker.send(DecoderCommand::Open {
+                    path: active_path,
+                    prefer_hw: hw,
+                    autoplay: is_playing,
+                    loop_enabled,
+                    start_ms: ds.position_ms,
+                });
+            }
+        }
+
+        Ok(guard.config)
     }
 
     /// Closes the native Direct3D 11 output window and releases swapchain resources.
@@ -518,14 +585,22 @@ impl NativeEngineManager {
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         let presenter_cmd = match &cmd {
             DecoderCommand::Open {
-                autoplay, start_ms, ..
+                autoplay,
+                loop_enabled,
+                start_ms,
+                ..
             } => {
                 guard.last_playing = *autoplay;
+                guard.last_loop_enabled = *loop_enabled;
                 Some(PresenterCommand::ResetClock {
                     position_ms: *start_ms,
                     playing: *autoplay,
                     speed: guard.last_speed,
                 })
+            }
+            DecoderCommand::SetLoop { enabled } => {
+                guard.last_loop_enabled = *enabled;
+                None
             }
             DecoderCommand::Play => {
                 guard.last_playing = true;
@@ -590,6 +665,7 @@ impl NativeEngineManager {
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         guard.last_playing = autoplay;
+        guard.last_loop_enabled = loop_enabled;
         let hw = prefer_hw.unwrap_or(guard.config.prefer_hw_decode);
         let speed = guard.last_speed;
         if let Some(presenter) = guard.presenter.as_ref() {
@@ -724,5 +800,20 @@ mod tests {
             mgr.decoder_status().expect("status").state,
             decoder::DecoderState::Idle
         );
+    }
+
+    #[test]
+    fn compute_mode_maps_hw_decode_and_warp_correctly() {
+        assert!(ComputeMode::Auto.prefer_hw_decode(GpuClass::DedicatedNvidia));
+        assert!(ComputeMode::Auto.prefer_hw_decode(GpuClass::IntegratedIntel));
+        assert!(!ComputeMode::Auto.prefer_hw_decode(GpuClass::Software));
+        assert!(!ComputeMode::Auto.prefer_warp());
+
+        assert!(ComputeMode::Gpu.prefer_hw_decode(GpuClass::Software));
+        assert!(!ComputeMode::Gpu.prefer_warp());
+
+        assert!(!ComputeMode::Cpu.prefer_hw_decode(GpuClass::DedicatedNvidia));
+        assert!(!ComputeMode::Cpu.prefer_hw_decode(GpuClass::IntegratedIntel));
+        assert!(ComputeMode::Cpu.prefer_warp());
     }
 }

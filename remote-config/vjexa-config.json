@@ -1,16 +1,21 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-23T12:00:00Z",
+  "updatedAt": "2026-12-24T00:00:00Z",
   "updatePolicy": {
-    "recommendedVersion": "0.2.1",
+    "recommendedVersion": "0.2.2",
     "minimumSafeVersion": null,
     "disabledVersions": [],
     "criticalVersions": [],
     "releaseNotesOverrides": {
+      "0.2.2": {
+        "title": "VJexa 0.2.2 — Native Runtime, Stability & Audio Visualizers",
+        "severity": "recommended",
+        "notes": "Bundles verified static LGPL FFmpeg/ffprobe binaries on Windows, fixes Direct3D 11 PTS pacing and clock sync, adds zero-copy image output with pre-scaled caching, introduces music/audio clip visualizers with custom dark permission dialogs, and hardens playback stability, async races, and error recovery across the rolling stable release channel."
+      },
       "0.2.1": {
         "title": "VJexa 0.2.1 — UI Polish & All-Release Notifications",
         "severity": "recommended",
-        "notes": "Complete UI/UX polish using the VJexa brand palette, uniform control sizing, dark native checkboxes and color swatches, compact clip-card overflow fix, Single-layer and Loop-off defaults, and notifications for all published releases including Nightly pre-releases."
+        "notes": "Complete UI/UX polish using the VJexa brand palette, uniform control sizing, dark native checkboxes and color swatches, compact clip-card overflow fix, Single-layer and Loop-off defaults, and notifications for all published releases."
       },
       "0.2.0": {
         "title": "VJexa 0.2.0 — Pre-1.0 Production Hardening",
@@ -21,14 +26,14 @@
   },
   "announcements": [
     {
-      "id": "vjexa-0-2-1-release",
-      "title": "VJexa 0.2.1",
-      "message": "Refined studio UI, Single-layer & Loop-off defaults, and update alerts for all releases including Nightly builds.",
-      "date": "2026-12-23",
+      "id": "vjexa-0-2-2-release",
+      "title": "VJexa 0.2.2",
+      "message": "Bundled FFmpeg runtime, PTS-paced Direct3D 11 output, zero-copy image display, audio visualizers, and stability hardening on the rolling stable release channel.",
+      "date": "2026-12-24",
       "severity": "feature",
       "active": true,
-      "linkUrl": "https://github.com/hamzakarkich-com/VJexa/releases",
-      "linkLabel": "View Releases"
+      "linkUrl": "https://github.com/hamzakarkich-com/VJexa/releases/tag/stable",
+      "linkLabel": "View Stable Release"
     }
   ]
 }

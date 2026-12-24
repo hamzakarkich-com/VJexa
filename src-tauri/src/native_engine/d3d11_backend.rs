@@ -169,6 +169,7 @@ pub enum PresenterCommand {
         saturation: f32,
         invert: bool,
     },
+    SetComputeMode(crate::native_engine::ComputeMode),
     CloseOutput,
     Shutdown,
 }
@@ -253,10 +254,10 @@ mod win_impl {
     const DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A_0007u32 as i32);
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-        RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, HWND_NOTOPMOST, HWND_TOPMOST,
-        MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WNDCLASSW, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsIconic, IsWindow,
+        PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, HWND_NOTOPMOST,
+        HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WNDCLASSW,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     const OUTPUT_CLASS_NAME: windows::core::PCWSTR = w!("VJexaNativeD3d11Output");
@@ -550,42 +551,48 @@ mod win_impl {
             context
                 .Map(&resource, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                 .map_err(|e| format!("Map constant buffer failed: {}", e))?;
-            if !mapped.pData.is_null() {
-                ptr::copy_nonoverlapping(
-                    value as *const T as *const u8,
-                    mapped.pData as *mut u8,
-                    std::mem::size_of::<T>(),
-                );
+            if mapped.pData.is_null() {
+                context.Unmap(&resource, 0);
+                return Err("Mapped constant buffer pointer was null".to_string());
             }
+            ptr::copy_nonoverlapping(
+                value as *const T as *const u8,
+                mapped.pData as *mut u8,
+                std::mem::size_of::<T>(),
+            );
             context.Unmap(&resource, 0);
         }
         Ok(())
     }
 
     impl D3d11Pipeline {
-        fn new() -> Result<Self, String> {
+        fn new(mode: crate::native_engine::ComputeMode) -> Result<Self, String> {
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
-            let mut is_hardware = true;
+            let mut is_hardware = !mode.prefer_warp();
 
             let flags_video = D3D11_CREATE_DEVICE_FLAG(
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
             );
-            let mut hr = unsafe {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    None,
-                    flags_video,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    None,
-                    Some(&mut context_opt),
-                )
+            let mut hr = if mode.prefer_warp() {
+                HRESULT(-1)
+            } else {
+                unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        None,
+                        flags_video,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device_opt),
+                        None,
+                        Some(&mut context_opt),
+                    )
+                }
             };
-            if hr.is_err() {
+            if !mode.prefer_warp() && hr.is_err() {
                 device_opt = None;
                 context_opt = None;
                 hr = unsafe {
@@ -1124,6 +1131,7 @@ mod win_impl {
             let mut recovery = DeviceLossRecovery::new(3);
             let mut dirty = false;
             let mut clock = PresentationClock::default();
+            let mut compute_mode = crate::native_engine::ComputeMode::Auto;
             let mut last_clock_tick = Instant::now();
             let mut fps_window_start = Instant::now();
             let mut fps_window_presents = 0u64;
@@ -1139,7 +1147,7 @@ mod win_impl {
                             always_on_top,
                         } => {
                             if pipeline.is_none() {
-                                match D3d11Pipeline::new() {
+                                match D3d11Pipeline::new(compute_mode) {
                                     Ok(p) => {
                                         if let Ok(mut s) = status.lock() {
                                             s.device_created = true;
@@ -1341,6 +1349,56 @@ mod win_impl {
                             params.invert = invert;
                             dirty = true;
                         }
+                        PresenterCommand::SetComputeMode(new_mode) => {
+                            if new_mode != compute_mode {
+                                compute_mode = new_mode;
+                                if let Some(mut old_p) = pipeline.take() {
+                                    let prev_w = old_p.width.max(320);
+                                    let prev_h = old_p.height.max(180);
+                                    old_p.detach_swapchain();
+                                    drop(old_p);
+                                    match D3d11Pipeline::new(compute_mode) {
+                                        Ok(mut new_p) => {
+                                            if let Some(h) = hwnd {
+                                                match new_p.attach_hwnd(h, prev_w, prev_h) {
+                                                    Ok(()) => {
+                                                        if let Ok(mut s) = status.lock() {
+                                                            s.device_created = true;
+                                                            s.swapchain_active = true;
+                                                            s.adapter_name =
+                                                                Some(new_p.adapter_name.clone());
+                                                            s.gpu_class = Some(new_p.gpu_class);
+                                                            s.is_hardware_adapter =
+                                                                new_p.is_hardware;
+                                                            s.nv12_srv_supported =
+                                                                new_p.nv12_srv_supported;
+                                                            s.last_error = None;
+                                                        }
+                                                        dirty = true;
+                                                    }
+                                                    Err(err) => {
+                                                        if let Ok(mut s) = status.lock() {
+                                                            s.swapchain_active = false;
+                                                            s.presented_fps = 0.0;
+                                                            s.last_error = Some(err);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            pipeline = Some(new_p);
+                                        }
+                                        Err(err) => {
+                                            if let Ok(mut s) = status.lock() {
+                                                s.device_created = false;
+                                                s.swapchain_active = false;
+                                                s.presented_fps = 0.0;
+                                                s.last_error = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         PresenterCommand::CloseOutput => {
                             if let Some(p) = pipeline.as_mut() {
                                 p.detach_swapchain();
@@ -1354,6 +1412,7 @@ mod win_impl {
                                 s.swapchain_active = false;
                                 s.output_hwnd_active = false;
                                 s.presented_fps = 0.0;
+                                s.last_error = None;
                             }
                             dirty = false;
                         }
@@ -1371,14 +1430,28 @@ mod win_impl {
                                 s.swapchain_active = false;
                                 s.output_hwnd_active = false;
                                 s.device_created = false;
+                                s.presented_fps = 0.0;
                             }
                             return;
                         }
                     }
                 }
 
-                if hwnd.is_some() {
+                if let Some(h) = hwnd {
                     pump_window_messages();
+                    if !unsafe { IsWindow(h).as_bool() } {
+                        if let Some(p) = pipeline.as_mut() {
+                            p.detach_swapchain();
+                        }
+                        hwnd = None;
+                        dirty = false;
+                        if let Ok(mut s) = status.lock() {
+                            s.swapchain_active = false;
+                            s.output_hwnd_active = false;
+                            s.presented_fps = 0.0;
+                            s.last_error = None;
+                        }
+                    }
                 }
 
                 // Advance true wall-clock presentation timer (paused / unanchored is a no-op).
@@ -1503,29 +1576,44 @@ mod win_impl {
                                         let mut recovered = false;
                                         let mut recover_err: Option<String> = None;
                                         if let Some(h) = hwnd {
-                                            match D3d11Pipeline::new() {
-                                                Ok(mut new_p) => {
-                                                    let w = status.lock().map(|s| s.width).unwrap_or(1920);
-                                                    let hh = status.lock().map(|s| s.height).unwrap_or(1080);
-                                                    match new_p.attach_hwnd(h, w, hh) {
-                                                        Ok(()) => {
-                                                            if let Ok(mut s) = status.lock() {
-                                                                s.device_created = true;
-                                                                s.swapchain_active = true;
-                                                                s.adapter_name = Some(new_p.adapter_name.clone());
-                                                                s.gpu_class = Some(new_p.gpu_class);
-                                                                s.is_hardware_adapter = new_p.is_hardware;
-                                                                s.nv12_srv_supported = new_p.nv12_srv_supported;
-                                                                s.last_error = None;
+                                            if unsafe { IsWindow(h).as_bool() } {
+                                                match D3d11Pipeline::new(compute_mode) {
+                                                    Ok(mut new_p) => {
+                                                        let w = status
+                                                            .lock()
+                                                            .map(|s| s.width)
+                                                            .unwrap_or(1920)
+                                                            .max(320);
+                                                        let hh = status
+                                                            .lock()
+                                                            .map(|s| s.height)
+                                                            .unwrap_or(1080)
+                                                            .max(180);
+                                                        match new_p.attach_hwnd(h, w, hh) {
+                                                            Ok(()) => {
+                                                                if let Ok(mut s) = status.lock() {
+                                                                    s.device_created = true;
+                                                                    s.swapchain_active = true;
+                                                                    s.adapter_name = Some(
+                                                                        new_p.adapter_name.clone(),
+                                                                    );
+                                                                    s.gpu_class =
+                                                                        Some(new_p.gpu_class);
+                                                                    s.is_hardware_adapter =
+                                                                        new_p.is_hardware;
+                                                                    s.nv12_srv_supported =
+                                                                        new_p.nv12_srv_supported;
+                                                                    s.last_error = None;
+                                                                }
+                                                                pipeline = Some(new_p);
+                                                                dirty = true;
+                                                                recovered = true;
                                                             }
-                                                            pipeline = Some(new_p);
-                                                            dirty = true;
-                                                            recovered = true;
+                                                            Err(e) => recover_err = Some(e),
                                                         }
-                                                        Err(e) => recover_err = Some(e),
                                                     }
+                                                    Err(e) => recover_err = Some(e),
                                                 }
-                                                Err(e) => recover_err = Some(e),
                                             }
                                         }
                                         if !recovered {
@@ -1544,7 +1632,14 @@ mod win_impl {
                                     }
                                 } else {
                                     dirty = false;
+                                    if device_lost {
+                                        p.detach_swapchain();
+                                        pipeline = None;
+                                    }
                                     if let Ok(mut s) = status.lock() {
+                                        if device_lost {
+                                            s.device_created = false;
+                                        }
                                         s.swapchain_active = false;
                                         s.presented_fps = 0.0;
                                         s.last_error = Some(err);
@@ -1554,7 +1649,12 @@ mod win_impl {
                         }
                     }
                 } else {
-                    let wait = if hwnd.is_some() { sleep_ms } else { 16 };
+                    let wait = match hwnd {
+                        Some(h) if unsafe { IsIconic(h).as_bool() } => 32,
+                        Some(_) if !clock.is_playing() => 16,
+                        Some(_) => sleep_ms,
+                        None => 16,
+                    };
                     thread::sleep(Duration::from_millis(wait));
                 }
             }

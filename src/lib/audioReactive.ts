@@ -165,6 +165,7 @@ export class AudioReactiveEngine {
   private smoothed = 0;
   private running = false;
   private startToken = 0;
+  private trackEndedCleanups: Array<() => void> = [];
 
   constructor() {
     this.waveData.fill(128);
@@ -229,6 +230,28 @@ export class AudioReactiveEngine {
       this.ctx = ctx;
       this.analyser = analyser;
       this.source = source;
+      const tracks =
+        typeof stream.getAudioTracks === 'function'
+          ? stream.getAudioTracks()
+          : typeof stream.getTracks === 'function'
+            ? stream.getTracks()
+            : [];
+      this.trackEndedCleanups = tracks.flatMap((track) => {
+        if (typeof track.addEventListener !== 'function') return [];
+        const onEnded = () => {
+          if (token === this.startToken && this.stream === stream) {
+            this.stop();
+          }
+        };
+        track.addEventListener('ended', onEnded, { once: true });
+        return [
+          () => {
+            if (typeof track.removeEventListener === 'function') {
+              track.removeEventListener('ended', onEnded);
+            }
+          },
+        ];
+      });
       if (this.freqData.length !== analyser.frequencyBinCount) {
         this.freqData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
       }
@@ -328,6 +351,12 @@ export class AudioReactiveEngine {
     this.smoothed = 0;
     this.freqData.fill(0);
     this.waveData.fill(128);
+    if (this.trackEndedCleanups.length > 0) {
+      for (const cleanup of this.trackEndedCleanups) {
+        cleanup();
+      }
+      this.trackEndedCleanups = [];
+    }
     if (this.source) {
       try {
         this.source.disconnect();

@@ -577,13 +577,12 @@ pub fn extract_ffmpeg_binaries_from_zip(
     let mut archive =
         ZipArchive::new(file).map_err(|e| format!("Invalid FFmpeg ZIP archive: {}", e))?;
 
-    let mut extracted = HashSet::new();
-    let mut ffmpeg_path: Option<PathBuf> = None;
-    let mut ffprobe_path: Option<PathBuf> = None;
-    let mut license_path: Option<PathBuf> = None;
-
+    // Pre-pass: validate every entry (zip-slip, symlinks, size cap) and confirm both
+    // required binaries exist BEFORE writing a single byte into `dest_dir`.
+    let mut planned: Vec<(usize, &'static str)> = Vec::new();
+    let mut planned_names = HashSet::new();
     for idx in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| format!("Could not read ZIP entry {}: {}", idx, e))?;
         let raw_name = entry.name().to_string();
@@ -611,13 +610,28 @@ pub fn extract_ffmpeg_binaries_from_zip(
                 raw_name
             ));
         }
-        if extracted.contains(target_name) {
-            continue;
+        if planned_names.insert(target_name) {
+            planned.push((idx, target_name));
         }
+    }
 
+    if !planned_names.contains("ffmpeg.exe") {
+        return Err("Verified archive did not contain ffmpeg.exe.".to_string());
+    }
+    if !planned_names.contains("ffprobe.exe") {
+        return Err("Verified archive did not contain ffprobe.exe.".to_string());
+    }
+
+    let mut ffmpeg_path: Option<PathBuf> = None;
+    let mut ffprobe_path: Option<PathBuf> = None;
+    let mut license_path: Option<PathBuf> = None;
+
+    for (idx, target_name) in planned {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("Could not read ZIP entry {}: {}", idx, e))?;
         let target_path = dest_dir.join(target_name);
         atomic_write_stream(&target_path, &mut entry, MAX_EXTRACTED_BINARY_BYTES)?;
-        extracted.insert(target_name);
 
         match target_name {
             "ffmpeg.exe" => ffmpeg_path = Some(target_path),

@@ -1105,6 +1105,14 @@ fn set_preferred_media_backend(
 }
 
 #[tauri::command]
+fn set_native_compute_mode(
+    state: tauri::State<'_, NativeEngineManager>,
+    mode: native_engine::ComputeMode,
+) -> Result<native_engine::NativeEngineConfig, String> {
+    state.set_compute_mode(mode)
+}
+
+#[tauri::command]
 fn native_engine_open(
     state: tauri::State<'_, NativeEngineManager>,
     path: String,
@@ -1277,6 +1285,7 @@ pub fn run() {
             sync_engine_snapshot,
             get_native_engine_status,
             set_preferred_media_backend,
+            set_native_compute_mode,
             native_engine_open,
             native_engine_control,
             native_engine_decoder_status,
