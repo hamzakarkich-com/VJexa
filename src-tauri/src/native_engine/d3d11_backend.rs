@@ -192,14 +192,14 @@ mod win_impl {
     use std::ptr;
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
-    use windows::core::{s, w, Interface, PCSTR};
+    use windows::core::{s, w, Interface, HRESULT, PCSTR};
     use windows::Win32::Foundation::{
         ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
     };
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{
         ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+        D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_SRV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
@@ -212,18 +212,21 @@ mod win_impl {
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
         D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
         D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_TEX2D_SRV,
-        D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
+        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
         DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED,
-        DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT,
+        DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
+
+    const DXGI_ERROR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A_0005u32 as i32);
+    const DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A_0007u32 as i32);
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
@@ -433,7 +436,7 @@ mod win_impl {
 
         let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
             Format: format,
-            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
             Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2D: D3D11_TEX2D_SRV {
                     MostDetailedMip: 0,
@@ -787,7 +790,7 @@ mod win_impl {
             width: u32,
             height: u32,
             format: PixelFormat,
-        ) -> Result<&FrameTextures, String> {
+        ) -> Result<(), String> {
             let needs_recreate = match self.frame_tex.as_ref() {
                 Some(ft) => ft.width != width || ft.height != height || ft.format != format,
                 None => true,
@@ -856,7 +859,7 @@ mod win_impl {
                 };
                 self.frame_tex = Some(created);
             }
-            Ok(self.frame_tex.as_ref().unwrap())
+            Ok(())
         }
 
         fn upload_frame(&mut self, frame: &DecodedFrame) -> Result<(), String> {
@@ -868,7 +871,10 @@ mod win_impl {
             if w == 0 || h == 0 {
                 return Ok(());
             }
-            let ft = self.ensure_frame_textures(frame.width, frame.height, frame.format)?;
+            self.ensure_frame_textures(frame.width, frame.height, frame.format)?;
+            let Some(ft) = self.frame_tex.as_ref() else {
+                return Ok(());
+            };
             match frame.format {
                 PixelFormat::Nv12 => {
                     let y_len = w * h;
@@ -1238,7 +1244,7 @@ mod win_impl {
                             if let Some(p) = pipeline.as_mut() {
                                 p.detach_swapchain();
                             }
-                            pipeline = None;
+                            drop(pipeline);
                             if let Some(h) = hwnd.take() {
                                 unsafe {
                                     let _ = DestroyWindow(h);
