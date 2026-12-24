@@ -1046,16 +1046,6 @@ mod tests {
             let q = DecodedFrameQueue::new(200, 1024 * 1024);
             let mut next_pts = 0.0_f64;
             for _ in 0..((fps * 2.0).round() as usize) {
-                q.push(DecodedFrame::gpu_surface_ref(
-                    0,
-                    0,
-                    1920,
-                    1080,
-                    PixelFormat::Nv12,
-                    1,
-                ));
-                // Replace with exact microsecond PTS via cpu_frame_us
-                let _ = q.try_pop();
                 q.push(DecodedFrame::cpu_frame_us(
                     next_pts.round() as u64,
                     dur_us.round() as u64,
