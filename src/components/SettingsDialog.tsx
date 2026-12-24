@@ -1,10 +1,22 @@
-import { useEffect, useState } from 'react';
-import { Cpu, Download, Keyboard, Monitor, SlidersHorizontal, X } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Cpu,
+  Download,
+  Keyboard,
+  Loader2,
+  Monitor,
+  RefreshCw,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import type {
   AvailableUpdateInfo,
   EngineCapabilities,
   EngineMetrics,
+  FfmpegInstallProgress,
   GridSize,
+  OutputEngineMode,
   OutputSettings,
   RemoteAnnouncement,
   ShortcutActionName,
@@ -20,7 +32,13 @@ import {
   eventToKeyString,
   findShortcutConflict,
 } from '../lib/shortcuts';
-import { isTauriRuntime, nativeCheckEngineCapabilities } from '../lib/tauriBridge';
+import {
+  formatBinarySourceLabel,
+  isTauriRuntime,
+  nativeCheckEngineCapabilities,
+  nativeInstallFfmpegRuntime,
+  subscribeFfmpegInstallProgress,
+} from '../lib/tauriBridge';
 import { UpdateCenterTab } from './UpdateCenter';
 import { DialogFrame } from './ui/DialogFrame';
 
@@ -67,17 +85,49 @@ export function SettingsDialog({
   const [recording, setRecording] = useState<ShortcutActionName | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
+  const [refreshingCaps, setRefreshingCaps] = useState(false);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
+  const [ffmpegProgress, setFfmpegProgress] = useState<FfmpegInstallProgress | null>(null);
+  const [ffmpegError, setFfmpegError] = useState<string | null>(null);
   const isTauri = isTauriRuntime();
+
+  const refreshCapabilities = useCallback(async () => {
+    setRefreshingCaps(true);
+    try {
+      const caps = await nativeCheckEngineCapabilities();
+      setCapabilities(caps);
+    } finally {
+      setRefreshingCaps(false);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
     nativeCheckEngineCapabilities().then((caps) => {
       if (active) setCapabilities(caps);
     });
+    const unsub = subscribeFfmpegInstallProgress((prog) => {
+      if (active) setFfmpegProgress(prog);
+    });
     return () => {
       active = false;
+      unsub();
     };
   }, []);
+
+  const handleInstallFfmpeg = async () => {
+    setFfmpegError(null);
+    setInstallingFfmpeg(true);
+    setFfmpegProgress({ stage: 'resolving', percent: 5, message: 'Starting verified FFmpeg setup...' });
+    try {
+      await nativeInstallFfmpegRuntime();
+      await refreshCapabilities();
+    } catch (err) {
+      setFfmpegError(err instanceof Error ? err.message : 'Failed to install FFmpeg runtime.');
+    } finally {
+      setInstallingFfmpeg(false);
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -283,6 +333,31 @@ export function SettingsDialog({
               </select>
             </div>
           </div>
+
+          <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5">
+            <label htmlFor="settings-output-engine" className="mb-1.5 block text-[12px] font-medium text-vj-text-secondary">
+              Output engine
+            </label>
+            <select
+              id="settings-output-engine"
+              value={draftSettings.outputEngine ?? 'webview2'}
+              onChange={(e) =>
+                setDraftSettings((s) => ({
+                  ...s,
+                  outputEngine: (e.target.value === 'd3d11' ? 'd3d11' : 'webview2') as OutputEngineMode,
+                }))
+              }
+              className="vj-select vj-select-lg"
+            >
+              <option value="webview2">WebView2 (Standard — Default)</option>
+              <option value="d3d11">Direct3D 11 (Native Experimental — Windows)</option>
+            </select>
+            <p className="mt-2 text-[11px] leading-relaxed text-vj-text-muted">
+              {(draftSettings.outputEngine ?? 'webview2') === 'd3d11'
+                ? 'Opens a native borderless Direct3D 11 output window driven by FFmpeg decoding (single active video layer + effects & blend modes). Falls back automatically to WebView2 if unavailable or if initialization fails.'
+                : 'Uses the proven multi-layer WebView2 HTML5 canvas compositor supporting video, image, text, camera, transitions, and blend modes.'}
+            </p>
+          </div>
         </div>
       )}
 
@@ -465,42 +540,81 @@ export function SettingsDialog({
 
       {tab === 'engine' && (
         <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[12px] font-medium text-vj-text-secondary">
+              Runtime &amp; decoder status
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshCapabilities()}
+              disabled={refreshingCaps || installingFfmpeg}
+              className="vj-btn vj-btn-secondary h-7 px-2.5 text-[11px]"
+            >
+              <RefreshCw className={`h-3 w-3 ${refreshingCaps ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
+
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {[
               {
                 label: 'Runtime',
                 value: isTauri ? 'Windows Desktop' : 'Web Browser',
+                badge: null as string | null,
               },
               {
-                label: 'Compositor',
-                value: isTauri ? 'WebView2 HTML5 Canvas2D' : 'Browser HTML5 Canvas2D',
+                label: 'Output engine selected',
+                value:
+                  (settings.outputEngine ?? 'webview2') === 'd3d11'
+                    ? 'Direct3D 11 (Experimental)'
+                    : 'WebView2 (Standard)',
+                badge: null as string | null,
               },
               {
-                label: 'FFmpeg (thumbnails)',
+                label: 'FFmpeg (thumbnails / decode)',
                 value: capabilities?.ffmpegAvailable
                   ? capabilities.ffmpegVersion || 'Detected'
                   : 'Not detected',
+                badge: capabilities ? formatBinarySourceLabel(capabilities.ffmpegSource) : null,
               },
               {
                 label: 'ffprobe (metadata)',
                 value: capabilities?.ffprobeAvailable
                   ? capabilities.ffprobeVersion || 'Detected'
                   : 'Not detected',
+                badge: capabilities ? formatBinarySourceLabel(capabilities.ffprobeSource) : null,
               },
               {
                 label: 'Active layers',
                 value: `${engineMetrics.activeLayers} (${engineMetrics.playingVideos} video playing, ${engineMetrics.imageLayers} image)`,
+                badge: null as string | null,
               },
               {
-                label: 'Hardware accel',
-                value: 'Not verified (HTML5 / WebView2)',
+                label: 'Hardware decode accel',
+                value: capabilities?.nativeHardwareAccelVerified
+                  ? 'Verified'
+                  : 'Not verified (HTML5 / subprocess)',
+                badge: null as string | null,
               },
             ].map((row) => (
               <div
                 key={row.label}
                 className="rounded-lg border border-vj-border bg-vj-canvas px-3.5 py-3"
               >
-                <div className="text-[11px] text-vj-text-muted">{row.label}</div>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-vj-text-muted">
+                  <span className="truncate">{row.label}</span>
+                  {row.badge && (
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        row.badge === 'Missing'
+                          ? 'bg-vj-danger-soft text-vj-danger-text'
+                          : 'bg-vj-primary-soft text-vj-primary-text'
+                      }`}
+                    >
+                      {row.badge}
+                    </span>
+                  )}
+                </div>
                 <div
                   title={row.value}
                   className="mt-1 truncate font-mono text-[12px] tabular-nums text-vj-text"
@@ -510,6 +624,122 @@ export function SettingsDialog({
               </div>
             ))}
           </div>
+
+          {isTauri && (
+            <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12px] font-medium text-vj-text">
+                    FFmpeg &amp; ffprobe Runtime
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-vj-text-muted">
+                    {capabilities?.ffmpegAvailable && capabilities?.ffprobeAvailable
+                      ? `Ready via ${formatBinarySourceLabel(capabilities.ffmpegSource)} — no PATH setup needed.`
+                      : 'Install verified static LGPL builds into VJexa app storage (no PATH changes).'}
+                  </div>
+                </div>
+                {capabilities?.ffmpegAvailable && capabilities?.ffprobeAvailable ? (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-vj-border-strong bg-vj-surface px-2.5 py-1 text-[11px] font-medium text-vj-primary-text">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Ready
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleInstallFfmpeg()}
+                    disabled={installingFfmpeg || !capabilities?.canAutoInstall}
+                    className="vj-btn vj-btn-primary h-8 px-3 text-[12px]"
+                  >
+                    {installingFfmpeg ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Installing...
+                      </>
+                    ) : (
+                      <>
+                        <Download className="h-3.5 w-3.5" />
+                        Install FFmpeg
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {installingFfmpeg && ffmpegProgress && (
+                <div className="mt-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-vj-text-secondary">
+                    <span className="truncate">{ffmpegProgress.message}</span>
+                    <span className="font-mono tabular-nums">{ffmpegProgress.percent}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-vj-surface">
+                    <div
+                      className="h-full bg-vj-primary transition-all duration-200"
+                      style={{ width: `${Math.max(0, Math.min(100, ffmpegProgress.percent))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {ffmpegError && (
+                <div
+                  role="alert"
+                  className="mt-2.5 rounded-md border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text"
+                >
+                  {ffmpegError}
+                </div>
+              )}
+            </div>
+          )}
+
+          {capabilities?.nativeRenderer && (
+            <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5">
+              <div className="mb-2 flex items-center justify-between gap-2 text-[12px] font-medium text-vj-text-secondary">
+                <span>Native Direct3D 11 diagnostics</span>
+                <span className="font-mono text-[10px] text-vj-text-muted">
+                  {capabilities.nativeRenderer.d3d11Compiled
+                    ? capabilities.nativeRenderer.swapchainActive
+                      ? 'Active'
+                      : 'Standby'
+                    : 'Windows only'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 font-mono text-[11px] tabular-nums text-vj-text-muted sm:grid-cols-2">
+                <div className="truncate" title={capabilities.nativeRenderer.adapterName ?? 'None'}>
+                  Adapter:{' '}
+                  <span className="text-vj-text">
+                    {capabilities.nativeRenderer.adapterName ?? 'Not initialized'}
+                  </span>
+                </div>
+                <div>
+                  Mode:{' '}
+                  <span className="text-vj-text">
+                    {capabilities.nativeRenderer.deviceCreated
+                      ? capabilities.nativeRenderer.isHardwareAdapter
+                        ? `Hardware (${capabilities.nativeRenderer.gpuClass ?? 'GPU'})`
+                        : 'WARP software'
+                      : 'Inactive'}
+                  </span>
+                </div>
+                <div>
+                  Presented:{' '}
+                  <span className="text-vj-primary-text">
+                    {capabilities.nativeRenderer.presentedFrames}
+                  </span>
+                </div>
+                <div>
+                  Dropped late:{' '}
+                  <span className={capabilities.nativeRenderer.droppedLateFrames > 0 ? 'text-vj-secondary-text' : 'text-vj-text'}>
+                    {capabilities.nativeRenderer.droppedLateFrames}
+                  </span>
+                </div>
+              </div>
+              {capabilities.nativeRenderer.lastError && (
+                <div className="mt-2 text-[11px] text-vj-danger-text">
+                  Last error: {capabilities.nativeRenderer.lastError}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="rounded-lg border border-vj-border bg-vj-canvas p-3.5">
             <div className="mb-2 text-[12px] font-medium text-vj-text-secondary">
@@ -539,10 +769,11 @@ export function SettingsDialog({
               Media Engine Transparency Note
             </div>
             <p className="text-[11px] leading-relaxed">
-              VJexa v{APP_VERSION} currently composites video and image layers with the
-              HTML5/WebView2 2D Canvas engine. While it supports multi-layer playback, blend modes,
-              crossfades, and secondary-monitor output, it is not equivalent to a dedicated native
-              libmpv or FFmpeg GPU shader engine for high-bitrate ProRes/HAP/4K live sets.
+              VJexa v{APP_VERSION} keeps the proven HTML5/WebView2 2D Canvas engine as the default
+              compositor and fallback, while offering selectable experimental Direct3D 11 native
+              output on Windows for single-video playback with GPU color effects and blend modes.
+              FFmpeg and ffprobe use LGPL v2.1+ static builds from BtbN/FFmpeg-Builds when bundled
+              or installed via Settings.
             </p>
             {capabilities && capabilities.notes.length > 0 && (
               <ul className="mt-2 list-disc space-y-1 pl-4 text-[11px] text-vj-text-secondary">

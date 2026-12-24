@@ -94,7 +94,7 @@ pub struct NativeRendererStatus {
     pub last_error: Option<String>,
 }
 
-/// Visual parameters applied on GPU via HLSL constant buffers.
+/// Visual parameters applied on GPU via HLSL constant buffers and blend states.
 #[derive(Debug, Clone, Copy)]
 pub struct LayerRenderParams {
     pub opacity: f32,
@@ -104,6 +104,8 @@ pub struct LayerRenderParams {
     pub invert: bool,
     pub mirror_x: bool,
     pub cover: bool,
+    /// 0 = normal, 1 = screen, 2 = add, 3 = multiply (matches `blend_mode_shader_id`).
+    pub blend_mode: u32,
 }
 
 impl Default for LayerRenderParams {
@@ -116,6 +118,7 @@ impl Default for LayerRenderParams {
             invert: false,
             mirror_x: false,
             cover: false,
+            blend_mode: 0,
         }
     }
 }
@@ -139,6 +142,7 @@ pub enum PresenterCommand {
     SetBlackout(bool),
     SetFitCover(bool),
     SetMirror(bool),
+    SetBlendMode(String),
     SetEffects {
         opacity: f32,
         brightness: f32,
@@ -205,8 +209,9 @@ mod win_impl {
         D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
         ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
         ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
-        D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_DEST_COLOR,
+        D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+        D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
         D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -285,7 +290,10 @@ mod win_impl {
         ps_yuv420p: ID3D11PixelShader,
         ps_bgra: ID3D11PixelShader,
         sampler: ID3D11SamplerState,
-        blend_state: ID3D11BlendState,
+        blend_normal: ID3D11BlendState,
+        blend_screen: ID3D11BlendState,
+        blend_add: ID3D11BlendState,
+        blend_multiply: ID3D11BlendState,
         cb_transform: ID3D11Buffer,
         cb_effects: ID3D11Buffer,
         frame_tex: Option<FrameTextures>,
@@ -668,21 +676,35 @@ mod win_impl {
                 .map_err(|e| format!("CreateSamplerState failed: {}", e))?;
             let sampler = sampler_opt.ok_or_else(|| "SamplerState was None".to_string())?;
 
-            let mut blend_desc = D3D11_BLEND_DESC::default();
-            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: true.into(),
-                SrcBlend: D3D11_BLEND_SRC_ALPHA,
-                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ONE,
-                DestBlendAlpha: D3D11_BLEND_ZERO,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            };
-            let mut blend_opt: Option<ID3D11BlendState> = None;
-            unsafe { device.CreateBlendState(&blend_desc, Some(&mut blend_opt)) }
-                .map_err(|e| format!("CreateBlendState failed: {}", e))?;
-            let blend_state = blend_opt.ok_or_else(|| "BlendState was None".to_string())?;
+            fn make_blend(
+                device: &ID3D11Device,
+                src: D3D11_BLEND,
+                dst: D3D11_BLEND,
+            ) -> Result<ID3D11BlendState, String> {
+                let mut desc = D3D11_BLEND_DESC::default();
+                desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    SrcBlend: src,
+                    DestBlend: dst,
+                    BlendOp: D3D11_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D11_BLEND_ONE,
+                    DestBlendAlpha: D3D11_BLEND_ZERO,
+                    BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                    RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+                let mut out: Option<ID3D11BlendState> = None;
+                unsafe { device.CreateBlendState(&desc, Some(&mut out)) }
+                    .map_err(|e| format!("CreateBlendState failed: {}", e))?;
+                out.ok_or_else(|| "BlendState was None".to_string())
+            }
+
+            let blend_normal =
+                make_blend(&device, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA)?;
+            let blend_screen =
+                make_blend(&device, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR)?;
+            let blend_add = make_blend(&device, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE)?;
+            let blend_multiply =
+                make_blend(&device, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA)?;
 
             let cb_transform = create_constant_buffer::<LayerTransformCb>(&device)?;
             let cb_effects = create_constant_buffer::<LayerEffectsCb>(&device)?;
@@ -698,7 +720,10 @@ mod win_impl {
                 ps_yuv420p,
                 ps_bgra,
                 sampler,
-                blend_state,
+                blend_normal,
+                blend_screen,
+                blend_add,
+                blend_multiply,
                 cb_transform,
                 cb_effects,
                 frame_tex: None,
@@ -990,7 +1015,13 @@ mod win_impl {
                         self.context.VSSetConstantBuffers(0, Some(&[Some(self.cb_transform.clone())]));
                         self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb_effects.clone())]));
                         self.context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-                        self.context.OMSetBlendState(Some(&self.blend_state), None, 0xFFFF_FFFF);
+                        let active_blend = match params.blend_mode {
+                            1 => &self.blend_screen,
+                            2 => &self.blend_add,
+                            3 => &self.blend_multiply,
+                            _ => &self.blend_normal,
+                        };
+                        self.context.OMSetBlendState(Some(active_blend), None, 0xFFFF_FFFF);
 
                         match ft.format {
                             PixelFormat::Nv12 => {
@@ -1209,6 +1240,11 @@ mod win_impl {
                         }
                         PresenterCommand::SetMirror(mirror) => {
                             params.mirror_x = mirror;
+                            dirty = true;
+                        }
+                        PresenterCommand::SetBlendMode(mode) => {
+                            params.blend_mode =
+                                crate::native_engine::d3d11_renderer::blend_mode_shader_id(&mode);
                             dirty = true;
                         }
                         PresenterCommand::SetEffects {

@@ -16,11 +16,12 @@ use compositor::{CompositorSurface, GpuTexturePool};
 use d3d11_backend::{NativeD3d11Presenter, NativeRendererStatus, PresenterCommand};
 use d3d11_renderer::FramePacingConfig;
 use decoder::{
-    probe_ffmpeg_hwaccels, DecoderCommand, DecoderStatus, DecoderWorker, FfmpegHwProbe,
+    probe_ffmpeg_hwaccels_with_dir, DecoderCommand, DecoderStatus, DecoderWorker, FfmpegHwProbe,
 };
-use runtime::{discover_runtime_tools, RuntimeToolPaths};
+use runtime::{discover_runtime_tools_with_dir, RuntimeToolPaths};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Environment variable selecting the internal backend preference.
@@ -143,6 +144,7 @@ pub struct NativeEngineStatus {
 
 struct ManagerInner {
     config: NativeEngineConfig,
+    app_managed_dir: Option<PathBuf>,
     ffmpeg_probe: FfmpegHwProbe,
     decoder: Option<DecoderWorker>,
     presenter: Option<NativeD3d11Presenter>,
@@ -168,6 +170,7 @@ impl NativeEngineManager {
         Self {
             inner: Mutex::new(ManagerInner {
                 config,
+                app_managed_dir: None,
                 ffmpeg_probe: FfmpegHwProbe::default(),
                 decoder: None,
                 presenter: None,
@@ -177,8 +180,22 @@ impl NativeEngineManager {
         }
     }
 
+    pub fn set_app_managed_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.app_managed_dir = Some(dir);
+        }
+    }
+
+    pub fn app_managed_dir(&self) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.app_managed_dir.clone())
+    }
+
     pub fn runtime_tools(&self) -> RuntimeToolPaths {
-        discover_runtime_tools()
+        let dir = self.app_managed_dir();
+        discover_runtime_tools_with_dir(dir.as_deref())
     }
 
     /// Keeps surface dimensions and GPU texture pool metadata aligned with EngineSnapshot
@@ -234,7 +251,8 @@ impl NativeEngineManager {
 
     pub fn status(&self, refresh_probe: bool) -> Result<NativeEngineStatus, String> {
         if refresh_probe {
-            let probe = probe_ffmpeg_hwaccels();
+            let dir = self.app_managed_dir();
+            let probe = probe_ffmpeg_hwaccels_with_dir(dir.as_deref());
             let mut guard = self
                 .inner
                 .lock()
@@ -291,7 +309,13 @@ impl NativeEngineManager {
         if guard.decoder.is_none() {
             let max_frames = guard.config.max_queued_frames;
             let max_bytes = guard.config.max_queue_bytes;
-            guard.decoder = Some(DecoderWorker::spawn(max_frames, max_bytes, 16));
+            let managed_dir = guard.app_managed_dir.clone();
+            guard.decoder = Some(DecoderWorker::spawn_with_app_dir(
+                max_frames,
+                max_bytes,
+                16,
+                managed_dir,
+            ));
         }
         if let (Some(worker), Some(presenter)) = (guard.decoder.as_ref(), guard.presenter.as_ref()) {
             let _ = presenter.send(PresenterCommand::SetFrameSource(Some(worker.frame_queue())));
@@ -381,6 +405,46 @@ impl NativeEngineManager {
             presenter.send(PresenterCommand::SetFitCover(cover))?;
         }
         Ok(())
+    }
+
+    pub fn set_native_effects(
+        &self,
+        opacity: f32,
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+        invert: bool,
+        mirror_x: bool,
+        blend_mode: &str,
+    ) -> Result<(), String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetEffects {
+                opacity: opacity.clamp(0.0, 1.0),
+                brightness: brightness.clamp(0.0, 4.0),
+                contrast: contrast.clamp(0.0, 4.0),
+                saturation: saturation.clamp(0.0, 4.0),
+                invert,
+            })?;
+            presenter.send(PresenterCommand::SetMirror(mirror_x))?;
+            presenter.send(PresenterCommand::SetBlendMode(
+                blend_mode.trim().to_ascii_lowercase(),
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Re-initializes the probe cache and returns updated tool paths using `dir`.
+    pub fn refresh_after_runtime_install(&self, dir: &Path) -> RuntimeToolPaths {
+        let probe = probe_ffmpeg_hwaccels_with_dir(Some(dir));
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.app_managed_dir = Some(dir.to_path_buf());
+            guard.ffmpeg_probe = probe;
+        }
+        discover_runtime_tools_with_dir(Some(dir))
     }
 
     /// Sends a control command (Open, Play, Pause, Seek, SetLoop, SetSpeed, Stop, Shutdown)

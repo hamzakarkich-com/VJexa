@@ -6,9 +6,9 @@
 //! pause/resume, and automatic D3D11VA -> software fallback.
 
 use super::queue::{AvSyncClock, DecodedFrame, DecodedFrameQueue, PixelFormat, QueueMetrics};
-use super::runtime::discover_runtime_tools;
+use super::runtime::discover_runtime_tools_with_dir;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -218,9 +218,9 @@ fn safe_media_arg(file_path: &str) -> String {
     }
 }
 
-/// Probes host or bundled `ffmpeg` without blocking the UI thread or flashing a console window.
-pub fn probe_ffmpeg_hwaccels() -> FfmpegHwProbe {
-    let tools = discover_runtime_tools();
+/// Probes host, bundled, or app-managed `ffmpeg` without blocking the UI thread.
+pub fn probe_ffmpeg_hwaccels_with_dir(app_managed_dir: Option<&Path>) -> FfmpegHwProbe {
+    let tools = discover_runtime_tools_with_dir(app_managed_dir);
     let program = tools.ffmpeg.program_or_default("ffmpeg");
     match hidden_cmd(program)
         .args(["-hide_banner", "-hwaccels"])
@@ -238,6 +238,11 @@ pub fn probe_ffmpeg_hwaccels() -> FfmpegHwProbe {
         }
         _ => FfmpegHwProbe::default(),
     }
+}
+
+/// Probes host or bundled `ffmpeg` without blocking the UI thread or flashing a console window.
+pub fn probe_ffmpeg_hwaccels() -> FfmpegHwProbe {
+    probe_ffmpeg_hwaccels_with_dir(None)
 }
 
 /// Parses a rational frame rate string (e.g. `"30000/1001"` or `"60"`) safely.
@@ -307,11 +312,14 @@ pub fn parse_ffprobe_video_json(raw_json: &str) -> Result<ProbedVideoStream, Dec
     })
 }
 
-/// Inspects a local media file with `ffprobe` to obtain codec, dimensions, fps, and duration.
-pub fn probe_video_stream(file_path: &str) -> Result<ProbedVideoStream, DecoderError> {
+/// Inspects a local media file with `ffprobe` (checking optional app-managed dir first).
+pub fn probe_video_stream_with_dir(
+    file_path: &str,
+    app_managed_dir: Option<&Path>,
+) -> Result<ProbedVideoStream, DecoderError> {
     let validated = validate_media_path(file_path)?;
     let safe_arg = safe_media_arg(&validated);
-    let tools = discover_runtime_tools();
+    let tools = discover_runtime_tools_with_dir(app_managed_dir);
     let program = tools.ffprobe.program_or_default("ffprobe");
     let output = hidden_cmd(program)
         .args([
@@ -336,6 +344,11 @@ pub fn probe_video_stream(file_path: &str) -> Result<ProbedVideoStream, DecoderE
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_ffprobe_video_json(&stdout)
+}
+
+/// Inspects a local media file with `ffprobe` to obtain codec, dimensions, fps, and duration.
+pub fn probe_video_stream(file_path: &str) -> Result<ProbedVideoStream, DecoderError> {
+    probe_video_stream_with_dir(file_path, None)
 }
 
 /// Maps `PixelFormat` to FFmpeg `-pix_fmt` identifier.
@@ -411,9 +424,10 @@ fn spawn_ffmpeg_pipe(
     backend: DecoderBackendKind,
     format: PixelFormat,
     seek_ms: u64,
+    app_managed_dir: Option<&Path>,
 ) -> Result<Child, DecoderError> {
     let args = build_ffmpeg_decode_args(path, backend, format, seek_ms);
-    let tools = discover_runtime_tools();
+    let tools = discover_runtime_tools_with_dir(app_managed_dir);
     let program = tools.ffmpeg.program_or_default("ffmpeg");
     hidden_cmd(program)
         .args(args)
@@ -443,6 +457,7 @@ struct ActiveSession {
     child: Option<Child>,
     d3d11va_allowed: bool,
     tried_sw_fallback: bool,
+    app_managed_dir: Option<PathBuf>,
 }
 
 impl ActiveSession {
@@ -450,7 +465,13 @@ impl ActiveSession {
         terminate_child(&mut self.child);
         self.next_pts_ms = seek_ms;
         self.frames_from_child = 0;
-        let child = spawn_ffmpeg_pipe(&self.path, self.backend, self.format, seek_ms)?;
+        let child = spawn_ffmpeg_pipe(
+            &self.path,
+            self.backend,
+            self.format,
+            seek_ms,
+            self.app_managed_dir.as_deref(),
+        )?;
         self.child = Some(child);
         Ok(())
     }
@@ -476,6 +497,15 @@ pub struct DecoderWorker {
 
 impl DecoderWorker {
     pub fn spawn(max_frames: usize, max_bytes: usize, command_bound: usize) -> Self {
+        Self::spawn_with_app_dir(max_frames, max_bytes, command_bound, None)
+    }
+
+    pub fn spawn_with_app_dir(
+        max_frames: usize,
+        max_bytes: usize,
+        command_bound: usize,
+        app_managed_dir: Option<PathBuf>,
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel::<DecoderCommand>(command_bound.max(4));
         let frames = Arc::new(DecodedFrameQueue::new(max_frames, max_bytes));
         let status = Arc::new(Mutex::new(DecoderStatus::default()));
@@ -484,7 +514,7 @@ impl DecoderWorker {
         let status_worker = Arc::clone(&status);
         let join = thread::Builder::new()
             .name("vjexa-native-decoder".to_string())
-            .spawn(move || Self::worker_loop(rx, frames_worker, status_worker))
+            .spawn(move || Self::worker_loop(rx, frames_worker, status_worker, app_managed_dir))
             .ok();
 
         Self {
@@ -501,7 +531,8 @@ impl DecoderWorker {
         clock: &mut AvSyncClock,
         frames: &Arc<DecodedFrameQueue>,
         status: &Arc<Mutex<DecoderStatus>>,
-        hw_probe: &FfmpegHwProbe,
+        hw_probe: &mut FfmpegHwProbe,
+        app_managed_dir: Option<&Path>,
     ) -> bool {
         match cmd {
             DecoderCommand::Open {
@@ -514,6 +545,10 @@ impl DecoderWorker {
                     old.shutdown();
                 }
                 frames.clear();
+                // Re-probe if FFmpeg wasn't found previously (e.g. user installed it on demand).
+                if !hw_probe.ffmpeg_found {
+                    *hw_probe = probe_ffmpeg_hwaccels_with_dir(app_managed_dir);
+                }
                 *session = Self::open_session(
                     &path,
                     prefer_hw,
@@ -522,6 +557,7 @@ impl DecoderWorker {
                     clock,
                     status,
                     hw_probe,
+                    app_managed_dir,
                 );
             }
             DecoderCommand::Play => {
@@ -636,8 +672,9 @@ impl DecoderWorker {
         rx: Receiver<DecoderCommand>,
         frames: Arc<DecodedFrameQueue>,
         status: Arc<Mutex<DecoderStatus>>,
+        app_managed_dir: Option<PathBuf>,
     ) {
-        let hw_probe = probe_ffmpeg_hwaccels();
+        let mut hw_probe = probe_ffmpeg_hwaccels_with_dir(app_managed_dir.as_deref());
         let mut session: Option<ActiveSession> = None;
         let mut clock = AvSyncClock::default();
         let mut last_tick = Instant::now();
@@ -657,7 +694,8 @@ impl DecoderWorker {
                         &mut clock,
                         &frames,
                         &status,
-                        &hw_probe,
+                        &mut hw_probe,
+                        app_managed_dir.as_deref(),
                     );
                     if !keep_running {
                         break;
@@ -676,7 +714,8 @@ impl DecoderWorker {
                     &mut clock,
                     &frames,
                     &status,
-                    &hw_probe,
+                    &mut hw_probe,
+                    app_managed_dir.as_deref(),
                 );
                 if !keep_running {
                     if let Some(mut active) = session.take() {
@@ -816,6 +855,7 @@ impl DecoderWorker {
         clock: &mut AvSyncClock,
         status: &Arc<Mutex<DecoderStatus>>,
         hw_probe: &FfmpegHwProbe,
+        app_managed_dir: Option<&Path>,
     ) -> Option<ActiveSession> {
         if let Ok(mut s) = status.lock() {
             s.state = DecoderState::Opening;
@@ -839,21 +879,22 @@ impl DecoderWorker {
 
         if !hw_probe.ffmpeg_found {
             let err = DecoderError::BackendUnavailable(
-                "ffmpeg executable was not found on PATH".to_string(),
+                "FFmpeg runtime was not found (bundled, auto-installed, or on PATH).".to_string(),
             );
             if let Ok(mut s) = status.lock() {
                 s.state = DecoderState::Error;
                 s.backend = DecoderBackendKind::Unavailable;
                 s.path = Some(validated);
                 s.fallback_reason = Some(
-                    "Install FFmpeg or keep using the WebView2 HTML5 fallback.".to_string(),
+                    "Install the FFmpeg runtime from Settings -> Media Engine or use WebView2 output."
+                        .to_string(),
                 );
                 s.last_error = Some(err.to_string());
             }
             return None;
         }
 
-        let stream = match probe_video_stream(&validated) {
+        let stream = match probe_video_stream_with_dir(&validated, app_managed_dir) {
             Ok(info) => info,
             Err(err) => {
                 if let Ok(mut s) = status.lock() {
@@ -877,7 +918,7 @@ impl DecoderWorker {
             return None;
         };
 
-        let child = match spawn_ffmpeg_pipe(&validated, backend, format, 0) {
+        let child = match spawn_ffmpeg_pipe(&validated, backend, format, 0, app_managed_dir) {
             Ok(c) => c,
             Err(err) if backend == DecoderBackendKind::D3d11vaHardware => {
                 backend = DecoderBackendKind::SoftwareFallback;
@@ -886,7 +927,7 @@ impl DecoderWorker {
                     .expected_byte_len(stream.width, stream.height)
                     .unwrap_or(frame_bytes);
                 fallback = Some(format!("D3D11VA spawn failed: {}; using software decode", err));
-                match spawn_ffmpeg_pipe(&validated, backend, format, 0) {
+                match spawn_ffmpeg_pipe(&validated, backend, format, 0, app_managed_dir) {
                     Ok(c) => c,
                     Err(sw_err) => {
                         if let Ok(mut s) = status.lock() {
@@ -945,6 +986,7 @@ impl DecoderWorker {
                 child: None,
                 d3d11va_allowed: hw_probe.d3d11va_listed,
                 tried_sw_fallback: backend == DecoderBackendKind::SoftwareFallback,
+                app_managed_dir: app_managed_dir.map(Path::to_path_buf),
             });
         }
 
@@ -960,6 +1002,7 @@ impl DecoderWorker {
             child: Some(child),
             d3d11va_allowed: hw_probe.d3d11va_listed,
             tried_sw_fallback: backend == DecoderBackendKind::SoftwareFallback,
+            app_managed_dir: app_managed_dir.map(Path::to_path_buf),
         })
     }
 

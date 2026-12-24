@@ -26,6 +26,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "avi", "mkv", "webm", "wmv", "m4v"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
 const SCENE_SYNC_EVENT: &str = "vjexa-scene-sync";
+const FFMPEG_INSTALL_PROGRESS_EVENT: &str = "vjexa-ffmpeg-install-progress";
 const MAX_PROJECT_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_SCAN_ENTRIES: usize = 10_000;
 const ALLOWED_UPDATER_HOSTS: &[&str] = &[
@@ -74,8 +75,31 @@ pub struct NativeProbeResult {
 pub struct EngineCapabilitiesResult {
     pub ffmpeg_available: bool,
     pub ffmpeg_version: Option<String>,
+    pub ffmpeg_source: String,
+    pub ffmpeg_path: Option<String>,
     pub ffprobe_available: bool,
     pub ffprobe_version: Option<String>,
+    pub ffprobe_source: String,
+    pub ffprobe_path: Option<String>,
+    pub app_managed_dir: Option<String>,
+    pub can_auto_install: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FfmpegInstallProgress {
+    pub stage: String,
+    pub percent: u8,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FfmpegInstallResult {
+    pub installed: bool,
+    pub ffmpeg_path: String,
+    pub ffprobe_path: String,
+    pub archive_name: String,
+    pub sha256: String,
+    pub license_note: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -222,20 +246,230 @@ fn probe_tool_version(program: &str) -> (bool, Option<String>) {
     }
 }
 
+fn resolve_app_managed_ffmpeg_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|d| d.join("runtime").join("ffmpeg"))
+}
+
+fn discover_runtime_tools_for_app(app: &AppHandle) -> native_engine::runtime::RuntimeToolPaths {
+    let managed = resolve_app_managed_ffmpeg_dir(app);
+    native_engine::runtime::discover_runtime_tools_with_dir(managed.as_deref())
+}
+
 #[tauri::command]
-async fn check_engine_capabilities() -> Result<EngineCapabilitiesResult, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let (ffmpeg_available, ffmpeg_version) = probe_tool_version("ffmpeg");
-        let (ffprobe_available, ffprobe_version) = probe_tool_version("ffprobe");
+async fn check_engine_capabilities(app: AppHandle) -> Result<EngineCapabilitiesResult, String> {
+    let managed = resolve_app_managed_ffmpeg_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let tools = native_engine::runtime::discover_runtime_tools_with_dir(managed.as_deref());
+        let (ffmpeg_available, ffmpeg_version) = match tools.ffmpeg.path.as_deref() {
+            Some(p) => probe_tool_version(p),
+            None => (false, None),
+        };
+        let (ffprobe_available, ffprobe_version) = match tools.ffprobe.path.as_deref() {
+            Some(p) => probe_tool_version(p),
+            None => (false, None),
+        };
         EngineCapabilitiesResult {
             ffmpeg_available,
             ffmpeg_version,
+            ffmpeg_source: tools.ffmpeg.source.as_str().to_string(),
+            ffmpeg_path: tools.ffmpeg.path,
             ffprobe_available,
             ffprobe_version,
+            ffprobe_source: tools.ffprobe.source.as_str().to_string(),
+            ffprobe_path: tools.ffprobe.path,
+            app_managed_dir: tools.app_managed_dir,
+            can_auto_install: cfg!(windows),
         }
     })
     .await
     .map_err(|e| format!("Capability probe task failed: {}", e))
+}
+
+fn emit_ffmpeg_progress(app: &AppHandle, stage: &str, percent: u8, message: &str) {
+    let _ = app.emit(
+        FFMPEG_INSTALL_PROGRESS_EVENT,
+        FfmpegInstallProgress {
+            stage: stage.to_string(),
+            percent: percent.min(100),
+            message: message.to_string(),
+        },
+    );
+}
+
+#[tauri::command]
+async fn install_ffmpeg_runtime(
+    app: AppHandle,
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<FfmpegInstallResult, String> {
+    if !cfg!(windows) {
+        return Err(
+            "Automatic FFmpeg installation targets Windows x64. Install ffmpeg and ffprobe with your system package manager on this platform."
+                .to_string(),
+        );
+    }
+
+    let managed_dir = resolve_app_managed_ffmpeg_dir(&app)
+        .ok_or_else(|| "Could not resolve app local data directory for FFmpeg runtime.".to_string())?;
+    fs::create_dir_all(&managed_dir)
+        .map_err(|e| format!("Could not create runtime directory: {}", e))?;
+
+    emit_ffmpeg_progress(&app, "resolving", 5, "Checking verified LGPL FFmpeg release...");
+
+    let client = native_engine::runtime::build_safe_download_client()?;
+
+    let (zip_url, archive_name, expected_sha256) =
+        if let Some((pinned_url, pinned_sha)) = native_engine::runtime::compile_time_pinned_ffmpeg() {
+            let name = pinned_url
+                .rsplit('/')
+                .next()
+                .unwrap_or("ffmpeg-win64-lgpl.zip")
+                .to_string();
+            (pinned_url, name, pinned_sha)
+        } else {
+            let manifest_url = native_engine::runtime::DEFAULT_FFMPEG_CHECKSUMS_URL;
+            if !native_engine::runtime::is_allowed_ffmpeg_download_url(manifest_url) {
+                return Err("Checksum URL is not on the allowed HTTPS host list.".to_string());
+            }
+            let manifest_resp = client
+                .get(manifest_url)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to fetch FFmpeg checksums: {}", e))?
+                .error_for_status()
+                .map_err(|e| format!("FFmpeg checksums server error: {}", e))?;
+            let manifest_bytes = manifest_resp
+                .bytes()
+                .await
+                .map_err(|e| format!("Failed to read FFmpeg checksums: {}", e))?;
+            if manifest_bytes.len() > native_engine::runtime::MAX_CHECKSUMS_BYTES {
+                return Err("FFmpeg checksums manifest exceeded safety limit.".to_string());
+            }
+            let manifest_text = String::from_utf8_lossy(&manifest_bytes);
+            let (name, hash) = native_engine::runtime::select_lgpl_win64_from_checksums(&manifest_text)
+                .ok_or_else(|| {
+                    "Could not find a verified static Windows x64 LGPL FFmpeg build in checksums.sha256."
+                        .to_string()
+                })?;
+            let url = format!("{}/{}", native_engine::runtime::DEFAULT_FFMPEG_RELEASE_TAG_BASE, name);
+            if !native_engine::runtime::is_allowed_ffmpeg_download_url(&url) {
+                return Err("Resolved FFmpeg download URL was rejected by host policy.".to_string());
+            }
+            (url, name, hash)
+        };
+
+    emit_ffmpeg_progress(
+        &app,
+        "downloading",
+        10,
+        &format!("Downloading {}...", archive_name),
+    );
+
+    let mut resp = client
+        .get(&zip_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download FFmpeg archive: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("FFmpeg download server error: {}", e))?;
+
+    let total_len = resp.content_length().unwrap_or(0);
+    if total_len > native_engine::runtime::MAX_DOWNLOAD_ARCHIVE_BYTES {
+        return Err("FFmpeg download archive exceeded safety size limit.".to_string());
+    }
+
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_zip = managed_dir.join(format!(".ffmpeg_dl_{}_{}.zip.tmp", std::process::id(), seq));
+
+    let download_res: Result<(), String> = async {
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_zip)
+            .map_err(|e| format!("Could not create temp archive file: {}", e))?;
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 10;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Download interrupted: {}", e))?
+        {
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > native_engine::runtime::MAX_DOWNLOAD_ARCHIVE_BYTES {
+                return Err("FFmpeg download exceeded safety size limit.".to_string());
+            }
+            out.write_all(&chunk)
+                .map_err(|e| format!("Could not write temp archive: {}", e))?;
+            if total_len > 0 {
+                let pct = (10u64 + (downloaded.saturating_mul(65) / total_len)).min(75) as u8;
+                if pct >= last_pct.saturating_add(5) || pct == 75 {
+                    last_pct = pct;
+                    emit_ffmpeg_progress(
+                        &app,
+                        "downloading",
+                        pct,
+                        &format!("Downloading FFmpeg ({}%)...", pct),
+                    );
+                }
+            }
+        }
+        out.sync_all()
+            .map_err(|e| format!("Could not flush downloaded archive: {}", e))?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = download_res {
+        let _ = fs::remove_file(&tmp_zip);
+        emit_ffmpeg_progress(&app, "error", 0, &err);
+        return Err(err);
+    }
+
+    emit_ffmpeg_progress(&app, "verifying", 80, "Verifying SHA-256 checksum...");
+
+    let tmp_zip_verify = tmp_zip.clone();
+    let expected_clone = expected_sha256.clone();
+    let managed_extract = managed_dir.clone();
+    let extracted_res = tauri::async_runtime::spawn_blocking(move || {
+        let actual_hex = native_engine::runtime::compute_file_sha256_hex(&tmp_zip_verify)?;
+        native_engine::runtime::verify_sha256_digest(&actual_hex, &expected_clone)?;
+        let extracted = native_engine::runtime::extract_ffmpeg_binaries_from_zip(
+            &tmp_zip_verify,
+            &managed_extract,
+        )?;
+        Ok::<_, String>((actual_hex, extracted))
+    })
+    .await
+    .map_err(|e| format!("FFmpeg verification task failed: {}", e))
+    .and_then(|r| r);
+
+    let _ = fs::remove_file(&tmp_zip);
+
+    let (verified_sha256, extracted) = match extracted_res {
+        Ok(val) => val,
+        Err(err) => {
+            emit_ffmpeg_progress(&app, "error", 0, &err);
+            return Err(err);
+        }
+    };
+
+    emit_ffmpeg_progress(&app, "finalizing", 95, "Updating runtime discovery...");
+
+    let managed_refresh = managed_dir.clone();
+    let _ = state.refresh_after_runtime_install(&managed_refresh);
+
+    emit_ffmpeg_progress(&app, "ready", 100, "FFmpeg runtime installed and ready.");
+
+    Ok(FfmpegInstallResult {
+        installed: true,
+        ffmpeg_path: extracted.ffmpeg_path,
+        ffprobe_path: extracted.ffprobe_path,
+        archive_name,
+        sha256: verified_sha256,
+        license_note: native_engine::runtime::DEFAULT_FFMPEG_LICENSE_NOTE.to_string(),
+    })
 }
 
 #[tauri::command]
@@ -464,7 +698,12 @@ async fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>,
 }
 
 #[tauri::command]
-async fn probe_media(file_path: String) -> Result<NativeProbeResult, String> {
+async fn probe_media(app: AppHandle, file_path: String) -> Result<NativeProbeResult, String> {
+    let tools = discover_runtime_tools_for_app(&app);
+    let ffprobe_program = tools
+        .ffprobe
+        .path
+        .ok_or_else(|| "ffprobe is not installed (bundled, auto-installed, or on PATH).".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         if !path.is_file() {
@@ -472,7 +711,7 @@ async fn probe_media(file_path: String) -> Result<NativeProbeResult, String> {
         }
         let safe_arg = normalize_cli_media_arg(&file_path);
 
-        let output = hidden_command("ffprobe")
+        let output = hidden_command(&ffprobe_program)
             .args([
                 "-v",
                 "error",
@@ -531,8 +770,8 @@ async fn probe_media(file_path: String) -> Result<NativeProbeResult, String> {
     .map_err(|e| format!("Media probe task failed: {}", e))?
 }
 
-fn run_ffmpeg_thumbnail(safe_file_arg: &str, seek_sec: &str) -> Result<Vec<u8>, String> {
-    let output = hidden_command("ffmpeg")
+fn run_ffmpeg_thumbnail(ffmpeg_program: &str, safe_file_arg: &str, seek_sec: &str) -> Result<Vec<u8>, String> {
+    let output = hidden_command(ffmpeg_program)
         .args([
             "-v",
             "error",
@@ -560,7 +799,12 @@ fn run_ffmpeg_thumbnail(safe_file_arg: &str, seek_sec: &str) -> Result<Vec<u8>, 
 }
 
 #[tauri::command]
-async fn generate_thumbnail(file_path: String) -> Result<String, String> {
+async fn generate_thumbnail(app: AppHandle, file_path: String) -> Result<String, String> {
+    let tools = discover_runtime_tools_for_app(&app);
+    let ffmpeg_program = tools
+        .ffmpeg
+        .path
+        .ok_or_else(|| "ffmpeg is not installed (bundled, auto-installed, or on PATH).".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         if !path.is_file() {
@@ -572,8 +816,8 @@ async fn generate_thumbnail(file_path: String) -> Result<String, String> {
         let safe_arg = normalize_cli_media_arg(&file_path);
 
         // Try frame at 1s first, then fall back to frame 0s for short clips (< 1s)
-        let bytes = run_ffmpeg_thumbnail(&safe_arg, "1")
-            .or_else(|_| run_ffmpeg_thumbnail(&safe_arg, "0"))?;
+        let bytes = run_ffmpeg_thumbnail(&ffmpeg_program, &safe_arg, "1")
+            .or_else(|_| run_ffmpeg_thumbnail(&ffmpeg_program, &safe_arg, "0"))?;
 
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         Ok(format!("data:image/jpeg;base64,{}", b64))
@@ -793,9 +1037,10 @@ async fn get_native_engine_status(
     refresh_probe: Option<bool>,
 ) -> Result<NativeEngineStatus, String> {
     if refresh_probe.unwrap_or(false) {
-        let probe = tauri::async_runtime::spawn_blocking(
-            native_engine::decoder::probe_ffmpeg_hwaccels,
-        )
+        let managed = state.app_managed_dir();
+        let probe = tauri::async_runtime::spawn_blocking(move || {
+            native_engine::decoder::probe_ffmpeg_hwaccels_with_dir(managed.as_deref())
+        })
         .await
         .map_err(|e| format!("Native engine probe task failed: {}", e))?;
         state.set_ffmpeg_probe(probe)?;
@@ -906,6 +1151,28 @@ fn native_renderer_set_fit(
     state.set_native_fit_cover(cover)
 }
 
+#[tauri::command]
+fn native_renderer_set_effects(
+    state: tauri::State<'_, NativeEngineManager>,
+    opacity: f32,
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    invert: bool,
+    mirror_x: bool,
+    blend_mode: String,
+) -> Result<(), String> {
+    state.set_native_effects(
+        opacity,
+        brightness,
+        contrast,
+        saturation,
+        invert,
+        mirror_x,
+        &blend_mode,
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -917,6 +1184,10 @@ pub fn run() {
 
     #[cfg(desktop)]
     let builder = builder.setup(|app| {
+        if let Some(managed_dir) = resolve_app_managed_ffmpeg_dir(app.handle()) {
+            let native = app.state::<NativeEngineManager>();
+            native.set_app_managed_dir(managed_dir);
+        }
         let (configured, _, _) = read_updater_config(app.handle());
         if configured {
             app.handle()
@@ -928,6 +1199,7 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             check_engine_capabilities,
+            install_ffmpeg_runtime,
             get_updater_status,
             list_monitors,
             open_output_window,
@@ -952,6 +1224,7 @@ pub fn run() {
             native_renderer_status,
             native_renderer_set_blackout,
             native_renderer_set_fit,
+            native_renderer_set_effects,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");

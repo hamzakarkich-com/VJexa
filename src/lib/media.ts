@@ -122,6 +122,7 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   confirmDeletes: true,
   gridSize: 'normal',
   autosaveEnabled: true,
+  outputEngine: 'webview2',
 };
 
 const PREFS_KEY = 'vjexa_preferences_v2';
@@ -619,6 +620,7 @@ export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): 
     confirmDeletes: typeof s.confirmDeletes === 'boolean' ? s.confirmDeletes : true,
     gridSize: normalizeGridSize(s.gridSize),
     autosaveEnabled: typeof s.autosaveEnabled === 'boolean' ? s.autosaveEnabled : true,
+    outputEngine: s.outputEngine === 'd3d11' ? 'd3d11' : 'webview2',
   };
 }
 

@@ -1,6 +1,9 @@
 import type {
+  BinarySource,
   EngineCapabilities,
+  FfmpegInstallProgress,
   MonitorInfo,
+  NativeRendererDiagnostics,
   OutputSettings,
   ProjectData,
   SceneSyncMessage,
@@ -84,33 +87,172 @@ export interface NativeProbeResult {
   has_audio?: boolean;
 }
 
+export function formatBinarySourceLabel(source?: BinarySource): string {
+  switch (source) {
+    case 'bundled-resource':
+      return 'Bundled';
+    case 'app-managed':
+      return 'Auto-installed';
+    case 'system-path':
+      return 'System PATH';
+    case 'env-override':
+      return 'Env Override';
+    default:
+      return 'Missing';
+  }
+}
+
+export function buildCapabilityNotes(input: {
+  ffmpegAvailable: boolean;
+  ffmpegVersion: string | null;
+  ffmpegSource?: BinarySource;
+  ffprobeAvailable: boolean;
+  ffprobeVersion: string | null;
+  ffprobeSource?: BinarySource;
+  nativeRenderer?: NativeRendererDiagnostics | null;
+}): string[] {
+  const notes: string[] = [
+    'Default compositor: WebView2 HTML5 multi-layer canvas engine (always available as fallback).',
+  ];
+
+  if (input.ffmpegAvailable) {
+    const srcLabel = formatBinarySourceLabel(input.ffmpegSource);
+    notes.push(
+      `FFmpeg ready (${srcLabel}${input.ffmpegVersion ? ` — ${input.ffmpegVersion}` : ''}) for thumbnailing and native decoding.`
+    );
+  } else {
+    notes.push(
+      'FFmpeg not detected yet — WebView2 metadata thumbnailing is active. Use "Install FFmpeg Runtime" on Windows to enable zero-setup native tools.'
+    );
+  }
+
+  if (input.ffprobeAvailable) {
+    const srcLabel = formatBinarySourceLabel(input.ffprobeSource);
+    notes.push(
+      `ffprobe ready (${srcLabel}${input.ffprobeVersion ? ` — ${input.ffprobeVersion}` : ''}) for accurate codec and duration probing.`
+    );
+  } else {
+    notes.push('ffprobe not detected yet — detailed codec and audio stream probing is unavailable.');
+  }
+
+  const r = input.nativeRenderer;
+  if (r) {
+    if (!r.d3d11Compiled) {
+      notes.push('Native Direct3D 11 output is only compiled on Windows desktop builds.');
+    } else if (r.deviceCreated && r.swapchainActive) {
+      const mode = r.isHardwareAdapter ? 'Hardware GPU' : 'WARP software';
+      notes.push(
+        `Native Direct3D 11 output active on ${r.adapterName ?? 'Unknown adapter'} (${mode}), ${r.presentedFrames} frames presented.`
+      );
+    } else if (r.lastError) {
+      notes.push(`Native Direct3D 11 status: ${r.lastError}`);
+    } else {
+      notes.push(
+        'Native Direct3D 11 output is compiled and selectable under Settings -> Output (experimental, video-layer focused; falls back to WebView2 on error).'
+      );
+    }
+  } else {
+    notes.push(
+      'Native Direct3D 11 hardware decode acceleration is NOT verified until a live output device and frame probe succeed.'
+    );
+  }
+
+  return notes;
+}
+
+interface RawNativeRendererStatus {
+  d3d11_compiled: boolean;
+  device_created: boolean;
+  adapter_name: string | null;
+  gpu_class: string | null;
+  is_hardware_adapter: boolean;
+  nv12_srv_supported: boolean;
+  swapchain_active: boolean;
+  output_hwnd_active: boolean;
+  width: number;
+  height: number;
+  presented_frames: number;
+  dropped_late_frames: number;
+  device_lost_recoveries: number;
+  last_frame_format: string | null;
+  last_error: string | null;
+}
+
+function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDiagnostics {
+  return {
+    d3d11Compiled: Boolean(raw.d3d11_compiled),
+    deviceCreated: Boolean(raw.device_created),
+    adapterName: raw.adapter_name ?? null,
+    gpuClass: raw.gpu_class ?? null,
+    isHardwareAdapter: Boolean(raw.is_hardware_adapter),
+    nv12SrvSupported: Boolean(raw.nv12_srv_supported),
+    swapchainActive: Boolean(raw.swapchain_active),
+    outputHwndActive: Boolean(raw.output_hwnd_active),
+    width: raw.width ?? 0,
+    height: raw.height ?? 0,
+    presentedFrames: raw.presented_frames ?? 0,
+    droppedLateFrames: raw.dropped_late_frames ?? 0,
+    deviceLostRecoveries: raw.device_lost_recoveries ?? 0,
+    lastFrameFormat: raw.last_frame_format ?? null,
+    lastError: raw.last_error ?? null,
+  };
+}
+
+export async function nativeGetRendererStatus(): Promise<NativeRendererDiagnostics | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    const raw = await internals.invoke<RawNativeRendererStatus>('native_renderer_status');
+    return mapNativeRendererStatus(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function nativeCheckEngineCapabilities(): Promise<EngineCapabilities> {
   const internals = getTauriInternals();
   if (internals) {
     try {
-      const res = await internals.invoke<{
-        ffmpeg_available: boolean;
-        ffmpeg_version: string | null;
-        ffprobe_available: boolean;
-        ffprobe_version: string | null;
-      }>('check_engine_capabilities');
-      const notes = [
-        'Active video compositor: WebView2 HTML5 multi-layer canvas engine.',
-        res.ffmpeg_available
-          ? `FFmpeg detected (${res.ffmpeg_version ?? 'available'}) for fast native thumbnail extraction.`
-          : 'FFmpeg not found on PATH — falling back to WebView2 metadata thumbnailing.',
-        res.ffprobe_available
-          ? `ffprobe detected (${res.ffprobe_version ?? 'available'}) for accurate codec/duration probing.`
-          : 'ffprobe not found on PATH — codec and audio stream probing unavailable.',
-        'Native libmpv / FFmpeg GPU compositor integration is planned for a future release; hardware acceleration status is NOT verified.',
-      ];
+      const [res, renderer] = await Promise.all([
+        internals.invoke<{
+          ffmpeg_available: boolean;
+          ffmpeg_version: string | null;
+          ffmpeg_source?: BinarySource;
+          ffmpeg_path?: string | null;
+          ffprobe_available: boolean;
+          ffprobe_version: string | null;
+          ffprobe_source?: BinarySource;
+          ffprobe_path?: string | null;
+          app_managed_dir?: string | null;
+          can_auto_install?: boolean;
+        }>('check_engine_capabilities'),
+        nativeGetRendererStatus(),
+      ]);
+      const ffmpegSource: BinarySource = res.ffmpeg_source ?? (res.ffmpeg_available ? 'system-path' : 'missing');
+      const ffprobeSource: BinarySource = res.ffprobe_source ?? (res.ffprobe_available ? 'system-path' : 'missing');
+      const notes = buildCapabilityNotes({
+        ffmpegAvailable: res.ffmpeg_available,
+        ffmpegVersion: res.ffmpeg_version,
+        ffmpegSource,
+        ffprobeAvailable: res.ffprobe_available,
+        ffprobeVersion: res.ffprobe_version,
+        ffprobeSource,
+        nativeRenderer: renderer,
+      });
       return {
         runtime: 'tauri-desktop',
         mediaEngine: 'webview2-html5',
         ffmpegAvailable: res.ffmpeg_available,
         ffmpegVersion: res.ffmpeg_version,
+        ffmpegSource,
+        ffmpegPath: res.ffmpeg_path ?? null,
         ffprobeAvailable: res.ffprobe_available,
         ffprobeVersion: res.ffprobe_version,
+        ffprobeSource,
+        ffprobePath: res.ffprobe_path ?? null,
+        appManagedDir: res.app_managed_dir ?? null,
+        canAutoInstall: Boolean(res.can_auto_install),
+        nativeRenderer: renderer,
         nativeHardwareAccelVerified: false,
         notes,
       };
@@ -124,16 +266,189 @@ export async function nativeCheckEngineCapabilities(): Promise<EngineCapabilitie
     mediaEngine: isTauriRuntime() ? 'webview2-html5' : 'browser-html5',
     ffmpegAvailable: false,
     ffmpegVersion: null,
+    ffmpegSource: 'missing',
+    ffmpegPath: null,
     ffprobeAvailable: false,
     ffprobeVersion: null,
+    ffprobeSource: 'missing',
+    ffprobePath: null,
+    appManagedDir: null,
+    canAutoInstall: false,
+    nativeRenderer: null,
     nativeHardwareAccelVerified: false,
     notes: [
       'Running in browser HTML5 multi-layer canvas preview mode.',
       'Codecs supported depend on the host browser/WebView2 build (H.264/AAC MP4, VP8/VP9/AV1 WebM recommended).',
-      'Local file access requires selecting or dropping files; native folder scanning, ffprobe/ffmpeg, and secondary monitor windows require the Windows desktop app.',
-      'Browser canvas compositing is NOT a substitute for a dedicated native FFmpeg/libmpv GPU VJ engine.',
+      'Local file access requires selecting or dropping files; native folder scanning, ffprobe/ffmpeg, and Direct3D 11 output require the Windows desktop app.',
+      'Browser canvas compositing is NOT a substitute for a dedicated native FFmpeg/Direct3D 11 GPU VJ engine.',
     ],
   };
+}
+
+export async function nativeInstallFfmpegRuntime(): Promise<{
+  installed: boolean;
+  ffmpegPath: string;
+  ffprobePath: string;
+  archiveName: string;
+  sha256: string;
+  licenseNote: string;
+}> {
+  const internals = getTauriInternals();
+  if (!internals) {
+    throw new Error('FFmpeg runtime installer is only available in the Windows desktop app.');
+  }
+  const res = await internals.invoke<{
+    installed: boolean;
+    ffmpeg_path: string;
+    ffprobe_path: string;
+    archive_name: string;
+    sha256: string;
+    license_note: string;
+  }>('install_ffmpeg_runtime');
+  return {
+    installed: res.installed,
+    ffmpegPath: res.ffmpeg_path,
+    ffprobePath: res.ffprobe_path,
+    archiveName: res.archive_name,
+    sha256: res.sha256,
+    licenseNote: res.license_note,
+  };
+}
+
+export const FFMPEG_INSTALL_PROGRESS_EVENT = 'vjexa-ffmpeg-install-progress';
+
+export function subscribeFfmpegInstallProgress(
+  handler: (progress: FfmpegInstallProgress) => void
+): () => void {
+  const eventMod = getTauriEvent();
+  if (!eventMod) return () => {};
+  let active = true;
+  let unlistenFn: (() => void) | null = null;
+  eventMod
+    .listen<FfmpegInstallProgress>(FFMPEG_INSTALL_PROGRESS_EVENT, (ev) => {
+      if (active && ev.payload) handler(ev.payload);
+    })
+    .then((fn) => {
+      if (!active) fn();
+      else unlistenFn = fn;
+    })
+    .catch(() => {});
+  return () => {
+    active = false;
+    unlistenFn?.();
+  };
+}
+
+export async function nativeRendererOpenOutput(
+  monitorId: string,
+  width: number,
+  height: number,
+  fullscreen: boolean
+): Promise<NativeRendererDiagnostics | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  const raw = await internals.invoke<RawNativeRendererStatus>('native_renderer_open_output', {
+    monitorId,
+    width,
+    height,
+    fullscreen,
+  });
+  return mapNativeRendererStatus(raw);
+}
+
+export async function nativeRendererCloseOutput(): Promise<NativeRendererDiagnostics | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  const raw = await internals.invoke<RawNativeRendererStatus>('native_renderer_close_output');
+  return mapNativeRendererStatus(raw);
+}
+
+export async function nativeRendererSetBlackout(enabled: boolean): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('native_renderer_set_blackout', { enabled });
+  } catch {
+    // non-fatal sync error
+  }
+}
+
+export async function nativeRendererSetFit(cover: boolean): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('native_renderer_set_fit', { cover });
+  } catch {
+    // non-fatal sync error
+  }
+}
+
+export async function nativeRendererSetEffects(params: {
+  opacity: number;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  invert: boolean;
+  mirrorX: boolean;
+  blendMode: string;
+}): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('native_renderer_set_effects', {
+      opacity: params.opacity,
+      brightness: params.brightness,
+      contrast: params.contrast,
+      saturation: params.saturation,
+      invert: params.invert,
+      mirrorX: params.mirrorX,
+      blendMode: params.blendMode,
+    });
+  } catch {
+    // non-fatal sync error
+  }
+}
+
+export type NativeDecoderCommand =
+  | { type: 'open'; path: string; prefer_hw: boolean; autoplay?: boolean; loop_enabled?: boolean }
+  | { type: 'play' }
+  | { type: 'pause' }
+  | { type: 'seek'; position_ms: number }
+  | { type: 'set_loop'; enabled: boolean }
+  | { type: 'set_speed'; speed: number }
+  | { type: 'stop' }
+  | { type: 'shutdown' };
+
+export async function nativeEngineOpen(
+  path: string,
+  preferHw: boolean,
+  autoplay: boolean,
+  loopEnabled: boolean
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    await internals.invoke('native_engine_open', {
+      path,
+      preferHw,
+      autoplay,
+      loopEnabled,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeEngineControl(command: NativeDecoderCommand): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    await internals.invoke('native_engine_control', { command });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function nativeListMonitors(): Promise<MonitorInfo[]> {

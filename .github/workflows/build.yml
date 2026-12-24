@@ -109,6 +109,95 @@ jobs:
           }
           cargo test
 
+      - name: Download, verify & stage bundled LGPL FFmpeg (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          $releaseBase = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+          $checksumsUrl = "$releaseBase/checksums.sha256"
+          $checksumsPath = Join-Path $env:RUNNER_TEMP "ffmpeg-checksums.sha256"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-lgpl.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          $destDir = "src-tauri/resources/ffmpeg"
+
+          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+          if (Test-Path $destDir) { Remove-Item $destDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $extractDir, $destDir | Out-Null
+
+          Write-Host "Fetching official FFmpeg checksums manifest: $checksumsUrl"
+          Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsPath -UseBasicParsing
+
+          # Select static Windows x64 LGPL archive (never GPL or shared DLL build)
+          $lines = Get-Content -Path $checksumsPath
+          $candidates = @()
+          foreach ($line in $lines) {
+            $trim = $line.Trim()
+            if (-not $trim -or $trim.StartsWith("#")) { continue }
+            if ($trim -match '^([0-9a-fA-F]{64})\s+\*?([^\s/\\]+\.zip)$') {
+              $hash = $Matches[1].ToLower()
+              $name = $Matches[2]
+              $lower = $name.ToLower()
+              if ($lower.Contains("win64-lgpl") -and -not $lower.Contains("shared")) {
+                $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
+                $candidates += [PSCustomObject]@{ Priority = $prio; Name = $name; Hash = $hash }
+              }
+            }
+          }
+
+          $picked = $candidates | Sort-Object Priority, Name | Select-Object -First 1
+          if (-not $picked) {
+            Write-Error "Could not locate a static win64-lgpl ZIP build in checksums.sha256."
+            exit 1
+          }
+
+          $zipUrl = "$releaseBase/$($picked.Name)"
+          Write-Host "Downloading verified LGPL archive: $zipUrl"
+          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          if ($actualHash -ne $picked.Hash) {
+            Write-Error "FFmpeg SHA-256 mismatch! Expected $($picked.Hash), got $actualHash."
+            exit 1
+          }
+          Write-Host "SHA-256 verified OK: $actualHash"
+
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          $licenseTxt = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
+
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            Write-Error "Downloaded FFmpeg archive did not contain both ffmpeg.exe and ffprobe.exe."
+            exit 1
+          }
+
+          Copy-Item $ffmpegExe.FullName -Destination (Join-Path $destDir "ffmpeg.exe") -Force
+          Copy-Item $ffprobeExe.FullName -Destination (Join-Path $destDir "ffprobe.exe") -Force
+          if ($licenseTxt) {
+            Copy-Item $licenseTxt.FullName -Destination (Join-Path $destDir "LICENSE.txt") -Force
+          }
+
+          $sourceNote = @(
+            "VJexa Bundled FFmpeg Runtime Notice"
+            "Archive: $($picked.Name)"
+            "Source URL: $zipUrl"
+            "SHA-256: $actualHash"
+            "License: LGPL v2.1+ (static win64-lgpl build from BtbN/FFmpeg-Builds)"
+            "Project: https://github.com/BtbN/FFmpeg-Builds"
+          ) -join "`n"
+          Set-Content -Path (Join-Path $destDir "FFMPEG_SOURCE.txt") -Value $sourceNote -Encoding UTF8
+
+          # Bake verified URL & SHA-256 into Rust binary so Portable EXE auto-install uses exact match
+          "VJEXA_FFMPEG_ZIP_URL=$zipUrl" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          "VJEXA_FFMPEG_SHA256=$actualHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+
+          Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+          Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $destDir | Select-Object Name, Length
+
       - name: Build Windows installers (NSIS, MSI) & binary with Tauri v2
         shell: pwsh
         env:
@@ -119,11 +208,21 @@ jobs:
           $hasPrivateKey = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
           $hasPublicKey  = -not [string]::IsNullOrWhiteSpace($env:TAURI_UPDATER_PUBKEY)
 
+          $resourceList = @(
+            "resources/ffmpeg/ffmpeg.exe",
+            "resources/ffmpeg/ffprobe.exe",
+            "resources/ffmpeg/FFMPEG_SOURCE.txt"
+          )
+          if (Test-Path "src-tauri/resources/ffmpeg/LICENSE.txt") {
+            $resourceList += "resources/ffmpeg/LICENSE.txt"
+          }
+
           if ($hasPrivateKey -and $hasPublicKey) {
-            Write-Host "Signing secrets detected — enabling Tauri v2 updater artifacts and signature verification."
+            Write-Host "Signing secrets detected — enabling Tauri v2 updater artifacts and bundled LGPL FFmpeg resources."
             $override = @{
               bundle = @{
                 createUpdaterArtifacts = $true
+                resources = $resourceList
               }
               plugins = @{
                 updater = @{
@@ -137,15 +236,20 @@ jobs:
                 }
               }
             } | ConvertTo-Json -Depth 6
-            $overridePath = Join-Path $env:RUNNER_TEMP "tauri-updater-override.json"
-            Set-Content -Path $overridePath -Value $override -Encoding UTF8
             "UPDATER_SIGNED=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
-            npx @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --config $overridePath
           } else {
-            Write-Warning "TAURI_SIGNING_PRIVATE_KEY and/or TAURI_UPDATER_PUBKEY secrets are not configured. Building standard unsigned installers without .sig or latest.json."
+            Write-Warning "TAURI_SIGNING_PRIVATE_KEY and/or TAURI_UPDATER_PUBKEY secrets are not configured. Building standard unsigned installers with bundled LGPL FFmpeg resources."
+            $override = @{
+              bundle = @{
+                resources = $resourceList
+              }
+            } | ConvertTo-Json -Depth 6
             "UPDATER_SIGNED=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
-            npx @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc
           }
+
+          $overridePath = Join-Path $env:RUNNER_TEMP "tauri-ci-override.json"
+          Set-Content -Path $overridePath -Value $override -Encoding UTF8
+          npx @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --config $overridePath
 
       - name: Stage clean VJexa packages, updater manifest & checksums
         shell: pwsh
@@ -313,6 +417,7 @@ jobs:
 
           - Version label: ``$env:BUILD_LABEL_VER``
           - Channel: **Stable** (automatically updated on every push to ``main``)
+          - Installers (NSIS/MSI) bundle verified static LGPL FFmpeg & ffprobe binaries (BtbN/FFmpeg-Builds, LGPL v2.1+).
           - Versioned releases remain clean under their own version tags (e.g. ``v0.2.1``, ``v1.0.0``).
           "@
           Set-Content -Path "stable-notes.md" -Value $body -Encoding UTF8

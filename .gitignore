@@ -9,3 +9,4 @@ dist/
 .aistudio
 public/assets/aistudio/
 bun.lock
+src-tauri/resources/ffmpeg/

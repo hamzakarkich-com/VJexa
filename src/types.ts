@@ -2,6 +2,15 @@ export type MediaType = 'video' | 'image' | 'text' | 'camera';
 
 export type FitMode = 'contain' | 'cover';
 
+export type OutputEngineMode = 'webview2' | 'd3d11';
+
+export type BinarySource =
+  | 'env-override'
+  | 'bundled-resource'
+  | 'app-managed'
+  | 'system-path'
+  | 'missing';
+
 export type BlendMode = 'normal' | 'screen' | 'add' | 'multiply';
 
 export type TransitionType = 'crossfade' | 'dip-to-black' | 'additive' | 'wipe';
@@ -157,6 +166,7 @@ export interface OutputSettings {
   confirmDeletes: boolean;
   gridSize: GridSize;
   autosaveEnabled: boolean;
+  outputEngine?: OutputEngineMode;
 }
 
 export interface MonitorInfo {
@@ -170,13 +180,44 @@ export interface MonitorInfo {
   isPrimary: boolean;
 }
 
+export interface NativeRendererDiagnostics {
+  d3d11Compiled: boolean;
+  deviceCreated: boolean;
+  adapterName: string | null;
+  gpuClass: string | null;
+  isHardwareAdapter: boolean;
+  nv12SrvSupported: boolean;
+  swapchainActive: boolean;
+  outputHwndActive: boolean;
+  width: number;
+  height: number;
+  presentedFrames: number;
+  droppedLateFrames: number;
+  deviceLostRecoveries: number;
+  lastFrameFormat: string | null;
+  lastError: string | null;
+}
+
+export interface FfmpegInstallProgress {
+  stage: string;
+  percent: number;
+  message: string;
+}
+
 export interface EngineCapabilities {
   runtime: 'tauri-desktop' | 'web-browser';
   mediaEngine: 'webview2-html5' | 'browser-html5';
   ffmpegAvailable: boolean;
   ffmpegVersion: string | null;
+  ffmpegSource?: BinarySource;
+  ffmpegPath?: string | null;
   ffprobeAvailable: boolean;
   ffprobeVersion: string | null;
+  ffprobeSource?: BinarySource;
+  ffprobePath?: string | null;
+  appManagedDir?: string | null;
+  canAutoInstall?: boolean;
+  nativeRenderer?: NativeRendererDiagnostics | null;
   nativeHardwareAccelVerified: boolean;
   notes: string[];
 }
