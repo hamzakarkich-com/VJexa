@@ -157,3 +157,24 @@ export function resolveWindowTopmostFlags(alwaysOnTop?: boolean | null): WindowT
     skipTaskbar: true,
   };
 }
+
+/**
+ * Resolves preview canvas backing resolution and FPS cap.
+ * When Screen 2 output is open and eco preview is enabled, caps preview to
+ * 15 FPS at up to 960x540 to leave GPU/CPU headroom for the live output.
+ */
+export function resolvePreviewConfig(input: {
+  outputOpen: boolean;
+  ecoPreviewWhileOutputOpen?: boolean;
+  width: number;
+  height: number;
+  profile: Pick<PerformanceProfile, 'previewFpsCap'>;
+}): { width: number; height: number; fpsCap: number | undefined } {
+  const ecoActive = input.outputOpen && input.ecoPreviewWhileOutputOpen !== false;
+  return {
+    width: Math.min(ecoActive ? 960 : 1280, input.width),
+    height: Math.min(ecoActive ? 540 : 720, input.height),
+    fpsCap: ecoActive ? 15 : input.profile.previewFpsCap,
+  };
+}
+

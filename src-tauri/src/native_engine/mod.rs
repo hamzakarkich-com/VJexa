@@ -271,16 +271,21 @@ impl NativeEngineManager {
                 .collect();
             guard.texture_pool.retain_layers(&active_ids);
             let cover = snap.fit_mode == "cover";
-            if let Some(presenter) = guard.presenter.as_ref() {
+            let has_presenter = if let Some(presenter) = guard.presenter.as_ref() {
                 if guard.last_blackout != Some(snap.blackout) {
                     let _ = presenter.send(PresenterCommand::SetBlackout(snap.blackout));
                 }
                 if guard.last_fit_cover != Some(cover) {
                     let _ = presenter.send(PresenterCommand::SetFitCover(cover));
                 }
+                true
+            } else {
+                false
+            };
+            if has_presenter {
+                guard.last_blackout = Some(snap.blackout);
+                guard.last_fit_cover = Some(cover);
             }
-            guard.last_blackout = Some(snap.blackout);
-            guard.last_fit_cover = Some(cover);
         }
     }
 
@@ -299,6 +304,9 @@ impl NativeEngineManager {
                     worker.shutdown();
                 }
                 guard.layer_pool.shutdown_all();
+                if let Some(presenter) = guard.presenter.as_ref() {
+                    let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
+                }
             }
         }
         self.status(false)
@@ -405,13 +413,21 @@ impl NativeEngineManager {
             guard.presenter = Some(NativeD3d11Presenter::spawn_with_close_callback(cb));
         }
         let frame_src = guard.decoder.as_ref().map(DecoderWorker::frame_queue);
+        let compute_mode = guard.config.compute_mode;
+        let last_blackout = guard.last_blackout;
+        let last_fit_cover = guard.last_fit_cover;
         let presenter = guard
             .presenter
             .as_ref()
             .ok_or_else(|| "D3D11 presenter failed to initialize".to_string())?;
-        let compute_mode = guard.config.compute_mode;
         presenter.send(PresenterCommand::SetComputeMode(compute_mode))?;
         presenter.send(PresenterCommand::SetFrameSource(frame_src))?;
+        if let Some(blackout) = last_blackout {
+            let _ = presenter.send(PresenterCommand::SetBlackout(blackout));
+        }
+        if let Some(cover) = last_fit_cover {
+            let _ = presenter.send(PresenterCommand::SetFitCover(cover));
+        }
         presenter.send(PresenterCommand::OpenOutput {
             x,
             y,
@@ -741,11 +757,16 @@ impl NativeEngineManager {
         }
         guard.layer_pool.shutdown_all();
         guard.texture_pool.clear();
+        if let Some(presenter) = guard.presenter.as_ref() {
+            let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
+        }
         Ok(())
     }
 
     /// Reconciles the deduplicated multi-layer decoder pool with an `EngineSnapshot`.
     /// Duplicate video layers sharing the same file reuse a single `DecoderWorker`.
+    /// When the native D3D11 presenter is active and `NativeFfmpegD3d11` is selected,
+    /// pushes the returned `Vec<NativeLayerBinding>` to the D3D11 render thread.
     pub fn sync_multi_layer_snapshot(
         &self,
         snap: &crate::playback::EngineSnapshot,
@@ -758,13 +779,32 @@ impl NativeEngineManager {
         let max_bytes = guard.config.max_queue_bytes;
         let managed_dir = guard.app_managed_dir.clone();
         let prefer_hw = guard.config.prefer_hw_decode;
-        let (_bindings, status) = guard.layer_pool.sync_snapshot(
+        let (bindings, status) = guard.layer_pool.sync_snapshot(
             snap,
             max_frames,
             max_bytes,
             managed_dir.as_ref(),
             prefer_hw,
         );
+        let cover = snap.fit_mode == "cover";
+        let has_presenter = if let Some(presenter) = guard.presenter.as_ref() {
+            if guard.last_blackout != Some(snap.blackout) {
+                let _ = presenter.send(PresenterCommand::SetBlackout(snap.blackout));
+            }
+            if guard.last_fit_cover != Some(cover) {
+                let _ = presenter.send(PresenterCommand::SetFitCover(cover));
+            }
+            if guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11 {
+                let _ = presenter.send(PresenterCommand::SetLayerBindings(bindings));
+            }
+            true
+        } else {
+            false
+        };
+        if has_presenter {
+            guard.last_blackout = Some(snap.blackout);
+            guard.last_fit_cover = Some(cover);
+        }
         Ok(status)
     }
 
@@ -784,6 +824,9 @@ impl NativeEngineManager {
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         guard.layer_pool.shutdown_all();
+        if let Some(presenter) = guard.presenter.as_ref() {
+            let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
+        }
         Ok(())
     }
 }

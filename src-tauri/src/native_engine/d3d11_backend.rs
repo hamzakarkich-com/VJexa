@@ -167,7 +167,8 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = lerp(float3(luma, luma, luma), rgb, saturation);
     rgb = lerp(rgb, 1.0 - rgb, invert_flag);
-    return float4(saturate(rgb), saturate(opacity));
+    float a = saturate(opacity);
+    return float4(saturate(rgb) * a, a);
 }
 "#;
 
@@ -192,7 +193,8 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = lerp(float3(luma, luma, luma), rgb, saturation);
     rgb = lerp(rgb, 1.0 - rgb, invert_flag);
-    return float4(saturate(rgb), saturate(s.a * opacity));
+    float a = saturate(s.a * opacity);
+    return float4(saturate(rgb) * a, a);
 }
 "#;
 
@@ -264,6 +266,7 @@ pub enum PresenterCommand {
         height: u32,
     },
     SetFrameSource(Option<Arc<DecodedFrameQueue>>),
+    SetLayerBindings(Vec<crate::native_engine::layer_pool::NativeLayerBinding>),
     SetPlaybackState {
         playing: bool,
         speed: f64,
@@ -331,7 +334,9 @@ mod win_impl {
     use crate::native_engine::d3d11_renderer::{
         compute_fit_rect, DeviceLossRecovery, COMPOSITE_LAYER_VS_HLSL, NV12_EFFECTS_PS_HLSL,
     };
+    use crate::native_engine::layer_pool::NativeLayerBinding;
     use crate::native_engine::queue::DecodedFrame;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -352,8 +357,8 @@ mod win_impl {
         ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
         D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_DEST_COLOR,
         D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-        D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-        D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
+        D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+        D3D11_CPU_ACCESS_WRITE,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
         D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
@@ -444,6 +449,7 @@ mod win_impl {
         cb_transform: ID3D11Buffer,
         cb_effects: ID3D11Buffer,
         frame_tex: Option<FrameTextures>,
+        layer_textures: HashMap<String, FrameTextures>,
         width: u32,
         height: u32,
         adapter_name: String,
@@ -915,7 +921,7 @@ mod win_impl {
                     DestBlend: dst,
                     BlendOp: D3D11_BLEND_OP_ADD,
                     SrcBlendAlpha: D3D11_BLEND_ONE,
-                    DestBlendAlpha: D3D11_BLEND_ZERO,
+                    DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
                     BlendOpAlpha: D3D11_BLEND_OP_ADD,
                     RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
                 };
@@ -925,11 +931,16 @@ mod win_impl {
                 out.ok_or_else(|| "BlendState was None".to_string())
             }
 
+            // All pixel shaders emit premultiplied RGB: (rgb * a, a).
+            // 0 = normal:   P + D * (1 - a)         = lerp(D, S, a)
+            // 1 = screen:   P + D * (1 - P)         = lerp(D, 1 - (1 - D)(1 - S), a)
+            // 2 = add:      P + D                   = D + S * a
+            // 3 = multiply: D * P + D * (1 - a)     = lerp(D, D * S, a)
             let blend_normal =
-                make_blend(&device, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA)?;
+                make_blend(&device, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA)?;
             let blend_screen =
                 make_blend(&device, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR)?;
-            let blend_add = make_blend(&device, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE)?;
+            let blend_add = make_blend(&device, D3D11_BLEND_ONE, D3D11_BLEND_ONE)?;
             let blend_multiply =
                 make_blend(&device, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA)?;
 
@@ -954,6 +965,7 @@ mod win_impl {
                 cb_transform,
                 cb_effects,
                 frame_tex: None,
+                layer_textures: HashMap::new(),
                 width: 1920,
                 height: 1080,
                 adapter_name,
@@ -1041,6 +1053,126 @@ mod win_impl {
             Ok(())
         }
 
+        fn create_frame_textures(
+            device: &ID3D11Device,
+            width: u32,
+            height: u32,
+            format: PixelFormat,
+        ) -> Result<FrameTextures, String> {
+            let half_w = ((width + 1) / 2).max(1);
+            let half_h = ((height + 1) / 2).max(1);
+            match format {
+                PixelFormat::Nv12 => Ok(FrameTextures {
+                    format,
+                    width,
+                    height,
+                    plane0: create_dynamic_texture(device, width, height, DXGI_FORMAT_R8_UNORM)?,
+                    plane1: Some(create_dynamic_texture(
+                        device,
+                        half_w,
+                        half_h,
+                        DXGI_FORMAT_R8G8_UNORM,
+                    )?),
+                    plane2: None,
+                }),
+                PixelFormat::Yuv420p => Ok(FrameTextures {
+                    format,
+                    width,
+                    height,
+                    plane0: create_dynamic_texture(device, width, height, DXGI_FORMAT_R8_UNORM)?,
+                    plane1: Some(create_dynamic_texture(
+                        device,
+                        half_w,
+                        half_h,
+                        DXGI_FORMAT_R8_UNORM,
+                    )?),
+                    plane2: Some(create_dynamic_texture(
+                        device,
+                        half_w,
+                        half_h,
+                        DXGI_FORMAT_R8_UNORM,
+                    )?),
+                }),
+                PixelFormat::Bgra8 => Ok(FrameTextures {
+                    format,
+                    width,
+                    height,
+                    plane0: create_dynamic_texture(
+                        device,
+                        width,
+                        height,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                    )?,
+                    plane1: None,
+                    plane2: None,
+                }),
+                PixelFormat::Rgba8 => Ok(FrameTextures {
+                    format,
+                    width,
+                    height,
+                    plane0: create_dynamic_texture(
+                        device,
+                        width,
+                        height,
+                        DXGI_FORMAT_R8G8B8A8_UNORM,
+                    )?,
+                    plane1: None,
+                    plane2: None,
+                }),
+            }
+        }
+
+        fn upload_frame_into(
+            context: &ID3D11DeviceContext,
+            ft: &FrameTextures,
+            frame: &DecodedFrame,
+            data: &[u8],
+        ) -> Result<(), String> {
+            let w = frame.width as usize;
+            let h = frame.height as usize;
+            match frame.format {
+                PixelFormat::Nv12 => {
+                    let y_len = w * h;
+                    let half_h = (h + 1) / 2;
+                    let uv_row = ((w + 1) / 2) * 2;
+                    if data.len() < y_len + uv_row * half_h {
+                        return Err("NV12 frame buffer too small".to_string());
+                    }
+                    upload_plane(context, &ft.plane0, &data[..y_len], w, h)?;
+                    if let Some(p1) = ft.plane1.as_ref() {
+                        let uv_slice = &data[y_len..y_len + uv_row * half_h];
+                        upload_plane(context, p1, uv_slice, uv_row, half_h)?;
+                    }
+                }
+                PixelFormat::Yuv420p => {
+                    let y_len = w * h;
+                    let cw = (w + 1) / 2;
+                    let ch = (h + 1) / 2;
+                    let c_len = cw * ch;
+                    if data.len() < y_len + c_len * 2 {
+                        return Err("YUV420p frame buffer too small".to_string());
+                    }
+                    upload_plane(context, &ft.plane0, &data[..y_len], w, h)?;
+                    if let Some(p1) = ft.plane1.as_ref() {
+                        upload_plane(context, p1, &data[y_len..y_len + c_len], cw, ch)?;
+                    }
+                    if let Some(p2) = ft.plane2.as_ref() {
+                        upload_plane(
+                            context,
+                            p2,
+                            &data[y_len + c_len..y_len + c_len * 2],
+                            cw,
+                            ch,
+                        )?;
+                    }
+                }
+                PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                    upload_plane(context, &ft.plane0, data, w * 4, h)?;
+                }
+            }
+            Ok(())
+        }
+
         fn ensure_frame_textures(
             &mut self,
             width: u32,
@@ -1052,68 +1184,12 @@ mod win_impl {
                 None => true,
             };
             if needs_recreate {
-                let half_w = ((width + 1) / 2).max(1);
-                let half_h = ((height + 1) / 2).max(1);
-                let created = match format {
-                    PixelFormat::Nv12 => FrameTextures {
-                        format,
-                        width,
-                        height,
-                        plane0: create_dynamic_texture(&self.device, width, height, DXGI_FORMAT_R8_UNORM)?,
-                        plane1: Some(create_dynamic_texture(
-                            &self.device,
-                            half_w,
-                            half_h,
-                            DXGI_FORMAT_R8G8_UNORM,
-                        )?),
-                        plane2: None,
-                    },
-                    PixelFormat::Yuv420p => FrameTextures {
-                        format,
-                        width,
-                        height,
-                        plane0: create_dynamic_texture(&self.device, width, height, DXGI_FORMAT_R8_UNORM)?,
-                        plane1: Some(create_dynamic_texture(
-                            &self.device,
-                            half_w,
-                            half_h,
-                            DXGI_FORMAT_R8_UNORM,
-                        )?),
-                        plane2: Some(create_dynamic_texture(
-                            &self.device,
-                            half_w,
-                            half_h,
-                            DXGI_FORMAT_R8_UNORM,
-                        )?),
-                    },
-                    PixelFormat::Bgra8 => FrameTextures {
-                        format,
-                        width,
-                        height,
-                        plane0: create_dynamic_texture(
-                            &self.device,
-                            width,
-                            height,
-                            DXGI_FORMAT_B8G8R8A8_UNORM,
-                        )?,
-                        plane1: None,
-                        plane2: None,
-                    },
-                    PixelFormat::Rgba8 => FrameTextures {
-                        format,
-                        width,
-                        height,
-                        plane0: create_dynamic_texture(
-                            &self.device,
-                            width,
-                            height,
-                            DXGI_FORMAT_R8G8B8A8_UNORM,
-                        )?,
-                        plane1: None,
-                        plane2: None,
-                    },
-                };
-                self.frame_tex = Some(created);
+                self.frame_tex = Some(Self::create_frame_textures(
+                    &self.device,
+                    width,
+                    height,
+                    format,
+                )?);
             }
             Ok(())
         }
@@ -1122,56 +1198,146 @@ mod win_impl {
             let Some(data) = frame.data.as_ref() else {
                 return Ok(());
             };
-            let w = frame.width as usize;
-            let h = frame.height as usize;
-            if w == 0 || h == 0 {
+            if frame.width == 0 || frame.height == 0 {
                 return Ok(());
             }
             self.ensure_frame_textures(frame.width, frame.height, frame.format)?;
             let Some(ft) = self.frame_tex.as_ref() else {
                 return Ok(());
             };
-            match frame.format {
-                PixelFormat::Nv12 => {
-                    let y_len = w * h;
-                    let half_h = (h + 1) / 2;
-                    let uv_row = ((w + 1) / 2) * 2;
-                    if data.len() < y_len + uv_row * half_h {
-                        return Err("NV12 frame buffer too small".to_string());
-                    }
-                    upload_plane(&self.context, &ft.plane0, &data[..y_len], w, h)?;
-                    if let Some(p1) = ft.plane1.as_ref() {
-                        let uv_slice = &data[y_len..y_len + uv_row * half_h];
-                        upload_plane(&self.context, p1, uv_slice, uv_row, half_h)?;
-                    }
-                }
-                PixelFormat::Yuv420p => {
-                    let y_len = w * h;
-                    let cw = (w + 1) / 2;
-                    let ch = (h + 1) / 2;
-                    let c_len = cw * ch;
-                    if data.len() < y_len + c_len * 2 {
-                        return Err("YUV420p frame buffer too small".to_string());
-                    }
-                    upload_plane(&self.context, &ft.plane0, &data[..y_len], w, h)?;
-                    if let Some(p1) = ft.plane1.as_ref() {
-                        upload_plane(&self.context, p1, &data[y_len..y_len + c_len], cw, ch)?;
-                    }
-                    if let Some(p2) = ft.plane2.as_ref() {
-                        upload_plane(
-                            &self.context,
-                            p2,
-                            &data[y_len + c_len..y_len + c_len * 2],
-                            cw,
-                            ch,
-                        )?;
-                    }
-                }
-                PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
-                    upload_plane(&self.context, &ft.plane0, data, w * 4, h)?;
-                }
-            }
+            Self::upload_frame_into(&self.context, ft, frame, data)?;
             self.has_frame = true;
+            Ok(())
+        }
+
+        fn upload_frame_for_source(
+            &mut self,
+            source_key: &str,
+            frame: &DecodedFrame,
+        ) -> Result<(), String> {
+            let Some(data) = frame.data.as_ref() else {
+                return Ok(());
+            };
+            if frame.width == 0 || frame.height == 0 {
+                return Ok(());
+            }
+            let needs_recreate = match self.layer_textures.get(source_key) {
+                Some(ft) => {
+                    ft.width != frame.width
+                        || ft.height != frame.height
+                        || ft.format != frame.format
+                }
+                None => true,
+            };
+            if needs_recreate {
+                let created = Self::create_frame_textures(
+                    &self.device,
+                    frame.width,
+                    frame.height,
+                    frame.format,
+                )?;
+                self.layer_textures.insert(source_key.to_string(), created);
+            }
+            let Some(ft) = self.layer_textures.get(source_key) else {
+                return Ok(());
+            };
+            Self::upload_frame_into(&self.context, ft, frame, data)?;
+            Ok(())
+        }
+
+        fn retain_source_textures(&mut self, active_keys: &HashSet<String>) {
+            self.layer_textures.retain(|k, _| active_keys.contains(k));
+        }
+
+        fn draw_textured_quad(
+            &self,
+            ft: &FrameTextures,
+            params: LayerRenderParams,
+        ) -> Result<(), (bool, String)> {
+            let fit = compute_fit_rect(ft.width, ft.height, self.width, self.height, params.cover);
+            let transform = LayerTransformCb {
+                rect_ndc: viewport_to_ndc_rect(
+                    fit.x,
+                    fit.y,
+                    fit.width,
+                    fit.height,
+                    self.width,
+                    self.height,
+                ),
+                mirror_uv: [if params.mirror_x { -1.0 } else { 1.0 }, 1.0],
+                _pad: [0.0, 0.0],
+            };
+            let effects = LayerEffectsCb {
+                opacity: params.opacity.clamp(0.0, 1.0),
+                brightness: params.brightness.clamp(0.0, 4.0),
+                contrast: params.contrast.clamp(0.0, 4.0),
+                saturation: params.saturation.clamp(0.0, 4.0),
+                invert_flag: if params.invert { 1.0 } else { 0.0 },
+                _pad: [0.0; 3],
+            };
+            write_constant_buffer(&self.context, &self.cb_transform, &transform)
+                .map_err(|e| (false, e))?;
+            write_constant_buffer(&self.context, &self.cb_effects, &effects)
+                .map_err(|e| (false, e))?;
+
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: self.width as f32,
+                Height: self.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+
+            unsafe {
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context.IASetInputLayout(None);
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                self.context.VSSetShader(&self.vs, None);
+                self.context
+                    .VSSetConstantBuffers(0, Some(&[Some(self.cb_transform.clone())]));
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(self.cb_effects.clone())]));
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                let active_blend = match params.blend_mode {
+                    1 => &self.blend_screen,
+                    2 => &self.blend_add,
+                    3 => &self.blend_multiply,
+                    _ => &self.blend_normal,
+                };
+                self.context
+                    .OMSetBlendState(Some(active_blend), None, 0xFFFF_FFFF);
+
+                match ft.format {
+                    PixelFormat::Nv12 => {
+                        self.context.PSSetShader(&self.ps_nv12, None);
+                        let srvs = [
+                            Some(ft.plane0.srv.clone()),
+                            ft.plane1.as_ref().map(|p| p.srv.clone()),
+                            None,
+                        ];
+                        self.context.PSSetShaderResources(0, Some(&srvs));
+                    }
+                    PixelFormat::Yuv420p => {
+                        self.context.PSSetShader(&self.ps_yuv420p, None);
+                        let srvs = [
+                            Some(ft.plane0.srv.clone()),
+                            ft.plane1.as_ref().map(|p| p.srv.clone()),
+                            ft.plane2.as_ref().map(|p| p.srv.clone()),
+                        ];
+                        self.context.PSSetShaderResources(0, Some(&srvs));
+                    }
+                    PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                        self.context.PSSetShader(&self.ps_bgra, None);
+                        let srvs = [Some(ft.plane0.srv.clone()), None, None];
+                        self.context.PSSetShaderResources(0, Some(&srvs));
+                    }
+                }
+
+                self.context.Draw(4, 0);
+            }
             Ok(())
         }
 
@@ -1189,97 +1355,53 @@ mod win_impl {
             };
 
             unsafe {
-                self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-                self.context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.context
+                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
 
             if !blackout && self.has_frame {
                 if let Some(ft) = self.frame_tex.as_ref() {
-                    let fit = compute_fit_rect(
-                        ft.width,
-                        ft.height,
-                        self.width,
-                        self.height,
-                        params.cover,
-                    );
-                    let transform = LayerTransformCb {
-                        rect_ndc: viewport_to_ndc_rect(
-                            fit.x,
-                            fit.y,
-                            fit.width,
-                            fit.height,
-                            self.width,
-                            self.height,
-                        ),
-                        mirror_uv: [if params.mirror_x { -1.0 } else { 1.0 }, 1.0],
-                        _pad: [0.0, 0.0],
-                    };
-                    let effects = LayerEffectsCb {
-                        opacity: params.opacity.clamp(0.0, 1.0),
-                        brightness: params.brightness.clamp(0.0, 4.0),
-                        contrast: params.contrast.clamp(0.0, 4.0),
-                        saturation: params.saturation.clamp(0.0, 4.0),
-                        invert_flag: if params.invert { 1.0 } else { 0.0 },
-                        _pad: [0.0; 3],
-                    };
-                    if let Err(e) = write_constant_buffer(&self.context, &self.cb_transform, &transform) {
-                        return Err((false, e));
+                    self.draw_textured_quad(ft, params)?;
+                }
+            }
+
+            let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
+            if hr.is_err() {
+                let device_lost = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+                return Err((device_lost, format!("SwapChain::Present failed: {:?}", hr)));
+            }
+            Ok(())
+        }
+
+        fn render_layers_and_present(
+            &mut self,
+            blackout: bool,
+            bindings: &[NativeLayerBinding],
+            sync_interval: u32,
+        ) -> Result<(), (bool, String)> {
+            let Some(rtv) = self.rtv.as_ref() else {
+                return Ok(());
+            };
+            let Some(sc) = self.swap_chain.as_ref() else {
+                return Ok(());
+            };
+
+            unsafe {
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.context
+                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+
+            if !blackout {
+                for binding in bindings {
+                    if binding.params.opacity <= 0.0001 {
+                        continue;
                     }
-                    if let Err(e) = write_constant_buffer(&self.context, &self.cb_effects, &effects) {
-                        return Err((false, e));
-                    }
-
-                    let vp = D3D11_VIEWPORT {
-                        TopLeftX: 0.0,
-                        TopLeftY: 0.0,
-                        Width: self.width as f32,
-                        Height: self.height as f32,
-                        MinDepth: 0.0,
-                        MaxDepth: 1.0,
-                    };
-
-                    unsafe {
-                        self.context.RSSetViewports(Some(&[vp]));
-                        self.context.IASetInputLayout(None);
-                        self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                        self.context.VSSetShader(&self.vs, None);
-                        self.context.VSSetConstantBuffers(0, Some(&[Some(self.cb_transform.clone())]));
-                        self.context.PSSetConstantBuffers(0, Some(&[Some(self.cb_effects.clone())]));
-                        self.context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-                        let active_blend = match params.blend_mode {
-                            1 => &self.blend_screen,
-                            2 => &self.blend_add,
-                            3 => &self.blend_multiply,
-                            _ => &self.blend_normal,
-                        };
-                        self.context.OMSetBlendState(Some(active_blend), None, 0xFFFF_FFFF);
-
-                        match ft.format {
-                            PixelFormat::Nv12 => {
-                                self.context.PSSetShader(&self.ps_nv12, None);
-                                let srvs = [
-                                    Some(ft.plane0.srv.clone()),
-                                    ft.plane1.as_ref().map(|p| p.srv.clone()),
-                                ];
-                                self.context.PSSetShaderResources(0, Some(&srvs));
-                            }
-                            PixelFormat::Yuv420p => {
-                                self.context.PSSetShader(&self.ps_yuv420p, None);
-                                let srvs = [
-                                    Some(ft.plane0.srv.clone()),
-                                    ft.plane1.as_ref().map(|p| p.srv.clone()),
-                                    ft.plane2.as_ref().map(|p| p.srv.clone()),
-                                ];
-                                self.context.PSSetShaderResources(0, Some(&srvs));
-                            }
-                            PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
-                                self.context.PSSetShader(&self.ps_bgra, None);
-                                let srvs = [Some(ft.plane0.srv.clone())];
-                                self.context.PSSetShaderResources(0, Some(&srvs));
-                            }
-                        }
-
-                        self.context.Draw(4, 0);
+                    if let Some(ft) = self.layer_textures.get(&binding.source_key) {
+                        self.draw_textured_quad(ft, binding.params)?;
                     }
                 }
             }
@@ -1344,6 +1466,7 @@ mod win_impl {
             }
             if let Some(p) = pipeline.as_mut() {
                 p.has_frame = false;
+                p.layer_textures.clear();
             }
             lifecycle.handle_close();
             *dirty = false;
@@ -1366,6 +1489,9 @@ mod win_impl {
             let mut hwnd: Option<HWND> = None;
             let mut lifecycle = OutputWindowLifecycle::default();
             let mut frame_source: Option<Arc<DecodedFrameQueue>> = None;
+            let mut layer_bindings: Vec<NativeLayerBinding> = Vec::new();
+            let mut layer_clocks: HashMap<String, PresentationClock> = HashMap::new();
+            let mut use_multi_layer = false;
             let mut blackout = false;
             let mut params = LayerRenderParams::default();
             let mut recovery = DeviceLossRecovery::new(3);
@@ -1422,7 +1548,9 @@ mod win_impl {
                                 if !unsafe { IsWindow(existing).as_bool() } {
                                     if let Some(p) = pipeline.as_mut() {
                                         p.detach_swapchain();
+                                        p.layer_textures.clear();
                                     }
+                                    layer_clocks.clear();
                                     hwnd = None;
                                     lifecycle.handle_hwnd_invalidated();
                                 }
@@ -1572,7 +1700,43 @@ mod win_impl {
                             }
                         }
                         PresenterCommand::SetFrameSource(src) => {
+                            let switch_single = src.is_some();
                             frame_source = src;
+                            if switch_single {
+                                use_multi_layer = false;
+                                layer_bindings.clear();
+                                layer_clocks.clear();
+                                if let Some(p) = pipeline.as_mut() {
+                                    p.layer_textures.clear();
+                                }
+                            }
+                        }
+                        PresenterCommand::SetLayerBindings(mut bindings) => {
+                            bindings.sort_by(|a, b| {
+                                a.z_index
+                                    .cmp(&b.z_index)
+                                    .then_with(|| a.layer_id.cmp(&b.layer_id))
+                            });
+                            let mut active_keys: HashSet<String> = HashSet::new();
+                            let mut playing_by_key: HashMap<String, bool> = HashMap::new();
+                            for b in &bindings {
+                                active_keys.insert(b.source_key.clone());
+                                let entry = playing_by_key
+                                    .entry(b.source_key.clone())
+                                    .or_insert(false);
+                                *entry = *entry || b.playing;
+                            }
+                            layer_clocks.retain(|k, _| active_keys.contains(k));
+                            for (key, any_playing) in playing_by_key {
+                                let clk = layer_clocks.entry(key).or_default();
+                                clk.set_playing(any_playing);
+                            }
+                            if let Some(p) = pipeline.as_mut() {
+                                p.retain_source_textures(&active_keys);
+                            }
+                            use_multi_layer = true;
+                            layer_bindings = bindings;
+                            dirty = true;
                         }
                         PresenterCommand::SetPlaybackState { playing, speed } => {
                             clock.set_playing(playing);
@@ -1712,6 +1876,7 @@ mod win_impl {
                             // Park/hide the HWND & swapchain instead of destroying them so
                             // re-opening does not re-trigger GPU overlay/DWM hooks or lag.
                             OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
+                            layer_clocks.clear();
                             Self::park_output_closed(
                                 hwnd,
                                 &mut pipeline,
@@ -1724,7 +1889,10 @@ mod win_impl {
                         }
                         PresenterCommand::Shutdown => {
                             OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
+                            layer_bindings.clear();
+                            layer_clocks.clear();
                             if let Some(p) = pipeline.as_mut() {
+                                p.layer_textures.clear();
                                 p.detach_swapchain();
                             }
                             drop(pipeline);
@@ -1752,8 +1920,10 @@ mod win_impl {
                     pump_window_messages();
                     if !unsafe { IsWindow(h).as_bool() } {
                         if let Some(p) = pipeline.as_mut() {
+                            p.layer_textures.clear();
                             p.detach_swapchain();
                         }
+                        layer_clocks.clear();
                         hwnd = None;
                         let was_visible = lifecycle.visible;
                         lifecycle.handle_hwnd_invalidated();
@@ -1774,6 +1944,7 @@ mod win_impl {
 
                 if OUTPUT_CLOSE_REQUESTED.swap(false, Ordering::AcqRel) {
                     if lifecycle.handle_user_close_request() {
+                        layer_clocks.clear();
                         Self::park_output_closed(
                             hwnd,
                             &mut pipeline,
@@ -1806,7 +1977,51 @@ mod win_impl {
                 // holds current GPU texture until due, drops only genuinely late frames,
                 // and recycles frame buffers back into the bounded queue pool.
                 let mut sleep_ms = 16u64;
-                if let Some(q) = frame_source.as_ref() {
+                if use_multi_layer {
+                    for clk in layer_clocks.values_mut() {
+                        clk.advance_wall_us(elapsed_us);
+                    }
+                    let mut polled_keys: HashSet<String> = HashSet::new();
+                    let mut min_sleep_ms = 16u64;
+                    let mut total_dropped_late = 0u64;
+                    for binding in &layer_bindings {
+                        // Never poll the same shared queue twice for duplicate layers.
+                        if !polled_keys.insert(binding.source_key.clone()) {
+                            continue;
+                        }
+                        let clk = layer_clocks.entry(binding.source_key.clone()).or_default();
+                        let poll = poll_next_frame_paced(&binding.frame_queue, clk);
+                        min_sleep_ms = min_sleep_ms.min(poll.wait_ms.clamp(1, 16));
+                        total_dropped_late = total_dropped_late.saturating_add(poll.dropped_late);
+                        if let Some(frame) = poll.frame_to_upload {
+                            let frame_fmt = frame.format;
+                            if let Some(p) = pipeline.as_mut() {
+                                match p.upload_frame_for_source(&binding.source_key, &frame) {
+                                    Ok(()) => {
+                                        dirty = true;
+                                        if let Ok(mut s) = status.lock() {
+                                            s.last_frame_format = Some(frame_fmt);
+                                            s.clock_drift_ms = clk.last_drift_ms();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.last_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            binding.frame_queue.recycle_frame(frame);
+                        }
+                    }
+                    if total_dropped_late > 0 {
+                        if let Ok(mut s) = status.lock() {
+                            s.dropped_late_frames =
+                                s.dropped_late_frames.saturating_add(total_dropped_late);
+                        }
+                    }
+                    sleep_ms = min_sleep_ms;
+                } else if let Some(q) = frame_source.as_ref() {
                     let poll = poll_next_frame_paced(q, &mut clock);
                     sleep_ms = poll.wait_ms.clamp(1, 16);
 
@@ -1841,7 +2056,12 @@ mod win_impl {
 
                 if dirty && hwnd.is_some() {
                     if let Some(p) = pipeline.as_mut() {
-                        match p.render_and_present(blackout, params, 1) {
+                        let present_res = if use_multi_layer {
+                            p.render_layers_and_present(blackout, &layer_bindings, 1)
+                        } else {
+                            p.render_and_present(blackout, params, 1)
+                        };
+                        match present_res {
                             Ok(()) => {
                                 dirty = false;
                                 recovery.record_recovered();
@@ -1925,6 +2145,7 @@ mod win_impl {
                                                 OUTPUT_CLOSE_REQUESTED
                                                     .store(false, Ordering::Release);
                                                 deferred_cmds.clear();
+                                                layer_clocks.clear();
                                                 Self::park_output_closed(
                                                     hwnd,
                                                     &mut pipeline,
@@ -2043,9 +2264,14 @@ mod win_impl {
                         }
                     }
                 } else {
+                    let any_playing = if use_multi_layer {
+                        layer_clocks.values().any(PresentationClock::is_playing)
+                    } else {
+                        clock.is_playing()
+                    };
                     let wait = match hwnd {
                         Some(h) if unsafe { IsIconic(h).as_bool() } => 32,
-                        Some(_) if !clock.is_playing() => 32,
+                        Some(_) if !any_playing => 32,
                         Some(_) => sleep_ms,
                         None => 32,
                     };
@@ -2150,7 +2376,46 @@ mod tests {
     fn extra_hlsl_shaders_have_valid_entry_points() {
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("tex_u"));
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("tex_v"));
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("saturate(rgb) * a, a"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("tex_rgba"));
+        assert!(BGRA_EFFECTS_PS_HLSL.contains("saturate(rgb) * a, a"));
+        assert!(
+            crate::native_engine::d3d11_renderer::NV12_EFFECTS_PS_HLSL
+                .contains("saturate(rgb) * a, a")
+        );
+    }
+
+    #[test]
+    fn premultiplied_blend_equations_fade_cleanly_at_partial_opacity() {
+        let eval = |mode: u32, s: f32, d: f32, a: f32| -> f32 {
+            let p = s * a;
+            match mode {
+                0 => p + d * (1.0 - a),       // normal: ONE, INV_SRC_ALPHA
+                1 => p + d * (1.0 - p),       // screen: ONE, INV_SRC_COLOR
+                2 => (p + d).clamp(0.0, 1.0), // add: ONE, ONE
+                3 => d * p + d * (1.0 - a),   // multiply: DEST_COLOR, INV_SRC_ALPHA
+                _ => p + d * (1.0 - a),
+            }
+        };
+
+        let s = 0.8f32;
+        let d = 0.4f32;
+        // At opacity 0, every mode must leave destination unchanged.
+        for mode in 0..=3 {
+            assert!((eval(mode, s, d, 0.0) - d).abs() < 1e-5, "mode {mode} failed at a=0");
+        }
+        // At partial opacity, screen and multiply match linear interpolation against full blend.
+        let screen_full = 1.0 - (1.0 - d) * (1.0 - s);
+        let mult_full = d * s;
+        assert!((eval(0, s, d, 0.5) - (d + (s - d) * 0.5)).abs() < 1e-5);
+        assert!((eval(1, s, d, 0.5) - (d + (screen_full - d) * 0.5)).abs() < 1e-5);
+        assert!((eval(2, s, d, 0.5) - (d + s * 0.5)).abs() < 1e-5);
+        assert!((eval(3, s, d, 0.5) - (d + (mult_full - d) * 0.5)).abs() < 1e-5);
+        // At full opacity, every mode hits its exact classic result.
+        assert!((eval(0, s, d, 1.0) - s).abs() < 1e-5);
+        assert!((eval(1, s, d, 1.0) - screen_full).abs() < 1e-5);
+        assert!((eval(2, s, d, 1.0) - 1.0).abs() < 1e-5);
+        assert!((eval(3, s, d, 1.0) - mult_full).abs() < 1e-5);
     }
 
     #[test]

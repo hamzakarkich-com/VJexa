@@ -39,6 +39,11 @@ function readWaveSample(wave: ArrayLike<number>, index: number, total: number, s
   return clamp(((raw - 128) / 128) * sensitivity, -1, 1);
 }
 
+const gradientCache = new WeakMap<
+  CanvasRenderingContext2D,
+  Map<string, CanvasGradient | string>
+>();
+
 function makeLinearGradient(
   ctx: CanvasRenderingContext2D,
   x0: number,
@@ -49,9 +54,22 @@ function makeLinearGradient(
   secondary: string
 ): CanvasGradient | string {
   if (typeof ctx.createLinearGradient !== 'function') return primary;
+  const key = `${Math.round(x0)}|${Math.round(y0)}|${Math.round(x1)}|${Math.round(y1)}|${primary}|${secondary}`;
+  let perCtx = gradientCache.get(ctx);
+  if (!perCtx) {
+    perCtx = new Map();
+    gradientCache.set(ctx, perCtx);
+  }
+  const cached = perCtx.get(key);
+  if (cached !== undefined) return cached;
   const grad = ctx.createLinearGradient(x0, y0, x1, y1);
   grad.addColorStop(0, primary);
   grad.addColorStop(1, secondary);
+  if (perCtx.size >= 16) {
+    const oldest = perCtx.keys().next().value;
+    if (oldest !== undefined) perCtx.delete(oldest);
+  }
+  perCtx.set(key, grad);
   return grad;
 }
 
@@ -98,8 +116,8 @@ export function computeVisualizerFrameSignature(
 /**
  * Draws a crisp, lag-free real-time audio visualizer onto any Canvas2D context.
  * Supports `waveform`, `bars`, `circle`, and `mirror-bars`, renders safely on
- * empty/silent data, and resets `shadowBlur` to avoid slowing down subsequent layers
- * on Intel Integrated Graphics.
+ * empty/silent data, batches circle spokes into a single path, caches gradients,
+ * and uses a fast 2-pass glow instead of expensive per-primitive `shadowBlur`.
  */
 export function drawAudioVisualizer(
   ctx: CanvasRenderingContext2D,
@@ -135,13 +153,10 @@ export function drawAudioVisualizer(
   }
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+  ctx.shadowBlur = 0;
 
-  if (cfg.glow) {
-    ctx.shadowColor = cfg.primaryColor;
-    ctx.shadowBlur = Math.round(14 * Math.max(0.7, scaleUnit));
-  } else {
-    ctx.shadowBlur = 0;
-  }
+  const prevAlpha = typeof ctx.globalAlpha === 'number' ? ctx.globalAlpha : 1;
+  const glowPad = Math.max(2, Math.round(4 * Math.max(0.7, scaleUnit)));
 
   switch (cfg.mode) {
     case 'waveform': {
@@ -150,7 +165,7 @@ export function drawAudioVisualizer(
       const spanW = width - padX * 2;
       const centerY = height * 0.5;
       const amp = height * 0.34;
-      ctx.strokeStyle = makeLinearGradient(
+      const stroke = makeLinearGradient(
         ctx,
         padX,
         centerY,
@@ -159,7 +174,7 @@ export function drawAudioVisualizer(
         cfg.primaryColor,
         cfg.secondaryColor
       );
-      ctx.lineWidth = lineWidth;
+      ctx.strokeStyle = stroke;
       ctx.beginPath();
       for (let i = 0; i < points; i += 1) {
         const t = i / (points - 1);
@@ -168,6 +183,13 @@ export function drawAudioVisualizer(
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
+      if (cfg.glow) {
+        ctx.globalAlpha = prevAlpha * 0.28;
+        ctx.lineWidth = lineWidth * 3.2;
+        ctx.stroke();
+        ctx.globalAlpha = prevAlpha;
+      }
+      ctx.lineWidth = lineWidth;
       ctx.stroke();
       break;
     }
@@ -180,7 +202,7 @@ export function drawAudioVisualizer(
       const totalW = width - padX * 2;
       const slotW = totalW / barCount;
       const barW = Math.max(2, slotW * 0.68);
-      ctx.fillStyle = makeLinearGradient(
+      const fill = makeLinearGradient(
         ctx,
         0,
         baseY,
@@ -189,11 +211,28 @@ export function drawAudioVisualizer(
         cfg.primaryColor,
         cfg.secondaryColor
       );
+      const barX = new Float32Array(barCount);
+      const barH = new Float32Array(barCount);
       for (let i = 0; i < barCount; i += 1) {
         const v = readScaledBin(bins, i, barCount, cfg.sensitivity);
-        const barH = Math.max(3, v * maxH);
-        const x = padX + i * slotW + (slotW - barW) * 0.5;
-        ctx.fillRect(x, baseY - barH, barW, barH);
+        barH[i] = Math.max(3, v * maxH);
+        barX[i] = padX + i * slotW + (slotW - barW) * 0.5;
+      }
+      ctx.fillStyle = fill;
+      if (cfg.glow) {
+        ctx.globalAlpha = prevAlpha * 0.22;
+        for (let i = 0; i < barCount; i += 1) {
+          ctx.fillRect(
+            barX[i] - glowPad,
+            baseY - barH[i] - glowPad,
+            barW + glowPad * 2,
+            barH[i] + glowPad
+          );
+        }
+        ctx.globalAlpha = prevAlpha;
+      }
+      for (let i = 0; i < barCount; i += 1) {
+        ctx.fillRect(barX[i], baseY - barH[i], barW, barH[i]);
       }
       break;
     }
@@ -206,7 +245,7 @@ export function drawAudioVisualizer(
       const totalW = width - padX * 2;
       const slotW = totalW / barCount;
       const barW = Math.max(2, slotW * 0.66);
-      ctx.fillStyle = makeLinearGradient(
+      const fill = makeLinearGradient(
         ctx,
         padX,
         centerY - maxHalfH,
@@ -215,11 +254,28 @@ export function drawAudioVisualizer(
         cfg.primaryColor,
         cfg.secondaryColor
       );
+      const barX = new Float32Array(barCount);
+      const barHalf = new Float32Array(barCount);
       for (let i = 0; i < barCount; i += 1) {
         const v = readScaledBin(bins, i, barCount, cfg.sensitivity);
-        const halfH = Math.max(2, v * maxHalfH);
-        const x = padX + i * slotW + (slotW - barW) * 0.5;
-        ctx.fillRect(x, centerY - halfH, barW, halfH * 2);
+        barHalf[i] = Math.max(2, v * maxHalfH);
+        barX[i] = padX + i * slotW + (slotW - barW) * 0.5;
+      }
+      ctx.fillStyle = fill;
+      if (cfg.glow) {
+        ctx.globalAlpha = prevAlpha * 0.22;
+        for (let i = 0; i < barCount; i += 1) {
+          ctx.fillRect(
+            barX[i] - glowPad,
+            centerY - barHalf[i] - glowPad,
+            barW + glowPad * 2,
+            (barHalf[i] + glowPad) * 2
+          );
+        }
+        ctx.globalAlpha = prevAlpha;
+      }
+      for (let i = 0; i < barCount; i += 1) {
+        ctx.fillRect(barX[i], centerY - barHalf[i], barW, barHalf[i] * 2);
       }
       break;
     }
@@ -231,8 +287,7 @@ export function drawAudioVisualizer(
       const bassBoost = clamp((data.bass ?? 0) * cfg.sensitivity * 0.14, 0, 0.2);
       const baseRadius = Math.min(width, height) * (0.2 + bassBoost);
       const maxOut = Math.min(width, height) * 0.22;
-
-      ctx.strokeStyle = makeLinearGradient(
+      const stroke = makeLinearGradient(
         ctx,
         cx - baseRadius,
         cy - baseRadius,
@@ -241,26 +296,44 @@ export function drawAudioVisualizer(
         cfg.primaryColor,
         cfg.secondaryColor
       );
-      ctx.lineWidth = Math.max(1.5, lineWidth * 0.9);
+      ctx.strokeStyle = stroke;
+
+      const r0 = baseRadius + 4 * Math.max(0.7, scaleUnit);
       ctx.beginPath();
       ctx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
+      if (cfg.glow) {
+        ctx.globalAlpha = prevAlpha * 0.26;
+        ctx.lineWidth = Math.max(3, lineWidth * 2.8);
+        ctx.stroke();
+        ctx.globalAlpha = prevAlpha;
+      }
+      ctx.lineWidth = Math.max(1.5, lineWidth * 0.9);
       ctx.stroke();
 
-      ctx.lineWidth = Math.max(1.5, lineWidth);
+      // Batch all 48 radial spokes into a single beginPath() + stroke() draw call.
+      ctx.beginPath();
       for (let i = 0; i < spokes; i += 1) {
         const v = readScaledBin(bins, i, spokes, cfg.sensitivity);
         const angle = (i / spokes) * Math.PI * 2 - Math.PI / 2;
-        const r0 = baseRadius + 4 * Math.max(0.7, scaleUnit);
         const r1 = r0 + Math.max(3, v * maxOut);
-        ctx.beginPath();
-        ctx.moveTo(cx + Math.cos(angle) * r0, cy + Math.sin(angle) * r0);
-        ctx.lineTo(cx + Math.cos(angle) * r1, cy + Math.sin(angle) * r1);
-        ctx.stroke();
+        const cosA = Math.cos(angle);
+        const sinA = Math.sin(angle);
+        ctx.moveTo(cx + cosA * r0, cy + sinA * r0);
+        ctx.lineTo(cx + cosA * r1, cy + sinA * r1);
       }
+      if (cfg.glow) {
+        ctx.globalAlpha = prevAlpha * 0.26;
+        ctx.lineWidth = Math.max(3, lineWidth * 2.8);
+        ctx.stroke();
+        ctx.globalAlpha = prevAlpha;
+      }
+      ctx.lineWidth = Math.max(1.5, lineWidth);
+      ctx.stroke();
       break;
     }
   }
 
+  ctx.globalAlpha = prevAlpha;
   ctx.shadowBlur = 0;
   ctx.restore();
 }

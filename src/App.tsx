@@ -162,6 +162,9 @@ import {
   nativeScanMediaFolder,
   nativeSetComputeMode,
   nativeSetMediaPermissionPolicy,
+  nativeSetPreferredMediaBackend,
+  nativeStopMultiLayers,
+  nativeSyncMultiLayers,
   resolveLocalMediaUrl,
   subscribeMediaPermissionRequests,
   subscribeNativeFileDrop,
@@ -175,7 +178,7 @@ import {
   type D3d11SyncCache,
 } from './lib/d3d11Sync';
 import { hasVisibleAudioLayer, hasVisibleImageLayer } from './lib/imageOutput';
-import { resolvePerformanceProfile } from './lib/performance';
+import { resolvePerformanceProfile, resolvePreviewConfig } from './lib/performance';
 import { PlaybackEngine } from './engine/PlaybackEngine';
 import { SceneCanvas } from './components/SceneCanvas';
 import { DeckClipCard, MediaLibraryRow } from './components/StudioListItems';
@@ -452,6 +455,7 @@ function VJexaStudio() {
   } | null>(null);
   const d3d11SyncCacheRef = useRef<D3d11SyncCache>(createD3d11SyncCache());
   const d3d11IpcQueueRef = useRef<D3d11IpcQueue>(new D3d11IpcQueue());
+  const d3d11MultiLayerSigRef = useRef<string>('');
   const exportInProgressRef = useRef(false);
   const exportAbortRef = useRef<AbortController | null>(null);
   const loadTokenRef = useRef(0);
@@ -861,13 +865,16 @@ function VJexaStudio() {
         d3d11OutputActiveRef.current = false;
         d3d11ImageFallbackRef.current = false;
         d3d11SyncCacheRef.current = createD3d11SyncCache();
+        d3d11MultiLayerSigRef.current = '';
         outputOpenRef.current = false;
         setNativeOutputActive(false);
         setD3d11OutputActive(false);
         setOutputOpen(false);
         if (wasD3d11) {
           void d3d11IpcQueueRef.current.enqueueForce(async () => {
+            await nativeStopMultiLayers();
             await nativeEngineControl({ type: 'stop' });
+            await nativeSetPreferredMediaBackend('webview2-html5');
           });
         }
         showStatus('Output window closed', 2500);
@@ -894,7 +901,9 @@ function VJexaStudio() {
         d3d11IpcQueueRef.current.invalidate();
         void d3d11IpcQueueRef.current.enqueueForce(async () => {
           await nativeRendererCloseOutput().catch(() => {});
+          await nativeStopMultiLayers();
           await nativeEngineControl({ type: 'stop' });
+          await nativeSetPreferredMediaBackend('webview2-html5');
         });
       }
       revokeAllBlobUrls();
@@ -934,9 +943,12 @@ function VJexaStudio() {
           try {
             await d3d11IpcQueueRef.current.enqueueForce(async () => {
               await nativeRendererCloseOutput().catch(() => {});
+              await nativeStopMultiLayers();
               await nativeEngineControl({ type: 'stop' });
+              await nativeSetPreferredMediaBackend('webview2-html5');
             });
             d3d11SyncCacheRef.current = createD3d11SyncCache();
+            d3d11MultiLayerSigRef.current = '';
             d3d11OutputActiveRef.current = false;
             setD3d11OutputActive(false);
 
@@ -994,10 +1006,11 @@ function VJexaStudio() {
   useEffect(() => {
     if (!d3d11OutputActive) {
       d3d11SyncCacheRef.current = createD3d11SyncCache();
+      d3d11MultiLayerSigRef.current = '';
       return;
     }
 
-    // Native D3D11 experimental output currently decodes single video layers only.
+    // Native D3D11 renders video layers natively (single- and multi-layer).
     // When an image or audio visualizer layer becomes visible, cleanly switch to
     // WebView2 Output (direct <img> fast-path + pre-scaled image cache + Canvas2D
     // visualizer) instead of showing a blank/black screen.
@@ -1016,9 +1029,12 @@ function VJexaStudio() {
         try {
           await d3d11IpcQueueRef.current.enqueueForce(async () => {
             await nativeRendererCloseOutput().catch(() => {});
+            await nativeStopMultiLayers();
             await nativeEngineControl({ type: 'stop' });
+            await nativeSetPreferredMediaBackend('webview2-html5');
           });
           d3d11SyncCacheRef.current = createD3d11SyncCache();
+          d3d11MultiLayerSigRef.current = '';
           d3d11OutputActiveRef.current = false;
           setD3d11OutputActive(false);
           const opened = await nativeOpenOutputWindow(
@@ -1058,9 +1074,80 @@ function VJexaStudio() {
       return;
     }
 
-    const topVideo = [...layers]
+    const activeVideoLayers = [...layers]
       .filter((l) => l.enabled && l.mediaType === 'video' && Boolean(l.path))
-      .sort((a, b) => b.zIndex - a.zIndex)[0];
+      .sort((a, b) => a.zIndex - b.zIndex);
+
+    // Phase 2 multi-layer path: when 2+ video layers are visible, route all active
+    // video layers through the deduplicated native SourceDecoderPool + D3D11 compositor
+    // and avoid spawning a duplicate single-layer decoder.
+    if (activeVideoLayers.length >= 2) {
+      const queue = d3d11IpcQueueRef.current;
+      const epoch = queue.currentEpoch();
+      const sig = JSON.stringify({
+        blackout,
+        masterOpacity,
+        masterVolume,
+        masterMute,
+        width: settings.width,
+        height: settings.height,
+        fitMode: settings.fitMode,
+        layers: activeVideoLayers.map((l) => [
+          l.id,
+          l.path,
+          l.zIndex,
+          l.playing,
+          l.loop,
+          Math.round(l.opacity * 100),
+          Math.round(l.fadeFactor * 1000),
+          l.blendMode,
+        ]),
+      });
+      if (sig !== d3d11MultiLayerSigRef.current) {
+        const wasSingleLayer = d3d11SyncCacheRef.current.media !== null;
+        d3d11MultiLayerSigRef.current = sig;
+        d3d11SyncCacheRef.current = createD3d11SyncCache();
+        void queue.enqueue(async () => {
+          if (wasSingleLayer) {
+            await nativeEngineControl({ type: 'stop' });
+          }
+          await nativeSyncMultiLayers({
+            layers: activeVideoLayers.map((l) => ({
+              id: l.id,
+              name: l.name,
+              media_type: l.mediaType,
+              path: l.path,
+              z_index: l.zIndex,
+              enabled: l.enabled,
+              playing: l.playing,
+              opacity: l.opacity,
+              fade_factor: l.fadeFactor,
+              blend_mode: l.blendMode,
+              volume: l.volume,
+              mute: l.mute,
+              loop_enabled: l.loop,
+            })),
+            blackout,
+            master_opacity: masterOpacity,
+            master_volume: masterVolume,
+            master_mute: masterMute,
+            output_width: settings.width,
+            output_height: settings.height,
+            fit_mode: settings.fitMode === 'cover' ? 'cover' : 'contain',
+          });
+        }, epoch);
+      }
+      return;
+    }
+
+    // Leaving multi-layer mode: shut down pooled decoders before falling back to single-layer path.
+    if (d3d11MultiLayerSigRef.current !== '') {
+      d3d11MultiLayerSigRef.current = '';
+      const queue = d3d11IpcQueueRef.current;
+      void queue.enqueue(() => nativeStopMultiLayers(), queue.currentEpoch());
+    }
+
+    const topVideo = activeVideoLayers[activeVideoLayers.length - 1];
 
     const effOpacity = topVideo
       ? Math.max(
@@ -1161,6 +1248,8 @@ function VJexaStudio() {
     layers,
     blackout,
     masterOpacity,
+    masterVolume,
+    masterMute,
     settings.fitMode,
     settings.computeMode,
     settings.selectedMonitorId,
@@ -1560,6 +1649,12 @@ function VJexaStudio() {
     async (paths: string[], targetDeckId?: string, createNewDeckName?: string) => {
       if (paths.length === 0) return;
       const importToken = loadTokenRef.current;
+      // Dynamically allowlist valid imported media files (e.g. images picked via dialog)
+      // in Tauri v2's narrowed assetProtocol scope before creating asset.localhost URLs.
+      if (isTauriRuntime()) {
+        await nativeCheckFilesExist(paths);
+        if (importToken !== loadTokenRef.current) return;
+      }
       let deckId = targetDeckId ?? activeDeckId;
       if (createNewDeckName) {
         const created = createDeck(createNewDeckName);
@@ -2067,6 +2162,10 @@ function VJexaStudio() {
       engine.setMasterOpacity(data.masterOpacity);
       engine.setMasterVolume(nextMasterVolume);
       engine.setMasterMute(data.masterMute);
+      if (Array.isArray(data.layers) && data.layers.length > 0) {
+        engine.restoreLayersPaused(data.layers, loadedMedia);
+      }
+      setSelectedLayerId(null);
 
       setCleanSnapshot(
         snapshotProjectState(loadedMedia, loadedDecks, data.settings, {
@@ -2427,6 +2526,7 @@ function VJexaStudio() {
           : 'image layers use WebView2 Output for crisp zero-lag display';
       } else if (settings.outputEngine === 'd3d11') {
         try {
+          await nativeSetPreferredMediaBackend('native-ffmpeg-d3d11');
           await nativeRendererOpenOutput(
             targetMonitorId,
             settings.width,
@@ -2438,6 +2538,7 @@ function VJexaStudio() {
           const rStatus = await nativeGetRendererStatus();
           if (rStatus?.d3d11Compiled && rStatus.deviceCreated && rStatus.swapchainActive && !rStatus.lastError) {
             d3d11SyncCacheRef.current = createD3d11SyncCache();
+            d3d11MultiLayerSigRef.current = '';
             d3d11IpcQueueRef.current.invalidate();
             d3d11OutputActiveRef.current = true;
             nativeOutputActiveRef.current = true;
@@ -2459,10 +2560,12 @@ function VJexaStudio() {
               ? 'Native Direct3D 11 is only available on Windows builds'
               : 'Direct3D 11 swapchain failed to initialize');
           await nativeRendererCloseOutput().catch(() => {});
+          await nativeSetPreferredMediaBackend('webview2-html5');
         } catch (err) {
           d3d11FallbackReason =
             err instanceof Error ? err.message : 'Direct3D 11 initialization error';
           await nativeRendererCloseOutput().catch(() => {});
+          await nativeSetPreferredMediaBackend('webview2-html5');
         }
       }
 
@@ -2540,7 +2643,9 @@ function VJexaStudio() {
       try {
         await d3d11IpcQueueRef.current.enqueueForce(async () => {
           await nativeRendererCloseOutput();
+          await nativeStopMultiLayers();
           await nativeEngineControl({ type: 'stop' });
+          await nativeSetPreferredMediaBackend('webview2-html5');
         });
       } catch (err) {
         closeFailed = true;
@@ -2552,6 +2657,7 @@ function VJexaStudio() {
         );
       } finally {
         d3d11SyncCacheRef.current = createD3d11SyncCache();
+        d3d11MultiLayerSigRef.current = '';
         d3d11OutputActiveRef.current = false;
         d3d11ImageFallbackRef.current = false;
         nativeOutputActiveRef.current = false;
@@ -3086,10 +3192,17 @@ function VJexaStudio() {
     [settings.performanceMode]
   );
 
-  const previewFpsCap =
-    outputOpen && settings.ecoPreviewWhileOutputOpen !== false
-      ? 15
-      : perfProfile.previewFpsCap;
+  const previewConfig = useMemo(
+    () =>
+      resolvePreviewConfig({
+        outputOpen,
+        ecoPreviewWhileOutputOpen: settings.ecoPreviewWhileOutputOpen,
+        width: settings.width,
+        height: settings.height,
+        profile: perfProfile,
+      }),
+    [outputOpen, settings.ecoPreviewWhileOutputOpen, settings.width, settings.height, perfProfile]
+  );
 
   const deckGridRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -4092,10 +4205,10 @@ function VJexaStudio() {
             >
               <SceneCanvas
                 engine={engine}
-                width={Math.min(1280, settings.width)}
-                height={Math.min(720, settings.height)}
+                width={previewConfig.width}
+                height={previewConfig.height}
                 fitMode={settings.fitMode}
-                previewFpsCap={previewFpsCap}
+                previewFpsCap={previewConfig.fpsCap}
                 maxWidth={perfProfile.maxOutputCanvasWidth}
                 maxHeight={perfProfile.maxOutputCanvasHeight}
                 className="h-full w-full"

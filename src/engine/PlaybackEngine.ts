@@ -5,7 +5,9 @@ import type {
   EngineMetrics,
   FitMode,
   LayerState,
+  MediaAsset,
   PerformanceMode,
+  ProjectData,
   SceneSyncMessage,
   TextLayerConfig,
   TransitionType,
@@ -581,8 +583,9 @@ export class PlaybackEngine {
 
   private throttledVisualizerSync(): void {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    // ~25 Hz compact frequency-bin sync for smooth low-CPU output waves.
-    if (now - this.lastVisualizerBroadcastAt >= 40) {
+    // Adaptive compact frequency-bin sync: ~30 Hz standard, ~25 Hz on low-end GPUs.
+    const intervalMs = this.performanceProfile.tier === 'low-end' ? 40 : 33;
+    if (now - this.lastVisualizerBroadcastAt >= intervalMs) {
       this.lastVisualizerBroadcastAt = now;
       broadcastSceneSync(this.getSnapshot());
     }
@@ -1478,6 +1481,325 @@ export class PlaybackEngine {
     this.layers.push(layer);
     this.emit();
     return { ...layer };
+  }
+
+  /**
+   * Restores saved project layers in a strictly paused state (never auto-plays
+   * audio/video and never triggers camera or microphone permission prompts).
+   * - Sorts layers by saved `zIndex` ascending (preserving relative order for ties).
+   * - Restores `text` and non-mic synthetic `visualizer://` layers directly with saved config/effects.
+   * - Restores `image`, `video`, and clip-based `audio` layers only when their `path` exists in
+   *   `mediaAssets` with `available === true` and a resolved `url`.
+   * - Skips `camera` layers and `mic` visualizer layers.
+   */
+  public restoreLayersPaused(
+    savedLayers: ProjectData['layers'],
+    mediaAssets: MediaAsset[]
+  ): LayerState[] {
+    for (const existing of [...this.layers]) {
+      this.stopLayerInternal(existing.id);
+    }
+    this.heldPlayingLayerIds = [];
+
+    if (!Array.isArray(savedLayers) || savedLayers.length === 0) {
+      this.emit();
+      return [];
+    }
+
+    const mediaByPath = new Map<string, MediaAsset>();
+    for (const asset of mediaAssets) {
+      if (asset.path && asset.available && asset.url) {
+        mediaByPath.set(asset.path, asset);
+      }
+    }
+
+    const sorted = savedLayers
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => {
+        const za = Number.isFinite(a.item.zIndex) ? a.item.zIndex : a.idx;
+        const zb = Number.isFinite(b.item.zIndex) ? b.item.zIndex : b.idx;
+        if (za !== zb) return za - zb;
+        return a.idx - b.idx;
+      })
+      .map((entry) => entry.item);
+
+    const eligible: LayerState[] = [];
+    let maxZ = this.zCounter;
+
+    for (const saved of sorted) {
+      if (saved.mediaType === 'camera') {
+        continue;
+      }
+
+      const isMicVisualizer =
+        saved.mediaType === 'audio' && saved.visualizerConfig?.source === 'mic';
+      if (isMicVisualizer) {
+        continue;
+      }
+
+      const isText = saved.mediaType === 'text';
+      const isNonMicVisualizer =
+        saved.mediaType === 'audio' &&
+        typeof saved.path === 'string' &&
+        saved.path.startsWith('visualizer://') &&
+        saved.visualizerConfig?.source !== 'mic';
+
+      const zIndex = Number.isFinite(saved.zIndex) ? saved.zIndex : ++maxZ;
+      if (zIndex > maxZ) maxZ = zIndex;
+
+      if (isText) {
+        const layerId = saved.id?.trim() ? saved.id : uid();
+        eligible.push({
+          id: layerId,
+          name: saved.name?.trim() || 'Text Overlay',
+          clipId: saved.clipId ?? null,
+          assetId: null,
+          path: saved.path || `text://${layerId}`,
+          mediaType: 'text',
+          sourceUrl: '',
+          zIndex,
+          enabled: Boolean(saved.enabled),
+          playing: false,
+          ended: false,
+          volume: 0,
+          opacity: clamp(saved.opacity ?? 100, 0, 100),
+          blendMode: normalizeBlendMode(saved.blendMode),
+          fadeFactor: 1,
+          fadingOut: false,
+          loop: false,
+          mute: true,
+          speed: 1,
+          effects: saved.effects
+            ? normalizeLayerEffects(saved.effects)
+            : { ...DEFAULT_LAYER_EFFECTS },
+          textConfig: normalizeTextConfig(saved.textConfig ?? DEFAULT_TEXT_CONFIG),
+          positionMs: 0,
+          durationMs: 0,
+        });
+        continue;
+      }
+
+      if (isNonMicVisualizer) {
+        const layerId = saved.id?.trim() ? saved.id : uid();
+        const vizCfg = normalizeVisualizerConfig(
+          saved.visualizerConfig ?? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' }
+        );
+        eligible.push({
+          id: layerId,
+          name: saved.name?.trim() || 'Audio Visualizer',
+          clipId: saved.clipId ?? null,
+          assetId: null,
+          path: saved.path || `visualizer://${layerId}`,
+          mediaType: 'audio',
+          sourceUrl: '',
+          zIndex,
+          enabled: Boolean(saved.enabled),
+          playing: false,
+          ended: false,
+          volume: 0,
+          opacity: clamp(saved.opacity ?? 100, 0, 100),
+          blendMode: normalizeBlendMode(saved.blendMode ?? 'screen'),
+          fadeFactor: 1,
+          fadingOut: false,
+          loop: false,
+          mute: true,
+          speed: 1,
+          effects: saved.effects
+            ? normalizeLayerEffects(saved.effects)
+            : { ...DEFAULT_LAYER_EFFECTS },
+          visualizerConfig: vizCfg,
+          positionMs: 0,
+          durationMs: 0,
+        });
+        continue;
+      }
+
+      const asset = saved.path ? mediaByPath.get(saved.path) : undefined;
+      if (!asset || !asset.url) {
+        continue;
+      }
+
+      const layerId = saved.id?.trim() ? saved.id : uid();
+      const sourceUrl = asset.url;
+      eligible.push({
+        id: layerId,
+        name: saved.name?.trim() || asset.name,
+        clipId: saved.clipId ?? null,
+        assetId: asset.id,
+        path: asset.path,
+        mediaType: saved.mediaType,
+        sourceUrl,
+        zIndex,
+        enabled: Boolean(saved.enabled),
+        playing: false,
+        ended: false,
+        volume:
+          saved.mediaType === 'video' || saved.mediaType === 'audio'
+            ? clamp(saved.volume ?? 100, 0, 100)
+            : 0,
+        opacity: clamp(saved.opacity ?? 100, 0, 100),
+        blendMode: normalizeBlendMode(saved.blendMode),
+        fadeFactor: 1,
+        fadingOut: false,
+        loop: Boolean(saved.loop),
+        mute: Boolean(saved.mute),
+        speed: normalizeSpeed(saved.speed),
+        effects: saved.effects
+          ? normalizeLayerEffects(saved.effects)
+          : { ...DEFAULT_LAYER_EFFECTS },
+        textConfig: saved.textConfig ? normalizeTextConfig(saved.textConfig) : undefined,
+        visualizerConfig:
+          saved.mediaType === 'audio'
+            ? normalizeVisualizerConfig(
+                saved.visualizerConfig ?? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' }
+              )
+            : undefined,
+        positionMs: 0,
+        durationMs: asset.durationSec > 0 ? Math.floor(asset.durationSec * 1000) : 0,
+      });
+    }
+
+    // Keep the top-most layers if a saved project exceeded current maxLayers.
+    const capped =
+      eligible.length > this.maxLayers ? eligible.slice(eligible.length - this.maxLayers) : eligible;
+
+    this.zCounter = Math.max(this.zCounter, maxZ);
+
+    for (const layer of capped) {
+      this.layers.push(layer);
+      if (typeof document === 'undefined' || !layer.sourceUrl) {
+        continue;
+      }
+
+      const controller = new AbortController();
+      this.abortControllers.set(layer.id, controller);
+      const { signal } = controller;
+
+      if (layer.mediaType === 'video') {
+        const video = document.createElement('video');
+        video.playsInline = true;
+        video.preload = 'metadata';
+        video.autoplay = false;
+        if ('disableRemotePlayback' in video) {
+          video.disableRemotePlayback = true;
+        }
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.objectFit = 'contain';
+        if (isCrossOriginHttpUrl(layer.sourceUrl)) {
+          video.crossOrigin = 'anonymous';
+        }
+        video.loop = layer.loop;
+        video.playbackRate = normalizeSpeed(layer.speed);
+        video.src = layer.sourceUrl;
+
+        video.addEventListener(
+          'loadedmetadata',
+          () => {
+            const cur = this.layers.find((l) => l.id === layer.id);
+            if (cur && Number.isFinite(video.duration)) {
+              cur.durationMs = Math.floor(video.duration * 1000);
+              this.emit(false);
+            }
+          },
+          { signal }
+        );
+        video.addEventListener(
+          'loadeddata',
+          () => {
+            if (this.elements.has(layer.id)) {
+              this.tryCaptureThumbnail(layer.path, video);
+              this.emit(false);
+            }
+          },
+          { signal }
+        );
+        video.addEventListener(
+          'error',
+          () => {
+            if (!this.elements.has(layer.id)) return;
+            this.totalErrors += 1;
+            this.stopLayer(layer.id);
+          },
+          { signal }
+        );
+
+        this.hostContainer?.appendChild(video);
+        this.elements.set(layer.id, video);
+        this.applyMediaProps(layer);
+      } else if (layer.mediaType === 'audio') {
+        const audio = document.createElement('audio');
+        audio.preload = 'metadata';
+        audio.autoplay = false;
+        if (
+          isCrossOriginHttpUrl(layer.sourceUrl) ||
+          isTauriAssetProtocolUrl(layer.sourceUrl)
+        ) {
+          audio.crossOrigin = 'anonymous';
+        }
+        audio.loop = layer.loop;
+        audio.playbackRate = normalizeSpeed(layer.speed);
+        audio.src = layer.sourceUrl;
+
+        audio.addEventListener(
+          'loadedmetadata',
+          () => {
+            const cur = this.layers.find((l) => l.id === layer.id);
+            if (cur && Number.isFinite(audio.duration)) {
+              cur.durationMs = Math.floor(audio.duration * 1000);
+              this.emit(false);
+            }
+          },
+          { signal }
+        );
+        audio.addEventListener(
+          'error',
+          () => {
+            if (!this.elements.has(layer.id)) return;
+            this.totalErrors += 1;
+            this.stopLayer(layer.id);
+          },
+          { signal }
+        );
+
+        this.hostContainer?.appendChild(audio);
+        this.elements.set(layer.id, audio);
+        this.applyMediaProps(layer);
+      } else if (layer.mediaType === 'image') {
+        const img = document.createElement('img');
+        img.decoding = 'async';
+        if (isCrossOriginHttpUrl(layer.sourceUrl)) {
+          img.crossOrigin = 'anonymous';
+        }
+        img.alt = layer.name;
+        img.addEventListener(
+          'load',
+          () => {
+            if (this.elements.has(layer.id)) {
+              this.imageCache.invalidate(layer.id);
+              this.tryCaptureThumbnail(layer.path, img);
+              this.emit(false);
+            }
+          },
+          { signal }
+        );
+        img.addEventListener(
+          'error',
+          () => {
+            if (!this.elements.has(layer.id)) return;
+            this.totalErrors += 1;
+            this.stopLayer(layer.id);
+          },
+          { signal }
+        );
+        img.src = layer.sourceUrl;
+        this.hostContainer?.appendChild(img);
+        this.elements.set(layer.id, img);
+      }
+    }
+
+    this.emit();
+    return capped.map((l) => ({ ...l }));
   }
 
   public updateLayer(

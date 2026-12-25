@@ -497,6 +497,103 @@ export async function nativeEngineControl(command: NativeDecoderCommand): Promis
   }
 }
 
+export interface NativeMultiLayerState {
+  id: string;
+  name: string;
+  media_type: string;
+  path: string;
+  z_index: number;
+  enabled: boolean;
+  playing: boolean;
+  opacity: number;
+  fade_factor: number;
+  blend_mode: string;
+  volume: number;
+  mute: boolean;
+  loop_enabled: boolean;
+}
+
+export interface NativeMultiLayerSnapshot {
+  layers: NativeMultiLayerState[];
+  blackout: boolean;
+  master_opacity: number;
+  master_volume: number;
+  master_mute: boolean;
+  output_width: number;
+  output_height: number;
+  fit_mode: 'contain' | 'cover';
+}
+
+export interface NativeLayerSummary {
+  layer_id: string;
+  path: string;
+  z_index: number;
+  playing: boolean;
+  loop_enabled: boolean;
+  opacity: number;
+  blend_mode: string;
+  shared_source: boolean;
+}
+
+export interface MultiLayerPoolStatus {
+  max_decoders: number;
+  active_decoders: number;
+  active_video_layers: number;
+  deduplicated_layers: number;
+  skipped_over_budget: number;
+  evicted_decoders: number;
+  requires_webview2_overlay: boolean;
+  fallback_reason: string | null;
+  layers: NativeLayerSummary[];
+}
+
+export async function nativeSetPreferredMediaBackend(
+  backend: 'webview2-html5' | 'native-ffmpeg-d3d11'
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    await internals.invoke('set_preferred_media_backend', { backend });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeSyncMultiLayers(
+  snapshot: NativeMultiLayerSnapshot
+): Promise<MultiLayerPoolStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<MultiLayerPoolStatus>('native_engine_sync_layers', {
+      snapshot,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeMultiLayerStatus(): Promise<MultiLayerPoolStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<MultiLayerPoolStatus>('native_engine_multi_layer_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeStopMultiLayers(): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('native_engine_stop_layers');
+  } catch {
+    // non-fatal cleanup error
+  }
+}
+
 export async function nativeListMonitors(): Promise<MonitorInfo[]> {
   const internals = getTauriInternals();
   if (internals) {

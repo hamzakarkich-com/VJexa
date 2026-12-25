@@ -186,6 +186,7 @@ impl SourceDecoderPool {
             if layer.media_type == "camera"
                 || layer.media_type == "text"
                 || layer.media_type == "audio"
+                || layer.media_type == "image"
             {
                 requires_webview2_overlay = true;
                 if fallback_reason.is_none() {

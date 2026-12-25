@@ -315,7 +315,8 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = lerp(float3(luma, luma, luma), rgb, saturation);
     rgb = lerp(rgb, 1.0 - rgb, invert_flag);
-    return float4(saturate(rgb), saturate(opacity));
+    float a = saturate(opacity);
+    return float4(saturate(rgb) * a, a);
 }
 "#;
 

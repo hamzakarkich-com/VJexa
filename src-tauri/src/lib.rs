@@ -222,6 +222,48 @@ fn classify_extension(path: &Path) -> Option<(&'static str, String)> {
     }
 }
 
+fn strip_windows_verbatim_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{}", rest)
+    } else if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            rest.to_string()
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    }
+}
+
+fn canonicalize_allowed_media_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() || classify_extension(path).is_none() {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    if !canonical.is_file() || classify_extension(&canonical).is_none() {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn allow_media_file_in_asset_scope(app: &AppHandle, path: &Path) {
+    if let Some(canonical) = canonicalize_allowed_media_file(path) {
+        let normalized_str = strip_windows_verbatim_str(&canonical.to_string_lossy());
+        let normalized = PathBuf::from(&normalized_str);
+        let scope = app.asset_protocol_scope();
+        let _ = scope.allow_file(&normalized);
+        if normalized != canonical {
+            let _ = scope.allow_file(&canonical);
+        }
+    }
+}
+
 fn validate_json_path(file_path: &str) -> Result<PathBuf, String> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
@@ -741,7 +783,10 @@ fn normalize_cli_media_arg(file_path: &str) -> String {
 }
 
 #[tauri::command]
-async fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>, String> {
+async fn scan_media_folder(
+    app: AppHandle,
+    folder_path: String,
+) -> Result<Vec<NativeMediaEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = Path::new(&folder_path);
         if !root.is_dir() {
@@ -759,6 +804,7 @@ async fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>,
             }
             let path = entry.path();
             if let Some((media_type, extension)) = classify_extension(path) {
+                allow_media_file_in_asset_scope(&app, path);
                 let name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -793,7 +839,7 @@ async fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>,
 }
 
 #[tauri::command]
-async fn expand_media_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+async fn expand_media_paths(app: AppHandle, paths: Vec<String>) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut results = Vec::new();
         let mut seen = HashSet::new();
@@ -812,6 +858,7 @@ async fn expand_media_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
                         trimmed.to_string()
                     };
                     if seen.insert(key) {
+                        allow_media_file_in_asset_scope(&app, p);
                         results.push(trimmed.to_string());
                     }
                 }
@@ -833,6 +880,7 @@ async fn expand_media_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
                             s.clone()
                         };
                         if seen.insert(key) {
+                            allow_media_file_in_asset_scope(&app, ep);
                             results.push(s);
                         }
                     }
@@ -859,6 +907,7 @@ async fn probe_media(app: AppHandle, file_path: String) -> Result<NativeProbeRes
         .ffprobe
         .path
         .ok_or_else(|| "ffprobe is not installed (bundled, auto-installed, or on PATH).".to_string())?;
+    let app_for_scope = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         if !path.is_file() {
@@ -867,6 +916,7 @@ async fn probe_media(app: AppHandle, file_path: String) -> Result<NativeProbeRes
         if classify_extension(path).is_none() {
             return Err("Unsupported media file type.".into());
         }
+        allow_media_file_in_asset_scope(&app_for_scope, path);
         let safe_arg = normalize_cli_media_arg(&file_path);
 
         let output = hidden_command(&ffprobe_program)
@@ -974,6 +1024,7 @@ async fn generate_thumbnail(app: AppHandle, file_path: String) -> Result<String,
         .ffmpeg
         .path
         .ok_or_else(|| "ffmpeg is not installed (bundled, auto-installed, or on PATH).".to_string())?;
+    let app_for_scope = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&file_path);
         if !path.is_file() {
@@ -982,6 +1033,7 @@ async fn generate_thumbnail(app: AppHandle, file_path: String) -> Result<String,
         if classify_extension(path).is_none() {
             return Err("Unsupported media file type.".into());
         }
+        allow_media_file_in_asset_scope(&app_for_scope, path);
         let safe_arg = normalize_cli_media_arg(&file_path);
 
         // Try frame at 1s first, then fall back to frame 0s for short clips (< 1s)
@@ -996,11 +1048,15 @@ async fn generate_thumbnail(app: AppHandle, file_path: String) -> Result<String,
 }
 
 #[tauri::command]
-fn check_files_exist(paths: Vec<String>) -> HashMap<String, bool> {
+fn check_files_exist(app: AppHandle, paths: Vec<String>) -> HashMap<String, bool> {
     paths
         .into_iter()
         .map(|p| {
-            let exists = Path::new(&p).is_file();
+            let path = Path::new(&p);
+            let exists = path.is_file();
+            if exists {
+                allow_media_file_in_asset_scope(&app, path);
+            }
             (p, exists)
         })
         .collect()
@@ -1744,5 +1800,49 @@ mod tests {
         assert_eq!(resolve_target_monitor_index(2, 5, Some(1)), Some(1));
         assert_eq!(resolve_target_monitor_index(2, 5, None), Some(0));
         assert_eq!(resolve_target_monitor_index(1, 3, Some(4)), Some(0));
+    }
+
+    #[test]
+    fn canonicalize_allowed_media_file_rejects_non_media_and_missing_files() {
+        let dir = unique_test_dir("asset_scope");
+        let video = dir.join("clip.mp4");
+        let secret = dir.join("notes.txt");
+        fs::write(&video, b"ok").unwrap();
+        fs::write(&secret, b"no").unwrap();
+
+        assert!(canonicalize_allowed_media_file(&video).is_some());
+        assert!(canonicalize_allowed_media_file(&secret).is_none());
+        assert!(canonicalize_allowed_media_file(&dir.join("missing.mp4")).is_none());
+        assert!(canonicalize_allowed_media_file(&dir).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_str_normalizes_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\VJ\loop.mp4"),
+            r"C:\Users\VJ\loop.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\D:\Shows\clip.mov"),
+            r"D:\Shows\clip.mov"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\visuals\bg.mp4"),
+            r"\\server\share\visuals\bg.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"C:\already\normal.mp4"),
+            r"C:\already\normal.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str("/home/vj/clip.mp4"),
+            "/home/vj/clip.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\GLOBALROOT\Device\HarddiskVolume1\clip.mp4"),
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\clip.mp4"
+        );
     }
 }
