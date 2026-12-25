@@ -268,7 +268,7 @@ export function AudioInputDialog({
               type="button"
               onClick={() => void refreshDevices()}
               disabled={refreshing}
-              className="vj-btn vj-btn-secondary h-7 px-2 text-[11px]"
+              className="vj-btn vj-btn-secondary vj-btn-sm"
             >
               <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
               Refresh Devices

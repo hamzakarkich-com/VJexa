@@ -890,5 +890,6 @@ export class MediaElementAudioAnalyser {
       this.ctx.close().catch(() => {});
       this.ctx = null;
     }
+    this.elementSources = new WeakMap();
   }
 }

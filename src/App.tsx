@@ -1894,12 +1894,10 @@ function VJexaStudio() {
   );
 
   const addDeck = useCallback((name?: string) => {
-    setDecks((prev) => {
-      const next = createDeck(name || `Deck ${prev.length + 1}`);
-      setActiveDeckId(next.id);
-      return [...prev, next];
-    });
-  }, []);
+    const next = createDeck(name || `Deck ${decks.length + 1}`);
+    setDecks((prev) => [...prev, next]);
+    setActiveDeckId(next.id);
+  }, [decks.length]);
 
   const deleteDeckById = useCallback(
     (targetDeckId: string) => {
@@ -1910,15 +1908,13 @@ function VJexaStudio() {
       const remove = () => {
         const target = decks.find((d) => d.id === targetDeckId);
         target?.clips.forEach((c) => engine.stopByClipId(c.id));
-        setDecks((prev) => {
-          const idx = prev.findIndex((d) => d.id === targetDeckId);
-          const remaining = prev.filter((d) => d.id !== targetDeckId);
-          if (activeDeckId === targetDeckId) {
-            const nextActive = remaining[Math.max(0, idx - 1)] ?? remaining[0];
-            if (nextActive) setActiveDeckId(nextActive.id);
-          }
-          return remaining;
-        });
+        const idx = decks.findIndex((d) => d.id === targetDeckId);
+        const remaining = decks.filter((d) => d.id !== targetDeckId);
+        setDecks((prev) => prev.filter((d) => d.id !== targetDeckId));
+        if (activeDeckId === targetDeckId) {
+          const nextActive = remaining[Math.max(0, idx - 1)] ?? remaining[0];
+          if (nextActive) setActiveDeckId(nextActive.id);
+        }
       };
 
       if (settings.confirmDeletes) {
@@ -4899,7 +4895,7 @@ function VJexaStudio() {
                               type="button"
                               onClick={() => updateFx(DEFAULT_LAYER_EFFECTS)}
                               disabled={!hasActiveEffects(fx)}
-                              className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-disabled"
+                              className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-faint"
                             >
                               Reset
                             </button>

@@ -419,7 +419,7 @@ export class WebGLCompositor {
     fitMode: FitMode,
     flashActive: boolean
   ): boolean {
-    if (!this.isAvailable() || !this.gl || !this.program || !this.uniforms) {
+    if (cw <= 0 || ch <= 0 || !this.isAvailable() || !this.gl || !this.program || !this.uniforms) {
       return false;
     }
     const gl = this.gl;
@@ -557,9 +557,10 @@ export class WebGLCompositor {
  * every video frame.
  */
 export class OverlayCanvasCache {
+  private static readonly MAX_VARIANTS_PER_LAYER = 4;
   private entries = new Map<
     string,
-    { canvas: HTMLCanvasElement; key: string; version: number }
+    { layerId: string; canvas: HTMLCanvasElement; key: string; version: number }
   >();
 
   public getOrRender(
@@ -570,20 +571,45 @@ export class OverlayCanvasCache {
     drawFn: (ctx: CanvasRenderingContext2D, w: number, h: number) => void
   ): { canvas: HTMLCanvasElement; version: number } | null {
     if (typeof document === 'undefined' || cw <= 0 || ch <= 0) return null;
+    const cacheKey = `${layerId}\x00${cw}x${ch}`;
     const fullKey = `${cw}x${ch}\x00${key}`;
-    let existing = this.entries.get(layerId);
+    let existing = this.entries.get(cacheKey);
     if (existing && existing.key === fullKey) {
+      // Refresh LRU insertion order
+      this.entries.delete(cacheKey);
+      this.entries.set(cacheKey, existing);
       return { canvas: existing.canvas, version: existing.version };
     }
     if (!existing) {
       const canvas = document.createElement('canvas');
       canvas.width = cw;
       canvas.height = ch;
-      existing = { canvas, key: '', version: 0 };
-      this.entries.set(layerId, existing);
-    } else if (existing.canvas.width !== cw || existing.canvas.height !== ch) {
-      existing.canvas.width = cw;
-      existing.canvas.height = ch;
+      existing = { layerId, canvas, key: '', version: 0 };
+      this.entries.set(cacheKey, existing);
+      // Bound resolution variants per layerId so repeated window resizes never leak canvases
+      let count = 0;
+      let oldestKey: string | null = null;
+      for (const [k, entry] of this.entries.entries()) {
+        if (entry.layerId === layerId) {
+          if (oldestKey === null) oldestKey = k;
+          count += 1;
+        }
+      }
+      if (count > OverlayCanvasCache.MAX_VARIANTS_PER_LAYER && oldestKey && oldestKey !== cacheKey) {
+        const old = this.entries.get(oldestKey);
+        if (old) {
+          old.canvas.width = 0;
+          old.canvas.height = 0;
+        }
+        this.entries.delete(oldestKey);
+      }
+    } else {
+      if (existing.canvas.width !== cw || existing.canvas.height !== ch) {
+        existing.canvas.width = cw;
+        existing.canvas.height = ch;
+      }
+      this.entries.delete(cacheKey);
+      this.entries.set(cacheKey, existing);
     }
     const ctx = existing.canvas.getContext('2d');
     if (!ctx) return null;
@@ -600,11 +626,11 @@ export class OverlayCanvasCache {
   }
 
   public prune(activeIds: ReadonlySet<string>): void {
-    for (const [id, entry] of this.entries.entries()) {
-      if (!activeIds.has(id)) {
+    for (const [k, entry] of this.entries.entries()) {
+      if (!activeIds.has(entry.layerId)) {
         entry.canvas.width = 0;
         entry.canvas.height = 0;
-        this.entries.delete(id);
+        this.entries.delete(k);
       }
     }
   }

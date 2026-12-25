@@ -217,7 +217,9 @@ export function ContextMenu({
             type="button"
             role="menuitem"
             aria-haspopup="menu"
+            aria-expanded={subMenu === verb}
             disabled={otherDecks.length === 0}
+            onClick={() => setSubMenu((cur) => (cur === verb ? null : verb))}
             className="flex h-8 w-full items-center justify-between px-3 text-left text-vj-text transition-colors hover:bg-vj-surface-elevated disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
           >
             <span className="flex items-center gap-2.5">

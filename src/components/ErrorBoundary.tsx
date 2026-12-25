@@ -50,22 +50,22 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     const heading = this.props.title ?? 'Something went wrong';
 
     return (
-      <div className="flex min-h-screen w-full items-center justify-center bg-[#15171b] px-4 text-[#e6eaf0]">
-        <div className="w-full max-w-md rounded-xl border border-white/10 bg-[#1c1f26] p-6 shadow-2xl">
+      <div className="flex min-h-screen w-full items-center justify-center bg-vj-surface px-4 text-vj-text">
+        <div className="w-full max-w-md rounded-xl border border-vj-border-strong bg-vj-surface-elevated p-6 shadow-2xl">
           <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-amber-300">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-vj-warning-border bg-vj-warning-soft text-vj-warning-text">
               <AlertTriangle size={20} />
             </div>
             <div className="min-w-0 flex-1">
-              <h1 className="text-base font-semibold text-[#e6eaf0]">{heading}</h1>
-              <p className="mt-1 break-words text-sm text-[#9aa4b2]">{this.state.message}</p>
+              <h1 className="text-base font-semibold text-vj-text">{heading}</h1>
+              <p className="mt-1 break-words text-sm text-vj-text-muted">{this.state.message}</p>
             </div>
           </div>
           <div className="mt-5 flex flex-wrap items-center justify-end gap-2.5">
             <button
               type="button"
               onClick={this.handleReset}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/5 px-3.5 py-2 text-sm font-medium text-[#e6eaf0] transition hover:bg-white/10 cursor-pointer"
+              className="vj-btn vj-btn-secondary vj-btn-lg"
             >
               <RotateCcw size={15} />
               Try Again
@@ -73,7 +73,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <button
               type="button"
               onClick={this.handleReload}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#2fc4d9] px-3.5 py-2 text-sm font-semibold text-[#0b1116] transition hover:bg-[#49d2e6] cursor-pointer"
+              className="vj-btn vj-btn-primary vj-btn-lg"
             >
               <RefreshCw size={15} />
               Reload App

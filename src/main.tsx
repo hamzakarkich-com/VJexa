@@ -23,8 +23,8 @@ function shouldOpenStudio(): boolean {
 
 function ViewFallback() {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#15171b] text-[#e6eaf0]">
-      <div className="flex items-center gap-3 text-sm font-medium tracking-wide text-[#9aa4b2]">
+    <div className="flex min-h-screen items-center justify-center bg-vj-surface text-vj-text">
+      <div className="flex items-center gap-3 text-sm font-medium tracking-wide text-vj-text-muted">
         <img
           src="/assets/logo.png"
           alt="VJexa"

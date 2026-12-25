@@ -408,8 +408,20 @@ export class PlaybackEngine {
               // Attempt 3: reload stream and restore exact playback position only if still playing
               const targetLayerId = layer.id;
               this.reloadingLayerIds.add(targetLayerId);
-              const onReady = () => {
+              const controller = this.abortControllers.get(layer.id);
+              const reloadTimer = setTimeout(() => {
                 this.reloadingLayerIds.delete(targetLayerId);
+              }, 10000);
+              const clearReload = () => {
+                clearTimeout(reloadTimer);
+                this.reloadingLayerIds.delete(targetLayerId);
+              };
+              const onAbort = () => clearReload();
+              controller?.signal.addEventListener('abort', onAbort, { once: true });
+              const onReady = () => {
+                clearReload();
+                controller?.signal.removeEventListener('abort', onAbort);
+                if (this.elements.get(targetLayerId) !== el) return;
                 const cur = this.layers.find((l) => l.id === targetLayerId);
                 if (!cur) return;
                 try {
@@ -426,10 +438,18 @@ export class PlaybackEngine {
                   el.pause?.();
                 }
               };
-              const controller = this.abortControllers.get(layer.id);
+              const onReloadError = () => {
+                clearReload();
+                controller?.signal.removeEventListener('abort', onAbort);
+              };
               el.addEventListener(
                 'loadedmetadata',
                 onReady,
+                controller ? { once: true, signal: controller.signal } : { once: true }
+              );
+              el.addEventListener(
+                'error',
+                onReloadError,
                 controller ? { once: true, signal: controller.signal } : { once: true }
               );
               el.src = layer.sourceUrl;
@@ -1482,8 +1502,17 @@ export class PlaybackEngine {
           layer.positionMs = Math.floor(restartSec * 1000);
           layer.ended = false;
         }
-        el.play?.()?.catch?.(() => {});
-        layer.playing = true;
+        if (this.blackout) {
+          if (this.heldPlayingLayerIds.includes(layerId)) {
+            this.heldPlayingLayerIds = this.heldPlayingLayerIds.filter((id) => id !== layerId);
+          } else {
+            this.heldPlayingLayerIds.push(layerId);
+          }
+          layer.playing = false;
+        } else {
+          el.play?.()?.catch?.(() => {});
+          layer.playing = true;
+        }
       } else {
         el.pause?.();
         layer.playing = false;
@@ -1494,7 +1523,20 @@ export class PlaybackEngine {
           typeof layer.inPointSec === 'number' && layer.inPointSec > 0 ? layer.inPointSec : 0;
         layer.positionMs = Math.floor(restartSec * 1000);
         layer.ended = false;
-        layer.playing = true;
+        if (this.blackout) {
+          if (!this.heldPlayingLayerIds.includes(layerId)) {
+            this.heldPlayingLayerIds.push(layerId);
+          }
+          layer.playing = false;
+        } else {
+          layer.playing = true;
+        }
+      } else if (this.blackout && !layer.playing) {
+        if (this.heldPlayingLayerIds.includes(layerId)) {
+          this.heldPlayingLayerIds = this.heldPlayingLayerIds.filter((id) => id !== layerId);
+        } else {
+          this.heldPlayingLayerIds.push(layerId);
+        }
       } else {
         layer.playing = !layer.playing;
       }
@@ -1506,7 +1548,8 @@ export class PlaybackEngine {
     const layer = this.layers.find((l) => l.id === layerId);
     if (!layer || (layer.mediaType !== 'video' && layer.mediaType !== 'audio')) return;
     if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') return;
-    const clampedMs = Math.max(0, layer.durationMs > 0 ? Math.min(positionMs, layer.durationMs) : positionMs);
+    const safePos = Number.isFinite(positionMs) ? positionMs : 0;
+    const clampedMs = Math.max(0, layer.durationMs > 0 ? Math.min(safePos, layer.durationMs) : safePos);
     const el = this.elements.get(layerId);
     if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
       try {
@@ -1535,8 +1578,8 @@ export class PlaybackEngine {
       if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') continue;
       const el = this.elements.get(layer.id);
       if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
-        if (!el.paused) {
-          el.pause();
+        if (!el.paused || layer.playing) {
+          el.pause?.();
           layer.playing = false;
           pausedIds.push(layer.id);
         }
@@ -1554,6 +1597,12 @@ export class PlaybackEngine {
       const layer = this.layers.find((l) => l.id === id);
       if (!layer || (layer.mediaType !== 'video' && layer.mediaType !== 'audio')) continue;
       if (layer.mediaType === 'audio' && layer.visualizerConfig?.source === 'mic') continue;
+      if (this.blackout) {
+        if (!layer.ended && !this.heldPlayingLayerIds.includes(id)) {
+          this.heldPlayingLayerIds.push(id);
+        }
+        continue;
+      }
       const el = this.elements.get(id);
       if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
         el.play?.()?.catch?.(() => {});
@@ -1597,6 +1646,7 @@ export class PlaybackEngine {
     }
     this.videoProgress.delete(layerId);
     this.reloadingLayerIds.delete(layerId);
+    this.heldPlayingLayerIds = this.heldPlayingLayerIds.filter((id) => id !== layerId);
     this.layerSeekSeq.delete(layerId);
     this.filterCache.delete(layerId);
     this.imageCache.invalidate(layerId);
@@ -1958,6 +2008,7 @@ export class PlaybackEngine {
       }
 
       if (layer.mediaType === 'audio') {
+        activeOverlayIds.add(layer.id);
         const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
         const vizData = this.sampleAudioViz(layer);
         const clampedAlpha = clamp(alpha, 0, 1);

@@ -820,6 +820,12 @@ export class PreScaledImageCache {
     for (const id of [...this.entries.keys()]) {
       if (!activeLayerIds.has(id)) {
         this.invalidate(id);
+        this.generation.delete(id);
+      }
+    }
+    for (const id of [...this.generation.keys()]) {
+      if (!activeLayerIds.has(id)) {
+        this.generation.delete(id);
       }
     }
   }

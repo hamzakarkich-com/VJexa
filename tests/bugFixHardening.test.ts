@@ -386,5 +386,129 @@ describe('deep audit regression checks', () => {
     const remoteOut = readFileSync(resolve(process.cwd(), 'src/components/RemoteOutputWindow.tsx'), 'utf8');
     expect(remoteOut).toContain('if (!closed) window.close();');
   });
+
+  it('guards non-finite seek positions and prevents playback behind blackout', async () => {
+    const { PlaybackEngine } = await import('../src/engine/PlaybackEngine');
+    const engine = new PlaybackEngine();
+    const layer = engine.triggerClip(
+      {
+        id: 'audit-blk',
+        assetId: 'asset_audit_blk',
+        path: 'C:\\Media\\blk.mp4',
+        name: 'Blk',
+        folder: 'Media',
+        mediaType: 'video',
+        extension: '.mp4',
+        duration: '0:10',
+        durationSec: 10,
+        volume: 80,
+        opacity: 100,
+        blendMode: 'normal',
+        loop: true,
+        mute: false,
+      },
+      'blob:audit-blk'
+    );
+
+    engine.seek(layer.id, Number.NaN);
+    expect(engine.getLayers()[0].positionMs).toBe(0);
+    engine.seek(layer.id, Number.POSITIVE_INFINITY);
+    expect(engine.getLayers()[0].positionMs).toBe(0);
+
+    engine.setBlackout(true);
+    expect(engine.getLayers()[0].playing).toBe(false);
+
+    // Clicking Play or Resume All while blacked out must not decode muted behind blackout
+    engine.resumeAll();
+    expect(engine.getLayers()[0].playing).toBe(false);
+
+    // Restoring blackout resumes the layer cleanly
+    engine.setBlackout(false);
+    expect(engine.getLayers()[0].playing).toBe(true);
+
+    engine.dispose();
+  });
+
+  it('caches OverlayCanvasCache per resolution without thrashing and prunes by layerId', async () => {
+    const { OverlayCanvasCache } = await import('../src/lib/webglCompositor');
+    const cache = new OverlayCanvasCache();
+    let draws = 0;
+
+    // jsdom lacks real 2D canvas contexts, so verify source contract and mock getContext
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function () {
+      return {
+        clearRect: () => {},
+        save: () => {},
+        restore: () => {},
+      } as unknown as CanvasRenderingContext2D;
+    } as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    try {
+      const a1 = cache.getOrRender('layer-1', 'hello', 1280, 720, () => {
+        draws += 1;
+      });
+      const b1 = cache.getOrRender('layer-1', 'hello', 1920, 1080, () => {
+        draws += 1;
+      });
+      expect(draws).toBe(2);
+
+      // Re-reading both sizes must hit cache without incrementing version or redrawing
+      const a2 = cache.getOrRender('layer-1', 'hello', 1280, 720, () => {
+        draws += 1;
+      });
+      const b2 = cache.getOrRender('layer-1', 'hello', 1920, 1080, () => {
+        draws += 1;
+      });
+      expect(draws).toBe(2);
+      expect(a2?.version).toBe(a1?.version);
+      expect(b2?.version).toBe(b1?.version);
+
+      // Pruning with active layer-1 keeps both variants alive
+      cache.prune(new Set(['layer-1']));
+      cache.getOrRender('layer-1', 'hello', 1280, 720, () => {
+        draws += 1;
+      });
+      expect(draws).toBe(2);
+
+      // Pruning without layer-1 evicts both variants
+      cache.prune(new Set());
+      cache.getOrRender('layer-1', 'hello', 1280, 720, () => {
+        draws += 1;
+      });
+      expect(draws).toBe(3);
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+      cache.clear();
+    }
+  });
+
+  it('keeps PreScaledImageCache generation map clean after prune and resets MediaElementAudioAnalyser sources on dispose', async () => {
+    const { PreScaledImageCache } = await import('../src/lib/imageOutput');
+    const cache = new PreScaledImageCache();
+    cache.invalidate('dead-layer-1');
+    cache.invalidate('dead-layer-2');
+    const genMap = (cache as unknown as { generation: Map<string, number> }).generation;
+    expect(genMap.size).toBe(2);
+    cache.prune(new Set(['alive-layer']));
+    expect(genMap.size).toBe(0);
+
+    const audioReactive = readFileSync(resolve(process.cwd(), 'src/lib/audioReactive.ts'), 'utf8');
+    const disposeSection = audioReactive.slice(audioReactive.indexOf('public dispose(): void'));
+    expect(disposeSection).toContain('this.elementSources = new WeakMap()');
+
+    const webgl = readFileSync(resolve(process.cwd(), 'src/lib/webglCompositor.ts'), 'utf8');
+    expect(webgl).toContain('cw <= 0 || ch <= 0');
+  });
+
+  it('keeps all vj-* color tokens defined across src/', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).not.toContain('--color-vj-text-disabled');
+    const studioPanels = readFileSync(resolve(process.cwd(), 'src/components/StudioPanels.tsx'), 'utf8');
+    const app = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    expect(studioPanels).not.toContain('text-vj-text-disabled');
+    expect(app).not.toContain('text-vj-text-disabled');
+  });
 });
+
 

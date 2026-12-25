@@ -207,7 +207,7 @@ export function TextInspectorControls({
           type="button"
           onClick={() => patchCfg({ offsetX: 0, offsetY: 0 })}
           disabled={(cfg.offsetX ?? 0) === 0 && (cfg.offsetY ?? 0) === 0}
-          className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-disabled"
+          className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-faint"
         >
           Reset pos
         </button>
@@ -770,7 +770,7 @@ export function VisualizerInspectorControls({
           type="button"
           onClick={() => patchCfg({ offsetX: 0, offsetY: 0, scale: 1 })}
           disabled={(cfg.offsetX ?? 0) === 0 && (cfg.offsetY ?? 0) === 0 && (cfg.scale ?? 1) === 1}
-          className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-disabled"
+          className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-faint"
         >
           Reset pos
         </button>
