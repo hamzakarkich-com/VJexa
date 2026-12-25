@@ -9,6 +9,7 @@ pub mod compositor;
 pub mod d3d11_backend;
 pub mod d3d11_renderer;
 pub mod decoder;
+pub mod layer_pool;
 pub mod queue;
 pub mod runtime;
 
@@ -20,6 +21,7 @@ use d3d11_renderer::FramePacingConfig;
 use decoder::{
     probe_ffmpeg_hwaccels_with_dir, DecoderCommand, DecoderStatus, DecoderWorker, FfmpegHwProbe,
 };
+use layer_pool::{MultiLayerPoolStatus, SourceDecoderPool};
 use runtime::{discover_runtime_tools_with_dir, RuntimeToolPaths};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -179,6 +181,7 @@ struct ManagerInner {
     app_managed_dir: Option<PathBuf>,
     ffmpeg_probe: FfmpegHwProbe,
     decoder: Option<DecoderWorker>,
+    layer_pool: SourceDecoderPool,
     presenter: Option<NativeD3d11Presenter>,
     on_output_closed: Option<CloseRequestedCallback>,
     texture_pool: GpuTexturePool,
@@ -211,6 +214,7 @@ impl NativeEngineManager {
                 app_managed_dir: None,
                 ffmpeg_probe: FfmpegHwProbe::default(),
                 decoder: None,
+                layer_pool: SourceDecoderPool::for_gpu(config.gpu_class),
                 presenter: None,
                 on_output_closed: None,
                 texture_pool: GpuTexturePool::new(max_vram),
@@ -294,6 +298,7 @@ impl NativeEngineManager {
                 if let Some(mut worker) = guard.decoder.take() {
                     worker.shutdown();
                 }
+                guard.layer_pool.shutdown_all();
             }
         }
         self.status(false)
@@ -446,6 +451,7 @@ impl NativeEngineManager {
                 });
             }
         }
+        guard.layer_pool.reconfigure_hw_decode(hw);
 
         Ok(guard.config)
     }
@@ -733,7 +739,51 @@ impl NativeEngineManager {
         if let Some(mut worker) = guard.decoder.take() {
             worker.shutdown();
         }
+        guard.layer_pool.shutdown_all();
         guard.texture_pool.clear();
+        Ok(())
+    }
+
+    /// Reconciles the deduplicated multi-layer decoder pool with an `EngineSnapshot`.
+    /// Duplicate video layers sharing the same file reuse a single `DecoderWorker`.
+    pub fn sync_multi_layer_snapshot(
+        &self,
+        snap: &crate::playback::EngineSnapshot,
+    ) -> Result<MultiLayerPoolStatus, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        let max_frames = guard.config.max_queued_frames;
+        let max_bytes = guard.config.max_queue_bytes;
+        let managed_dir = guard.app_managed_dir.clone();
+        let prefer_hw = guard.config.prefer_hw_decode;
+        let (_bindings, status) = guard.layer_pool.sync_snapshot(
+            snap,
+            max_frames,
+            max_bytes,
+            managed_dir.as_ref(),
+            prefer_hw,
+        );
+        Ok(status)
+    }
+
+    /// Returns the latest status snapshot for the multi-layer native decoder pool.
+    pub fn multi_layer_status(&self) -> Result<MultiLayerPoolStatus, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        Ok(guard.layer_pool.status())
+    }
+
+    /// Shuts down all pooled multi-layer decoders without disturbing the presenter.
+    pub fn stop_multi_layer_pool(&self) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        guard.layer_pool.shutdown_all();
         Ok(())
     }
 }
@@ -747,6 +797,7 @@ impl Drop for NativeEngineManager {
             if let Some(mut worker) = guard.decoder.take() {
                 worker.shutdown();
             }
+            guard.layer_pool.shutdown_all();
         }
     }
 }
@@ -835,5 +886,67 @@ mod tests {
         assert!(!ComputeMode::Cpu.prefer_hw_decode(GpuClass::DedicatedNvidia));
         assert!(!ComputeMode::Cpu.prefer_hw_decode(GpuClass::IntegratedIntel));
         assert!(ComputeMode::Cpu.prefer_warp());
+    }
+
+    #[test]
+    fn manager_syncs_and_cleans_up_multi_layer_decoder_pool() {
+        let mgr = NativeEngineManager::from_env();
+        let snap = crate::playback::EngineSnapshot {
+            layers: vec![
+                crate::playback::NativeLayerState {
+                    id: "l1".into(),
+                    name: "Layer 1".into(),
+                    media_type: "video".into(),
+                    path: "/nonexistent/shared.mp4".into(),
+                    z_index: 1,
+                    enabled: true,
+                    playing: true,
+                    opacity: 100.0,
+                    fade_factor: 1.0,
+                    blend_mode: "normal".into(),
+                    volume: 100.0,
+                    mute: false,
+                    loop_enabled: true,
+                },
+                crate::playback::NativeLayerState {
+                    id: "l2".into(),
+                    name: "Layer 2".into(),
+                    media_type: "video".into(),
+                    path: "/nonexistent/shared.mp4".into(),
+                    z_index: 2,
+                    enabled: true,
+                    playing: true,
+                    opacity: 80.0,
+                    fade_factor: 1.0,
+                    blend_mode: "screen".into(),
+                    volume: 100.0,
+                    mute: false,
+                    loop_enabled: true,
+                },
+            ],
+            blackout: false,
+            master_opacity: 100.0,
+            master_volume: 100.0,
+            master_mute: false,
+            output_width: 1920,
+            output_height: 1080,
+            fit_mode: "contain".into(),
+        };
+
+        let st = mgr
+            .sync_multi_layer_snapshot(&snap)
+            .expect("multi-layer sync failed");
+        assert_eq!(st.active_decoders, 1);
+        assert_eq!(st.active_video_layers, 2);
+        assert_eq!(st.deduplicated_layers, 1);
+
+        mgr.stop_multi_layer_pool()
+            .expect("stop_multi_layer_pool failed");
+        assert_eq!(
+            mgr.multi_layer_status()
+                .expect("multi_layer_status failed")
+                .active_decoders,
+            0
+        );
     }
 }

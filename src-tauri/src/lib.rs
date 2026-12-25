@@ -1286,6 +1286,27 @@ fn native_engine_runtime_info(
 }
 
 #[tauri::command]
+fn native_engine_sync_layers(
+    state: tauri::State<'_, NativeEngineManager>,
+    snapshot: EngineSnapshot,
+) -> Result<native_engine::layer_pool::MultiLayerPoolStatus, String> {
+    let sanitized = snapshot.sanitized();
+    state.sync_multi_layer_snapshot(&sanitized)
+}
+
+#[tauri::command]
+fn native_engine_multi_layer_status(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::layer_pool::MultiLayerPoolStatus, String> {
+    state.multi_layer_status()
+}
+
+#[tauri::command]
+fn native_engine_stop_layers(state: tauri::State<'_, NativeEngineManager>) -> Result<(), String> {
+    state.stop_multi_layer_pool()
+}
+
+#[tauri::command]
 fn native_renderer_open_output(
     app: AppHandle,
     state: tauri::State<'_, NativeEngineManager>,
@@ -1443,6 +1464,9 @@ pub fn run() {
             native_engine_control,
             native_engine_decoder_status,
             native_engine_runtime_info,
+            native_engine_sync_layers,
+            native_engine_multi_layer_status,
+            native_engine_stop_layers,
             native_renderer_open_output,
             native_renderer_close_output,
             native_renderer_status,
