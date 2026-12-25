@@ -513,6 +513,21 @@ export function isCrossOriginHttpUrl(url: string): boolean {
   }
 }
 
+export function isTauriAssetProtocolUrl(url: string): boolean {
+  if (!url) return false;
+  if (/^asset:\/\//i.test(url)) return true;
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.hostname === 'asset.localhost' ||
+      parsed.hostname.endsWith('.asset.localhost')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function uid(): string {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }

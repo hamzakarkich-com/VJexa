@@ -23,6 +23,7 @@ import {
   drawTextOverlay,
   hasActiveEffects,
   isCrossOriginHttpUrl,
+  isTauriAssetProtocolUrl,
   normalizeBlendMode,
   normalizeLayerEffects,
   normalizeSpeed,
@@ -1089,117 +1090,173 @@ export class PlaybackEngine {
           }
         }
       } else if (clip.mediaType === 'audio') {
-        const audio = document.createElement('audio');
-        audio.preload = 'auto';
-        if (isCrossOriginHttpUrl(sourceUrl)) {
-          audio.crossOrigin = 'anonymous';
-        }
-        audio.loop = clip.loop && !this.hasValidOutPoint(layer);
-        audio.playbackRate = normalizeSpeed(clip.speed);
-        audio.src = sourceUrl;
+        const needsCorsForAnalyser =
+          isCrossOriginHttpUrl(sourceUrl) || isTauriAssetProtocolUrl(sourceUrl);
+        let didFallbackFromCors = false;
+        let attemptController: AbortController | null = null;
+        signal.addEventListener(
+          'abort',
+          () => {
+            attemptController?.abort();
+          },
+          { once: true }
+        );
 
-        audio.addEventListener(
-          'play',
-          () => {
-            this.audioAnalyser.resume();
-            const cur = this.layers.find((l) => l.id === layerId);
-            if (cur) {
-              cur.playing = true;
-              cur.ended = false;
-              this.emit();
-            }
-          },
-          { signal }
-        );
-        audio.addEventListener(
-          'pause',
-          () => {
-            const cur = this.layers.find((l) => l.id === layerId);
-            if (cur) {
-              cur.playing = false;
-              this.emit();
-            }
-          },
-          { signal }
-        );
-        audio.addEventListener(
-          'ended',
-          () => {
-            const cur = this.layers.find((l) => l.id === layerId);
-            if (cur && !cur.loop) {
-              cur.playing = false;
-              cur.ended = true;
-              if (Number.isFinite(audio.duration) && audio.duration > 0) {
-                cur.durationMs = Math.floor(audio.duration * 1000);
-                cur.positionMs = cur.durationMs;
+        const mountAudioElement = (useCorsForAnalyser: boolean): void => {
+          attemptController?.abort();
+          const elController = new AbortController();
+          attemptController = elController;
+          const elSignal = elController.signal;
+
+          const curLayer = this.layers.find((l) => l.id === layerId);
+          if (!curLayer || signal.aborted) return;
+
+          const audio = document.createElement('audio');
+          audio.preload = 'auto';
+          if (useCorsForAnalyser && needsCorsForAnalyser) {
+            // Tauri v2 serves local files from http(s)://asset.localhost while the app runs on
+            // http://tauri.localhost. Without crossOrigin="anonymous", WebView2 silences
+            // MediaElementAudioSourceNode output (zeroes) while currentTime keeps advancing.
+            audio.crossOrigin = 'anonymous';
+          }
+          audio.loop = curLayer.loop && !this.hasValidOutPoint(curLayer);
+          audio.playbackRate = normalizeSpeed(curLayer.speed);
+          audio.src = sourceUrl;
+
+          audio.addEventListener(
+            'play',
+            () => {
+              if (this.elements.get(layerId) !== audio) return;
+              if (useCorsForAnalyser) {
+                this.audioAnalyser.resume();
               }
-              this.emit();
-            }
-          },
-          { signal }
-        );
-        let appliedAudioInPoint = false;
-        audio.addEventListener(
-          'loadedmetadata',
-          () => {
-            const cur = this.layers.find((l) => l.id === layerId);
-            if (cur && Number.isFinite(audio.duration)) {
-              cur.durationMs = Math.floor(audio.duration * 1000);
-              if (
-                !appliedAudioInPoint &&
-                typeof cur.inPointSec === 'number' &&
-                cur.inPointSec > 0 &&
-                audio.duration > 0
-              ) {
-                appliedAudioInPoint = true;
-                const clampedIn = Math.min(cur.inPointSec, audio.duration);
-                try {
-                  audio.currentTime = clampedIn;
-                  cur.positionMs = Math.floor(clampedIn * 1000);
-                } catch {
-                  // Ignore seek errors before ready
+              const cur = this.layers.find((l) => l.id === layerId);
+              if (cur) {
+                cur.playing = true;
+                cur.ended = false;
+                this.emit();
+              }
+            },
+            { signal: elSignal }
+          );
+          audio.addEventListener(
+            'pause',
+            () => {
+              if (this.elements.get(layerId) !== audio) return;
+              const cur = this.layers.find((l) => l.id === layerId);
+              if (cur) {
+                cur.playing = false;
+                this.emit();
+              }
+            },
+            { signal: elSignal }
+          );
+          audio.addEventListener(
+            'ended',
+            () => {
+              if (this.elements.get(layerId) !== audio) return;
+              const cur = this.layers.find((l) => l.id === layerId);
+              if (cur && !cur.loop) {
+                cur.playing = false;
+                cur.ended = true;
+                if (Number.isFinite(audio.duration) && audio.duration > 0) {
+                  cur.durationMs = Math.floor(audio.duration * 1000);
+                  cur.positionMs = cur.durationMs;
                 }
+                this.emit();
               }
-              this.emit();
-            }
-          },
-          { signal }
-        );
-        audio.addEventListener(
-          'error',
-          () => {
-            if (!this.elements.has(layerId)) return;
-            this.totalErrors += 1;
-            this.stopLayer(layerId);
-            this.onErrorCb?.(`Cannot play audio "${clip.name}" — unsupported format or missing file.`);
-          },
-          { signal }
-        );
+            },
+            { signal: elSignal }
+          );
+          let appliedAudioInPoint = false;
+          audio.addEventListener(
+            'loadedmetadata',
+            () => {
+              if (this.elements.get(layerId) !== audio) return;
+              const cur = this.layers.find((l) => l.id === layerId);
+              if (cur && Number.isFinite(audio.duration)) {
+                cur.durationMs = Math.floor(audio.duration * 1000);
+                if (
+                  !appliedAudioInPoint &&
+                  typeof cur.inPointSec === 'number' &&
+                  cur.inPointSec > 0 &&
+                  audio.duration > 0
+                ) {
+                  appliedAudioInPoint = true;
+                  const clampedIn = Math.min(cur.inPointSec, audio.duration);
+                  try {
+                    audio.currentTime = clampedIn;
+                    cur.positionMs = Math.floor(clampedIn * 1000);
+                  } catch {
+                    // Ignore seek errors before ready
+                  }
+                }
+                this.emit();
+              }
+            },
+            { signal: elSignal }
+          );
+          audio.addEventListener(
+            'error',
+            () => {
+              if (this.elements.get(layerId) !== audio) return;
+              if (useCorsForAnalyser && needsCorsForAnalyser && !didFallbackFromCors) {
+                didFallbackFromCors = true;
+                this.audioAnalyser.detach(layerId);
+                try {
+                  audio.pause?.();
+                  audio.removeAttribute('src');
+                  audio.load?.();
+                } catch {
+                  // Ignore teardown errors on failed CORS audio element
+                }
+                audio.remove();
+                mountAudioElement(false);
+                return;
+              }
+              this.totalErrors += 1;
+              this.stopLayer(layerId);
+              this.onErrorCb?.(`Cannot play audio "${clip.name}" — unsupported format or missing file.`);
+            },
+            { signal: elSignal }
+          );
 
-        this.hostContainer?.appendChild(audio);
-        this.elements.set(layerId, audio);
-        this.audioAnalyser.attach(layerId, audio, layer.visualizerConfig?.smoothing ?? 0.72);
-        this.applyMediaProps(layer);
-        if (!this.blackout && typeof audio.play === 'function') {
-          audio.play().catch((err: unknown) => {
-            if (!this.elements.has(layerId)) return;
-            const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
-            if (name === 'NotAllowedError') {
-              const cur = this.layers.find((l) => l.id === layerId);
-              if (cur) {
-                cur.playing = false;
-                this.emit();
-              }
-              this.onErrorCb?.(`Browser blocked auto-play for "${clip.name}" — click Play to start audio.`);
-            } else if (name !== 'AbortError') {
-              const cur = this.layers.find((l) => l.id === layerId);
-              if (cur) {
-                cur.playing = false;
-                this.emit();
-              }
-            }
-          });
-        }
+          this.hostContainer?.appendChild(audio);
+          this.elements.set(layerId, audio);
+          if (useCorsForAnalyser) {
+            this.audioAnalyser.attach(layerId, audio, curLayer.visualizerConfig?.smoothing ?? 0.72);
+          }
+          this.applyMediaProps(curLayer);
+          if (!this.blackout && typeof audio.play === 'function') {
+            audio
+              .play()
+              ?.then(() => {
+                if (useCorsForAnalyser && this.elements.get(layerId) === audio) {
+                  this.audioAnalyser.resume();
+                }
+              })
+              ?.catch((err: unknown) => {
+                if (this.elements.get(layerId) !== audio) return;
+                const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+                if (name === 'NotAllowedError') {
+                  const cur = this.layers.find((l) => l.id === layerId);
+                  if (cur) {
+                    cur.playing = false;
+                    this.emit();
+                  }
+                  this.onErrorCb?.(`Browser blocked auto-play for "${clip.name}" — click Play to start audio.`);
+                } else if (name !== 'AbortError') {
+                  const cur = this.layers.find((l) => l.id === layerId);
+                  if (cur) {
+                    cur.playing = false;
+                    this.emit();
+                  }
+                }
+              });
+          }
+        };
+
+        mountAudioElement(true);
       } else {
         const img = document.createElement('img');
         img.decoding = 'async';

@@ -509,6 +509,64 @@ describe('deep audit regression checks', () => {
     expect(studioPanels).not.toContain('text-vj-text-disabled');
     expect(app).not.toContain('text-vj-text-disabled');
   });
+
+  it('sets crossOrigin on Tauri asset.localhost audio and falls back to non-CORS direct playback on error', async () => {
+    const { isTauriAssetProtocolUrl } = await import('../src/lib/media');
+    const { PlaybackEngine } = await import('../src/engine/PlaybackEngine');
+
+    expect(isTauriAssetProtocolUrl('http://asset.localhost/C%3A%5Cmusic.mp3')).toBe(true);
+    expect(isTauriAssetProtocolUrl('https://asset.localhost/C%3A%5Cmusic.mp3')).toBe(true);
+    expect(isTauriAssetProtocolUrl('asset://localhost/music.mp3')).toBe(true);
+    expect(isTauriAssetProtocolUrl('blob:http://tauri.localhost/123')).toBe(false);
+    expect(isTauriAssetProtocolUrl('http://tauri.localhost/index.html')).toBe(false);
+    expect(isTauriAssetProtocolUrl('https://example.com/music.mp3')).toBe(false);
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const engine = new PlaybackEngine();
+    engine.setHostContainer(host);
+    const errors: string[] = [];
+    engine.setErrorHandler((msg) => errors.push(msg));
+
+    const clip = {
+      id: 'audio-asset-1',
+      assetId: 'asset-audio-1',
+      path: 'C:\\Music\\track.mp3',
+      name: 'Track',
+      folder: 'Music',
+      mediaType: 'audio' as const,
+      extension: '.mp3',
+      duration: '1:00',
+      durationSec: 60,
+      volume: 100,
+      opacity: 100,
+      blendMode: 'normal' as const,
+      loop: false,
+      mute: false,
+    };
+
+    const layer = engine.triggerClip(clip, 'http://asset.localhost/C%3A%5CMusic%5Ctrack.mp3');
+    const firstAudio = host.querySelector('audio');
+    expect(firstAudio).not.toBeNull();
+    expect(firstAudio?.getAttribute('crossorigin')).toBe('anonymous');
+
+    // If CORS fails on asset.localhost, PlaybackEngine must swap to a fresh non-CORS audio element
+    // without stopping the layer or firing a user-facing error.
+    firstAudio?.dispatchEvent(new Event('error'));
+    expect(errors).toEqual([]);
+    expect(engine.getLayers().some((l) => l.id === layer.id)).toBe(true);
+
+    const fallbackAudio = host.querySelector('audio');
+    expect(fallbackAudio).not.toBeNull();
+    expect(fallbackAudio).not.toBe(firstAudio);
+    expect(fallbackAudio?.getAttribute('crossorigin')).toBeNull();
+
+    // If the fallback non-CORS audio element also fails, stop the layer and report the error.
+    fallbackAudio?.dispatchEvent(new Event('error'));
+    expect(engine.getLayers().length).toBe(0);
+    expect(errors.length).toBe(1);
+
+    engine.dispose();
+    host.remove();
+  });
 });
-
-
