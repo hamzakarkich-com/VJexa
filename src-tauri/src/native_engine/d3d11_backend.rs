@@ -1480,6 +1480,24 @@ mod win_impl {
             }
         }
 
+        fn rebuild_layer_clocks(
+            bindings: &[NativeLayerBinding],
+            clocks: &mut HashMap<String, PresentationClock>,
+        ) {
+            let mut playing_by_key: HashMap<String, bool> = HashMap::new();
+            for b in bindings {
+                let entry = playing_by_key
+                    .entry(b.source_key.clone())
+                    .or_insert(false);
+                *entry = *entry || b.playing;
+            }
+            clocks.retain(|k, _| playing_by_key.contains_key(k));
+            for (key, any_playing) in playing_by_key {
+                let clk = clocks.entry(key).or_default();
+                clk.set_playing(any_playing);
+            }
+        }
+
         fn render_loop(
             rx: mpsc::Receiver<PresenterCommand>,
             status: Arc<Mutex<NativeRendererStatus>>,
@@ -1656,6 +1674,9 @@ mod win_impl {
                                     }
                                 }
                             }
+                            if use_multi_layer && !layer_bindings.is_empty() && lifecycle.visible {
+                                Self::rebuild_layer_clocks(&layer_bindings, &mut layer_clocks);
+                            }
                             fps_window_start = Instant::now();
                             fps_window_presents = 0;
                         }
@@ -1717,20 +1738,11 @@ mod win_impl {
                                     .cmp(&b.z_index)
                                     .then_with(|| a.layer_id.cmp(&b.layer_id))
                             });
-                            let mut active_keys: HashSet<String> = HashSet::new();
-                            let mut playing_by_key: HashMap<String, bool> = HashMap::new();
-                            for b in &bindings {
-                                active_keys.insert(b.source_key.clone());
-                                let entry = playing_by_key
-                                    .entry(b.source_key.clone())
-                                    .or_insert(false);
-                                *entry = *entry || b.playing;
-                            }
-                            layer_clocks.retain(|k, _| active_keys.contains(k));
-                            for (key, any_playing) in playing_by_key {
-                                let clk = layer_clocks.entry(key).or_default();
-                                clk.set_playing(any_playing);
-                            }
+                            let active_keys: HashSet<String> = bindings
+                                .iter()
+                                .map(|b| b.source_key.clone())
+                                .collect();
+                            Self::rebuild_layer_clocks(&bindings, &mut layer_clocks);
                             if let Some(p) = pipeline.as_mut() {
                                 p.retain_source_textures(&active_keys);
                             }
@@ -2126,6 +2138,8 @@ mod win_impl {
                                                 OUTPUT_CLOSE_REQUESTED
                                                     .store(false, Ordering::Release);
                                                 deferred_cmds.clear();
+                                                layer_bindings.clear();
+                                                layer_clocks.clear();
                                                 if lifecycle.handle_shutdown() {
                                                     if let Some(h) = hwnd.take() {
                                                         unsafe {
