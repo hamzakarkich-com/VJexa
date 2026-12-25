@@ -1633,7 +1633,7 @@ export class PlaybackEngine {
 
   private buildTextCacheKey(cfg?: TextLayerConfig): string {
     if (!cfg) return 'default';
-    return `${cfg.text}\x1f${cfg.fontSize}\x1f${cfg.color}\x1f${cfg.bgColor}\x1f${cfg.bgOpacity}\x1f${cfg.align}\x1f${cfg.position}`;
+    return `${cfg.text}\x1f${cfg.fontSize}\x1f${cfg.color}\x1f${cfg.bgColor}\x1f${cfg.bgOpacity}\x1f${cfg.align}\x1f${cfg.position}\x1f${cfg.offsetX ?? 0}\x1f${cfg.offsetY ?? 0}`;
   }
 
   private sampleAudioViz(layer: LayerState): {

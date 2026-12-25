@@ -102,9 +102,11 @@ export const DEFAULT_TEXT_CONFIG: TextLayerConfig = {
   fontSize: 72,
   color: '#ffffff',
   bgColor: '#000000',
-  bgOpacity: 55,
+  bgOpacity: 0,
   align: 'center',
   position: 'bottom',
+  offsetX: 0,
+  offsetY: 0,
 };
 
 export const DEFAULT_VISUALIZER_CONFIG: VisualizerConfig = {
@@ -339,6 +341,8 @@ export function normalizeTextConfig(input?: Partial<TextLayerConfig> | null): Te
     ),
     align: t.align === 'left' || t.align === 'right' ? t.align : 'center',
     position: t.position === 'top' || t.position === 'center' ? t.position : 'bottom',
+    offsetX: Math.round(clamp(safeFiniteNumber(t.offsetX, 0), -100, 100)),
+    offsetY: Math.round(clamp(safeFiniteNumber(t.offsetY, 0), -100, 100)),
   };
 }
 
@@ -428,19 +432,22 @@ export function drawTextOverlay(
   const blockW = Math.min(cw - marginX, maxLineW + padX * 2);
   const blockH = lines.length * lineHeight + padY * 2;
 
+  const tx = ((cfg.offsetX ?? 0) / 100) * cw;
+  const ty = ((cfg.offsetY ?? 0) / 100) * ch;
+
   const boxX =
-    cfg.align === 'left'
+    (cfg.align === 'left'
       ? marginX
       : cfg.align === 'right'
       ? cw - marginX - blockW
-      : (cw - blockW) / 2;
+      : (cw - blockW) / 2) + tx;
 
   const boxY =
-    cfg.position === 'top'
+    (cfg.position === 'top'
       ? marginY
       : cfg.position === 'center'
       ? (ch - blockH) / 2
-      : ch - marginY - blockH;
+      : ch - marginY - blockH) + ty;
 
   if (cfg.bgOpacity > 0) {
     ctx.fillStyle = hexToRgba(cfg.bgColor, cfg.bgOpacity / 100);

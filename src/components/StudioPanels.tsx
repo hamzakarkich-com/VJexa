@@ -119,12 +119,17 @@ export function TextInspectorControls({
         </div>
         <div>
           <label htmlFor="text-inline-pos" className="mb-1 block text-vj-text-secondary">
-            Position
+            Anchor
           </label>
           <select
             id="text-inline-pos"
             value={cfg.position}
-            onChange={(e) => patchCfg({ position: e.target.value as TextLayerConfig['position'] })}
+            onChange={(e) =>
+              patchCfg({
+                position: e.target.value as TextLayerConfig['position'],
+                offsetY: 0,
+              })
+            }
             className="vj-select h-8 text-[12px]"
           >
             <option value="top">Top</option>
@@ -157,6 +162,55 @@ export function TextInspectorControls({
             className="vj-color-input shrink-0"
           />
         </label>
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="text-inline-offset-x">Position X</label>
+          <span className="font-mono tabular-nums text-vj-text">
+            {(cfg.offsetX ?? 0) > 0 ? `+${cfg.offsetX}` : (cfg.offsetX ?? 0)}%
+          </span>
+        </div>
+        <input
+          id="text-inline-offset-x"
+          type="range"
+          min={-100}
+          max={100}
+          step={1}
+          value={cfg.offsetX ?? 0}
+          onChange={(e) => patchCfg({ offsetX: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="text-inline-offset-y">Position Y</label>
+          <span className="font-mono tabular-nums text-vj-text">
+            {(cfg.offsetY ?? 0) > 0 ? `+${cfg.offsetY}` : (cfg.offsetY ?? 0)}%
+          </span>
+        </div>
+        <input
+          id="text-inline-offset-y"
+          type="range"
+          min={-100}
+          max={100}
+          step={1}
+          value={cfg.offsetY ?? 0}
+          onChange={(e) => patchCfg({ offsetY: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div className="flex justify-end pt-1">
+        <button
+          type="button"
+          onClick={() => patchCfg({ offsetX: 0, offsetY: 0 })}
+          disabled={(cfg.offsetX ?? 0) === 0 && (cfg.offsetY ?? 0) === 0}
+          className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-disabled"
+        >
+          Reset pos
+        </button>
       </div>
     </div>
   );

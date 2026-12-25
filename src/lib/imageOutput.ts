@@ -424,6 +424,8 @@ function serializeText(cfg?: TextLayerConfig): string {
     cfg.bgOpacity,
     cfg.align,
     cfg.position,
+    cfg.offsetX ?? 0,
+    cfg.offsetY ?? 0,
   ].join('\x1f');
 }
 

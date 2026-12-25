@@ -85,6 +85,10 @@ export interface TextLayerConfig {
   bgOpacity: number;
   align: 'left' | 'center' | 'right';
   position: 'top' | 'center' | 'bottom';
+  /** Horizontal offset percentage (-100..100, 0 = centered/aligned) */
+  offsetX?: number;
+  /** Vertical offset percentage (-100..100, 0 = default anchor) */
+  offsetY?: number;
 }
 
 export type ShortcutActionName =
