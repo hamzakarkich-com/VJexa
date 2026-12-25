@@ -1110,7 +1110,7 @@ export function downloadJsonFile(data: ProjectData, filename: string): void {
 }
 
 /**
- * Parses both VJexa v2 projects and legacy v1/Mini Resolume JSON projects cleanly.
+ * Parses both VJexa v2 projects and legacy v1 JSON projects cleanly.
  */
 export function parseProjectJson(text: string): ProjectData {
   const raw = JSON.parse(text) as Partial<ProjectData> & {
