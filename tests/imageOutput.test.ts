@@ -7,7 +7,9 @@ import {
   computePreScaleDimensions,
   computeSceneVisualSignature,
   getDirectMediaLayerId,
+  hasNonNativeD3d11ImageLayer,
   hasVisibleImageLayer,
+  isNativeD3d11StaticImageLayer,
   isStaticScene,
 } from '../src/lib/imageOutput';
 
@@ -118,6 +120,42 @@ describe('hasVisibleImageLayer', () => {
     expect(hasVisibleImageLayer([makeImageLayer({ opacity: 0 })])).toBe(false);
     expect(hasVisibleImageLayer([makeImageLayer({ fadeFactor: 0 })])).toBe(false);
     expect(hasVisibleImageLayer([makeImageLayer({ mediaType: 'video' })])).toBe(false);
+  });
+});
+
+describe('isNativeD3d11StaticImageLayer & hasNonNativeD3d11ImageLayer', () => {
+  it('accepts local static image extensions and rejects animated GIFs or remote/data URIs', () => {
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: 'C:\\visuals\\logo.png' })).toBe(true);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: '/media/bg.JPEG' })).toBe(true);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: '/media/overlay.webp' })).toBe(true);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: '/media/card.bmp' })).toBe(true);
+
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: '/media/loop.gif' })).toBe(false);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: 'asset://localhost/photo.png' })).toBe(false);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: 'data:image/png;base64,abc' })).toBe(false);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: 'blob:http://localhost/1' })).toBe(false);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: 'https://example.com/a.png' })).toBe(false);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'image', path: '' })).toBe(false);
+    expect(isNativeD3d11StaticImageLayer({ mediaType: 'video', path: '/media/clip.png' })).toBe(false);
+  });
+
+  it('flags only enabled visible non-native image layers for WebView2 fallback', () => {
+    expect(
+      hasNonNativeD3d11ImageLayer([makeImageLayer({ path: 'C:\\visuals\\logo.png' })] as never)
+    ).toBe(false);
+    expect(
+      hasNonNativeD3d11ImageLayer([makeImageLayer({ path: 'C:\\visuals\\anim.gif' })] as never)
+    ).toBe(true);
+    expect(
+      hasNonNativeD3d11ImageLayer([
+        makeImageLayer({ path: 'C:\\visuals\\anim.gif', enabled: false }),
+      ] as never)
+    ).toBe(false);
+    expect(
+      hasNonNativeD3d11ImageLayer([
+        makeImageLayer({ path: 'C:\\visuals\\anim.gif', opacity: 0 }),
+      ] as never)
+    ).toBe(false);
   });
 });
 

@@ -5,17 +5,24 @@
 //! queues, dedicated decoder worker management, and Direct3D 11 shader/renderer
 //! seams behind the `VJEXA_MEDIA_ENGINE` environment variable.
 
+pub mod audio_engine;
+pub mod audio_pipeline;
 pub mod compositor;
 pub mod d3d11_backend;
 pub mod d3d11_renderer;
 pub mod decoder;
+pub mod fft;
+pub mod image_loader;
 pub mod layer_pool;
+pub mod output_mapping;
 pub mod queue;
 pub mod runtime;
+pub mod visualizer_native;
 
 use compositor::{CompositorSurface, GpuTexturePool};
 use d3d11_backend::{
-    CloseRequestedCallback, NativeD3d11Presenter, NativeRendererStatus, PresenterCommand,
+    CloseRequestedCallback, NativeD3d11Presenter, NativeRendererStatus,
+    NativeVisualizerLayerState, PresenterCommand,
 };
 use d3d11_renderer::FramePacingConfig;
 use decoder::{
@@ -191,6 +198,7 @@ struct ManagerInner {
     last_speed: f64,
     last_blackout: Option<bool>,
     last_fit_cover: Option<bool>,
+    last_output_mapping: output_mapping::OutputMappingConfig,
 }
 
 /// Tauri-managed owner of the isolated native media engine state.
@@ -224,6 +232,7 @@ impl NativeEngineManager {
                 last_speed: 1.0,
                 last_blackout: None,
                 last_fit_cover: None,
+                last_output_mapping: output_mapping::OutputMappingConfig::default(),
             }),
         }
     }
@@ -416,6 +425,7 @@ impl NativeEngineManager {
         let compute_mode = guard.config.compute_mode;
         let last_blackout = guard.last_blackout;
         let last_fit_cover = guard.last_fit_cover;
+        let last_output_mapping = guard.last_output_mapping.clone();
         let presenter = guard
             .presenter
             .as_ref()
@@ -428,6 +438,7 @@ impl NativeEngineManager {
         if let Some(cover) = last_fit_cover {
             let _ = presenter.send(PresenterCommand::SetFitCover(cover));
         }
+        let _ = presenter.send(PresenterCommand::SetOutputMapping(last_output_mapping));
         presenter.send(PresenterCommand::OpenOutput {
             x,
             y,
@@ -568,6 +579,26 @@ impl NativeEngineManager {
         Ok(())
     }
 
+    pub fn set_native_output_mapping(
+        &self,
+        mapping: output_mapping::OutputMappingConfig,
+    ) -> Result<(), String> {
+        let safe = mapping.sanitized();
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if guard.last_output_mapping == safe {
+            return Ok(());
+        }
+        guard.last_output_mapping = safe.clone();
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetOutputMapping(safe))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn set_native_effects(
         &self,
         opacity: f32,
@@ -577,6 +608,14 @@ impl NativeEngineManager {
         invert: bool,
         mirror_x: bool,
         blend_mode: &str,
+        hue_shift_rad: Option<f32>,
+        vignette: Option<f32>,
+        rgb_split: Option<f32>,
+        offset_x: Option<f32>,
+        offset_y: Option<f32>,
+        scale_x: Option<f32>,
+        scale_y: Option<f32>,
+        rotation_rad: Option<f32>,
     ) -> Result<(), String> {
         let guard = self
             .inner
@@ -596,6 +635,24 @@ impl NativeEngineManager {
                 contrast: clamp_finite(contrast, 0.0, 4.0, 1.0),
                 saturation: clamp_finite(saturation, 0.0, 4.0, 1.0),
                 invert,
+                hue_shift_rad: clamp_finite(
+                    hue_shift_rad.unwrap_or(0.0),
+                    -std::f32::consts::TAU,
+                    std::f32::consts::TAU,
+                    0.0,
+                ),
+                vignette: clamp_finite(vignette.unwrap_or(0.0), 0.0, 1.0, 0.0),
+                rgb_split: clamp_finite(rgb_split.unwrap_or(0.0), 0.0, 0.05, 0.0),
+                offset_x: clamp_finite(offset_x.unwrap_or(0.0), -4.0, 4.0, 0.0),
+                offset_y: clamp_finite(offset_y.unwrap_or(0.0), -4.0, 4.0, 0.0),
+                scale_x: clamp_finite(scale_x.unwrap_or(1.0), 0.1, 4.0, 1.0),
+                scale_y: clamp_finite(scale_y.unwrap_or(1.0), 0.1, 4.0, 1.0),
+                rotation_rad: clamp_finite(
+                    rotation_rad.unwrap_or(0.0),
+                    -std::f32::consts::TAU * 4.0,
+                    std::f32::consts::TAU * 4.0,
+                    0.0,
+                ),
             })?;
             presenter.send(PresenterCommand::SetMirror(mirror_x))?;
             presenter.send(PresenterCommand::SetBlendMode(
@@ -759,6 +816,7 @@ impl NativeEngineManager {
         guard.texture_pool.clear();
         if let Some(presenter) = guard.presenter.as_ref() {
             let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
+            let _ = presenter.send(PresenterCommand::SetVisualizerLayers(Vec::new()));
         }
         Ok(())
     }
@@ -779,12 +837,20 @@ impl NativeEngineManager {
         let max_bytes = guard.config.max_queue_bytes;
         let managed_dir = guard.app_managed_dir.clone();
         let prefer_hw = guard.config.prefer_hw_decode;
-        let (bindings, status) = guard.layer_pool.sync_snapshot(
+        let visualizer_shader_ready = guard.config.preferred_backend
+            == EngineBackend::NativeFfmpegD3d11
+            && guard
+                .presenter
+                .as_ref()
+                .map(|p| p.status().visualizer_shader_ready)
+                .unwrap_or(false);
+        let (bindings, status) = guard.layer_pool.sync_snapshot_with_visualizer(
             snap,
             max_frames,
             max_bytes,
             managed_dir.as_ref(),
             prefer_hw,
+            visualizer_shader_ready,
         );
         let cover = snap.fit_mode == "cover";
         let has_presenter = if let Some(presenter) = guard.presenter.as_ref() {
@@ -808,6 +874,29 @@ impl NativeEngineManager {
         Ok(status)
     }
 
+    /// Pushes compact ~25–30 Hz visualizer frame updates directly to the D3D11 presenter
+    /// thread without locking or reconciling the FFmpeg decoder pool.
+    pub fn sync_native_visualizers(
+        &self,
+        layers: Vec<NativeVisualizerLayerState>,
+    ) -> Result<bool, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if guard.config.preferred_backend != EngineBackend::NativeFfmpegD3d11 {
+            return Ok(false);
+        }
+        let Some(presenter) = guard.presenter.as_ref() else {
+            return Ok(false);
+        };
+        if !presenter.status().visualizer_shader_ready {
+            return Ok(false);
+        }
+        presenter.send(PresenterCommand::SetVisualizerLayers(layers))?;
+        Ok(true)
+    }
+
     /// Returns the latest status snapshot for the multi-layer native decoder pool.
     pub fn multi_layer_status(&self) -> Result<MultiLayerPoolStatus, String> {
         let guard = self
@@ -826,6 +915,7 @@ impl NativeEngineManager {
         guard.layer_pool.shutdown_all();
         if let Some(presenter) = guard.presenter.as_ref() {
             let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
+            let _ = presenter.send(PresenterCommand::SetVisualizerLayers(Vec::new()));
         }
         Ok(())
     }
@@ -950,6 +1040,7 @@ mod tests {
                     volume: 100.0,
                     mute: false,
                     loop_enabled: true,
+                    ..crate::playback::NativeLayerState::default()
                 },
                 crate::playback::NativeLayerState {
                     id: "l2".into(),
@@ -965,6 +1056,7 @@ mod tests {
                     volume: 100.0,
                     mute: false,
                     loop_enabled: true,
+                    ..crate::playback::NativeLayerState::default()
                 },
             ],
             blackout: false,

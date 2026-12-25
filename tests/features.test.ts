@@ -1,16 +1,23 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  DEFAULT_AUDIO_MOD,
   DEFAULT_LAYER_EFFECTS,
   DEFAULT_TEXT_CONFIG,
   buildCanvasFilter,
+  computeAudioModulatedParams,
+  hasActiveAudioMod,
+  hasActiveColorEffects,
   hasActiveEffects,
+  hasActiveTransform,
   loadAutosave,
+  normalizeAudioMod,
   normalizeColorTag,
   normalizeLayerEffects,
   normalizeSpeed,
   normalizeTextConfig,
   normalizeTransitionType,
   parseProjectJson,
+  serializeProject,
 } from '../src/lib/media';
 import { AudioReactiveEngine, TapBpmTracker } from '../src/lib/audioReactive';
 import { loadMidiMappings } from '../src/lib/midi';
@@ -72,6 +79,262 @@ describe('effects, transitions, tags, and speed helpers', () => {
     expect(filter).toContain('hue-rotate(90deg)');
     expect(filter).toContain('blur(20px)');
     expect(filter).toContain('invert(100%)');
+  });
+
+  it('normalizes, clamps, and detects transform and extended effect fields safely', () => {
+    expect(hasActiveTransform(DEFAULT_LAYER_EFFECTS)).toBe(false);
+    expect(hasActiveColorEffects(DEFAULT_LAYER_EFFECTS)).toBe(false);
+
+    const sanitized = normalizeLayerEffects({
+      offsetX: Number.NaN,
+      offsetY: Number.POSITIVE_INFINITY,
+      scaleX: 99,
+      scaleY: 0.001,
+      rotationDeg: -720,
+      hueShiftDeg: 360,
+      vignette: 250,
+      rgbSplit: -25,
+    });
+    expect(sanitized.offsetX).toBe(0);
+    expect(sanitized.offsetY).toBe(0);
+    expect(sanitized.scaleX).toBe(4);
+    expect(sanitized.scaleY).toBe(0.1);
+    expect(sanitized.rotationDeg).toBe(-360);
+    expect(sanitized.hueShiftDeg).toBe(180);
+    expect(sanitized.vignette).toBe(100);
+    expect(sanitized.rgbSplit).toBe(0);
+
+    expect(hasActiveTransform({ offsetX: 10 })).toBe(true);
+    expect(hasActiveColorEffects({ offsetX: 10 })).toBe(false);
+    expect(hasActiveEffects({ offsetX: 10 })).toBe(true);
+
+    expect(hasActiveColorEffects({ hueShiftDeg: -45 })).toBe(true);
+    expect(hasActiveTransform({ hueShiftDeg: -45 })).toBe(false);
+    expect(hasActiveColorEffects({ vignette: 40 })).toBe(true);
+    expect(hasActiveColorEffects({ rgbSplit: 25 })).toBe(true);
+    expect(hasActiveEffects({ rgbSplit: 25 })).toBe(true);
+
+    expect(buildCanvasFilter({ hue: 30, hueShiftDeg: -10 }, 0)).toBe('hue-rotate(20deg)');
+  });
+
+  it('parses legacy ProjectData v2 effects with no-op defaults and round-trips new fields', () => {
+    const legacyJson = JSON.stringify({
+      version: 2,
+      name: 'Legacy Set',
+      decks: [
+        {
+          id: 'd1',
+          name: 'Deck 1',
+          clips: [
+            {
+              id: 'c1',
+              assetId: 'a1',
+              path: 'C:\\media\\clip.mp4',
+              name: 'Clip',
+              mediaType: 'video',
+              effects: {
+                brightness: 110,
+                contrast: 95,
+                saturation: 100,
+                hue: 15,
+                blur: 0,
+                invert: false,
+                mirror: true,
+              },
+            },
+          ],
+        },
+      ],
+      layers: [],
+    });
+
+    const parsed = parseProjectJson(legacyJson);
+    expect(parsed.decks[0].clips[0].effects).toEqual({
+      brightness: 110,
+      contrast: 95,
+      saturation: 100,
+      hue: 15,
+      blur: 0,
+      invert: false,
+      mirror: true,
+      offsetX: 0,
+      offsetY: 0,
+      scaleX: 1,
+      scaleY: 1,
+      rotationDeg: 0,
+      hueShiftDeg: 0,
+      vignette: 0,
+      rgbSplit: 0,
+    });
+
+    const updatedFx = normalizeLayerEffects({
+      ...parsed.decks[0].clips[0].effects,
+      offsetX: -12.5,
+      offsetY: 20,
+      scaleX: 1.5,
+      scaleY: 0.8,
+      rotationDeg: 45,
+      hueShiftDeg: -60,
+      vignette: 35,
+      rgbSplit: 18,
+    });
+    const roundTripped = parseProjectJson(
+      JSON.stringify(
+        serializeProject(
+          'RoundTrip',
+          parsed.media,
+          [
+            {
+              ...parsed.decks[0],
+              clips: [{ ...parsed.decks[0].clips[0], effects: updatedFx }],
+            },
+          ],
+          [],
+          false,
+          100,
+          100,
+          false,
+          300,
+          parsed.settings
+        )
+      )
+    );
+    expect(roundTripped.decks[0].clips[0].effects).toEqual(updatedFx);
+  });
+
+  it('computes audio-reactive modulation safely and round-trips through ProjectData v2', () => {
+    const base = {
+      opacity: 80,
+      scaleX: 1,
+      scaleY: 1,
+      rotationDeg: 10,
+      hueShiftDeg: 0,
+      rgbSplit: 0,
+    };
+
+    expect(hasActiveAudioMod(undefined)).toBe(false);
+    expect(hasActiveAudioMod(DEFAULT_AUDIO_MOD)).toBe(false);
+    expect(computeAudioModulatedParams(base, DEFAULT_AUDIO_MOD, { bass: 1 })).toEqual(base);
+    expect(
+      computeAudioModulatedParams(base, { enabled: true, source: 'bass', scaleAmount: 1 }, null)
+    ).toEqual(base);
+
+    const nanFrame = { bass: Number.NaN, mid: Number.POSITIVE_INFINITY, high: -5 };
+    expect(
+      computeAudioModulatedParams(
+        base,
+        { enabled: true, source: 'bass', opacityAmount: 0.5, scaleAmount: 1 },
+        nanFrame
+      )
+    ).toEqual(base);
+
+    // Bass, mid, high, energy, and beat sources
+    const frame = { bass: 0.8, mid: 0.5, high: 0.2, energy: 0.6, beat: 1.0 };
+    const modBass = computeAudioModulatedParams(
+      base,
+      {
+        enabled: true,
+        source: 'bass',
+        opacityAmount: 0.5,
+        scaleAmount: 1,
+        rotationDegAmount: 30,
+        hueShiftDegAmount: 90,
+        rgbSplitAmount: 0.5,
+      },
+      frame
+    );
+    expect(modBass.opacity).toBeCloseTo(80 * (1 - 0.5 * 0.2), 4);
+    expect(modBass.scaleX).toBeCloseTo(1.4, 4);
+    expect(modBass.rotationDeg).toBeCloseTo(34, 4);
+    expect(modBass.hueShiftDeg).toBeCloseTo(72, 4);
+    expect(modBass.rgbSplit).toBeCloseTo(40, 4);
+
+    expect(
+      computeAudioModulatedParams(
+        base,
+        { enabled: true, source: 'mid', rotationDegAmount: 40 },
+        frame
+      ).rotationDeg
+    ).toBeCloseTo(30, 4);
+    expect(
+      computeAudioModulatedParams(
+        base,
+        { enabled: true, source: 'high', hueShiftDegAmount: 100 },
+        frame
+      ).hueShiftDeg
+    ).toBeCloseTo(20, 4);
+    expect(
+      computeAudioModulatedParams(
+        base,
+        { enabled: true, source: 'energy', scaleAmount: 1 },
+        frame
+      ).scaleX
+    ).toBeCloseTo(1.3, 4);
+    expect(
+      computeAudioModulatedParams(
+        base,
+        { enabled: true, source: 'beat', rgbSplitAmount: 1 },
+        frame
+      ).rgbSplit
+    ).toBe(100);
+
+    // Bounds clamping
+    const clampedMod = normalizeAudioMod({
+      enabled: true,
+      source: 'bass',
+      opacityAmount: 99,
+      scaleAmount: -5,
+      rotationDegAmount: 999,
+      hueShiftDegAmount: -999,
+      rgbSplitAmount: 5,
+    });
+    expect(clampedMod).toEqual({
+      enabled: true,
+      source: 'bass',
+      opacityAmount: 1,
+      scaleAmount: 0,
+      rotationDegAmount: 90,
+      hueShiftDegAmount: -180,
+      rgbSplitAmount: 1,
+    });
+
+    const parsed = parseProjectJson(
+      JSON.stringify(
+        serializeProject(
+          'AudioModTest',
+          [{ id: 'm1', name: 'A.mp4', path: '/a.mp4', folder: '/', mediaType: 'video', url: '', sizeBytes: 1, width: 1920, height: 1080, durationSec: 5 }],
+          [
+            {
+              id: 'd1',
+              name: 'Deck 1',
+              clips: [
+                {
+                  id: 'c1',
+                  assetId: 'm1',
+                  name: 'A',
+                  path: '/a.mp4',
+                  mediaType: 'video',
+                  durationSec: 5,
+                  opacity: 100,
+                  volume: 100,
+                  blendMode: 'normal',
+                  loop: true,
+                  mute: false,
+                  audioMod: clampedMod,
+                },
+              ],
+            },
+          ],
+          [],
+          false,
+          100,
+          100,
+          false,
+          0
+        )
+      )
+    );
+    expect(parsed.decks[0].clips[0].audioMod).toEqual(clampedMod);
   });
 
   it('normalizes text overlay configuration safely', () => {

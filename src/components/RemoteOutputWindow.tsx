@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BlendMode, CompositorBackend, SceneSyncMessage } from '../types';
+import type { BlendMode, CompositorBackend, LayerEffects, SceneSyncMessage } from '../types';
 import {
+  DEFAULT_LAYER_EFFECTS,
   blendModeToCompositeOp,
   buildCanvasFilter,
   clamp,
+  computeAudioModulatedParams,
   drawTextOverlay,
+  hasActiveAudioMod,
   hasActiveEffects,
   isCrossOriginHttpUrl,
   normalizeSpeed,
   normalizeVisualizerConfig,
+  type AudioModSignalFrame,
 } from '../lib/media';
+import { buildCssMatrix3d, type OutputMappingConfig } from '../lib/outputMapping';
 import {
   broadcastSceneSync,
   nativeCloseOutputWindow,
@@ -93,6 +98,7 @@ export function RemoteOutputWindow() {
     computeOutputCanvasDimensions(1920, 1080, perfProfileRef.current)
   );
   const [directMediaId, setDirectMediaId] = useState<string | null>(null);
+  const [outputMapping, setOutputMapping] = useState<OutputMappingConfig | undefined>(undefined);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -177,6 +183,13 @@ export function RemoteOutputWindow() {
 
     const syncElements = (snapshot: SceneSyncMessage) => {
       stateRef.current = snapshot;
+      setOutputMapping((prev) => {
+        const next = snapshot.outputMapping;
+        if (prev === next) return prev;
+        if (!prev && !next) return prev;
+        if (prev && next && JSON.stringify(prev) === JSON.stringify(next)) return prev;
+        return next;
+      });
       const nextProfile = resolvePerformanceProfile(snapshot.performanceMode ?? 'auto');
       const profileChanged =
         nextProfile.tier !== perfProfileRef.current.tier ||
@@ -614,6 +627,54 @@ export function RemoteOutputWindow() {
       const activeOverlayIds = new Set<string>();
       let renderedWithGl = false;
 
+      let sharedModFrame: AudioModSignalFrame | null = null;
+      if (visible.some((layer) => hasActiveAudioMod(layer.audioMod))) {
+        const vizValues = snap.visualizerFrames ? Object.values(snap.visualizerFrames) : [];
+        if (vizValues.length > 0 && vizValues[0]) {
+          sharedModFrame = vizValues[0];
+        } else if (pulse > 0.001) {
+          sharedModFrame = {
+            bass: pulse,
+            mid: pulse * 0.7,
+            high: pulse * 0.4,
+            energy: pulse,
+            beat: pulse > 0.65 ? (pulse - 0.65) / 0.35 : 0,
+          };
+        }
+      }
+      const resolveMod = (
+        layer: NonNullable<SceneSyncMessage['layers']>[number],
+        baseAlpha: number
+      ): { alpha: number; effects: LayerEffects | undefined } => {
+        if (!sharedModFrame || !hasActiveAudioMod(layer.audioMod)) {
+          return { alpha: baseAlpha, effects: layer.effects };
+        }
+        const baseFx = layer.effects ?? DEFAULT_LAYER_EFFECTS;
+        const m = computeAudioModulatedParams(
+          {
+            opacity: baseAlpha * 100,
+            scaleX: baseFx.scaleX ?? 1,
+            scaleY: baseFx.scaleY ?? 1,
+            rotationDeg: baseFx.rotationDeg ?? 0,
+            hueShiftDeg: baseFx.hueShiftDeg ?? 0,
+            rgbSplit: baseFx.rgbSplit ?? 0,
+          },
+          layer.audioMod,
+          sharedModFrame
+        );
+        return {
+          alpha: clamp(m.opacity / 100, 0, 1),
+          effects: {
+            ...baseFx,
+            scaleX: m.scaleX,
+            scaleY: m.scaleY,
+            rotationDeg: m.rotationDeg,
+            hueShiftDeg: m.hueShiftDeg,
+            rgbSplit: m.rgbSplit,
+          },
+        };
+      };
+
       // Prefer GPU WebGL compositor when 2+ visible layers need blending
       if (!snap.blackout && visible.length >= 2) {
         const glComp = ensureWebGL();
@@ -628,7 +689,9 @@ export function RemoteOutputWindow() {
                   ? 0
                   : (rawFade - 0.5) * 2
                 : rawFade;
-            const alpha = clamp((clamp(l.opacity, 0, 100) / 100) * masterOp * effectiveFade, 0, 1);
+            const baseAlpha = clamp((clamp(l.opacity, 0, 100) / 100) * masterOp * effectiveFade, 0, 1);
+            if (baseAlpha <= 0.001) continue;
+            const { alpha, effects: effectiveEffects } = resolveMod(l, baseAlpha);
             if (alpha <= 0.001) continue;
             const wipeCutoff =
               transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut ? rawFade : 1.0;
@@ -707,7 +770,7 @@ export function RemoteOutputWindow() {
                 frameToken: el.currentTime,
                 opacity: alpha,
                 blendMode,
-                effects: l.effects,
+                effects: effectiveEffects,
                 wipeCutoff,
                 audioPulse: pulse,
                 maxBlurPx,
@@ -723,7 +786,7 @@ export function RemoteOutputWindow() {
                 frameToken: null,
                 opacity: alpha,
                 blendMode,
-                effects: l.effects,
+                effects: effectiveEffects,
                 wipeCutoff,
                 audioPulse: pulse,
                 maxBlurPx,
@@ -767,7 +830,9 @@ export function RemoteOutputWindow() {
                     ? 0
                     : (rawFade - 0.5) * 2
                   : rawFade;
-              const alpha = (clamp(l.opacity, 0, 100) / 100) * masterOp * effectiveFade;
+              const baseAlpha = (clamp(l.opacity, 0, 100) / 100) * masterOp * effectiveFade;
+              if (baseAlpha <= 0.001) continue;
+              const { alpha, effects: effectiveEffects } = resolveMod(l, baseAlpha);
               if (alpha <= 0.001) continue;
 
               if (l.mediaType === 'text') {
@@ -858,24 +923,34 @@ export function RemoteOutputWindow() {
                 transitionType === 'additive' && rawFade < 0.999
                   ? 'lighter'
                   : blendModeToCompositeOp(l.blendMode);
-              const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(l.effects));
+              const fxSource = effectiveEffects;
+              const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(fxSource));
               let filterStr = 'none';
               if (needsFilter) {
-                const fx = l.effects;
+                const fx = fxSource;
                 const maxBlurPx = profile.maxBlurPx;
-                const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
+                const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.hueShiftDeg ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
                 const cachedFilter = filterCacheRef.current.get(l.id);
                 if (cachedFilter && cachedFilter.key === fKey) {
                   filterStr = cachedFilter.value;
                 } else {
-                  filterStr = buildCanvasFilter(l.effects, pulse, maxBlurPx);
+                  filterStr = buildCanvasFilter(fxSource, pulse, maxBlurPx);
                   filterCacheRef.current.set(l.id, { key: fKey, value: filterStr });
                 }
               } else {
                 filterCacheRef.current.delete(l.id);
               }
               const applyFilter = supportsFilter && filterStr !== 'none';
-              const mirror = Boolean(l.effects?.mirror);
+              const mirror = Boolean(fxSource?.mirror);
+              const offsetX = Number.isFinite(fxSource?.offsetX) ? fxSource!.offsetX! : 0;
+              const offsetY = Number.isFinite(fxSource?.offsetY) ? fxSource!.offsetY! : 0;
+              const scaleX = Number.isFinite(fxSource?.scaleX) ? clamp(fxSource!.scaleX!, 0.1, 4) : 1;
+              const scaleY = Number.isFinite(fxSource?.scaleY) ? clamp(fxSource!.scaleY!, 0.1, 4) : 1;
+              const rotationDeg = Number.isFinite(fxSource?.rotationDeg) ? fxSource!.rotationDeg! : 0;
+              const vignette = Number.isFinite(fxSource?.vignette) ? clamp(fxSource!.vignette! / 100, 0, 1) : 0;
+              const hasTransform =
+                offsetX !== 0 || offsetY !== 0 || scaleX !== 1 || scaleY !== 1 || rotationDeg !== 0;
+              const hasVignette = vignette > 0.001;
               const clampedAlpha = clamp(alpha, 0, 1);
 
               const baseScale =
@@ -888,7 +963,14 @@ export function RemoteOutputWindow() {
               const dx = (cw - dw) / 2;
               const dy = (ch - dh) / 2;
 
-              const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999 || applyFilter || mirror;
+              const needsState =
+                needsWipeClip ||
+                compositeOp !== 'source-over' ||
+                clampedAlpha < 0.999 ||
+                applyFilter ||
+                mirror ||
+                hasTransform ||
+                hasVignette;
               if (needsState) {
                 ctx.save();
                 if (needsWipeClip) {
@@ -905,13 +987,39 @@ export function RemoteOutputWindow() {
                 if (applyFilter) {
                   ctx.filter = filterStr;
                 }
-                if (mirror) {
-                  ctx.translate(cw, 0);
-                  ctx.scale(-1, 1);
-                }
-                ctx.drawImage(drawSource, dx, dy, dw, dh);
-                if (applyFilter) {
-                  ctx.filter = 'none';
+                if (hasTransform || mirror) {
+                  ctx.translate(cw * 0.5 + (offsetX / 100) * cw, ch * 0.5 + (offsetY / 100) * ch);
+                  if (rotationDeg !== 0) {
+                    ctx.rotate((rotationDeg * Math.PI) / 180);
+                  }
+                  ctx.scale((mirror ? -1 : 1) * scaleX, scaleY);
+                  ctx.drawImage(drawSource, -dw / 2, -dh / 2, dw, dh);
+                  if (applyFilter) {
+                    ctx.filter = 'none';
+                  }
+                  if (hasVignette && typeof ctx.createRadialGradient === 'function') {
+                    const outerR = Math.hypot(dw, dh) * 0.5;
+                    const grad = ctx.createRadialGradient(0, 0, outerR * 0.28, 0, 0, outerR);
+                    grad.addColorStop(0, 'rgba(0,0,0,0)');
+                    grad.addColorStop(1, `rgba(0,0,0,${vignette.toFixed(3)})`);
+                    ctx.fillStyle = grad;
+                    ctx.fillRect(-dw / 2, -dh / 2, dw, dh);
+                  }
+                } else {
+                  ctx.drawImage(drawSource, dx, dy, dw, dh);
+                  if (applyFilter) {
+                    ctx.filter = 'none';
+                  }
+                  if (hasVignette && typeof ctx.createRadialGradient === 'function') {
+                    const cx = cw * 0.5;
+                    const cy = ch * 0.5;
+                    const outerR = Math.hypot(dw, dh) * 0.5;
+                    const grad = ctx.createRadialGradient(cx, cy, outerR * 0.28, cx, cy, outerR);
+                    grad.addColorStop(0, 'rgba(0,0,0,0)');
+                    grad.addColorStop(1, `rgba(0,0,0,${vignette.toFixed(3)})`);
+                    ctx.fillStyle = grad;
+                    ctx.fillRect(dx, dy, dw, dh);
+                  }
                 }
                 ctx.restore();
               } else {
@@ -989,8 +1097,18 @@ export function RemoteOutputWindow() {
     };
   }, [dims.width, dims.height]);
 
+  const mappingTransform = buildCssMatrix3d(outputMapping, dims.width, dims.height);
+
   return (
     <div className="group fixed inset-0 flex items-center justify-center bg-black cursor-none overflow-hidden">
+      <div
+        className="flex h-full w-full items-center justify-center"
+        style={
+          mappingTransform
+            ? { transform: mappingTransform, transformOrigin: '0 0', willChange: 'transform' }
+            : undefined
+        }
+      >
       <div
         ref={hostRef}
         aria-hidden={directMediaId ? undefined : 'true'}
@@ -1016,6 +1134,7 @@ export function RemoteOutputWindow() {
         className={`h-full w-full bg-black object-contain ${directMediaId ? 'opacity-0' : 'opacity-100'}`}
         style={{ display: 'none' }}
       />
+      </div>
       <button
         type="button"
         onClick={() => {

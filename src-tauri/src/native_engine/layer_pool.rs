@@ -12,12 +12,13 @@
 use super::d3d11_backend::LayerRenderParams;
 use super::d3d11_renderer::blend_mode_shader_id;
 use super::decoder::{DecoderCommand, DecoderWorker};
-use super::queue::DecodedFrameQueue;
+use super::image_loader::{is_supported_static_image_ext, ImageFrameCache};
+use super::queue::{DecodedFrame, DecodedFrameQueue};
 use super::GpuClass;
 use crate::playback::{EngineSnapshot, NativeLayerState};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Returns a conservative concurrent decoder budget balanced for the active GPU class.
@@ -53,19 +54,33 @@ struct SourceSlot {
     ref_layer_ids: HashSet<String>,
 }
 
-/// Runtime multi-layer binding passed into a future multi-layer D3D11 compositor loop.
+/// Source transport backing a native compositor layer binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NativeLayerSourceKind {
+    Video,
+    Image,
+}
+
+/// Runtime multi-layer binding passed into the multi-layer D3D11 compositor loop.
 pub struct NativeLayerBinding {
     pub layer_id: String,
     pub source_key: String,
     pub path: String,
+    pub source_kind: NativeLayerSourceKind,
     pub z_index: i32,
     pub playing: bool,
     pub loop_enabled: bool,
     pub params: LayerRenderParams,
-    pub frame_queue: Arc<DecodedFrameQueue>,
+    /// Present for pooled video layers fed by an FFmpeg `DecoderWorker`.
+    pub frame_queue: Option<Arc<DecodedFrameQueue>>,
+    /// Present for static `image` layers decoded directly into straight fringe-cleaned `RGBA8`.
+    pub static_frame: Option<Arc<DecodedFrame>>,
+    /// Monotonic generation incremented when a cached image reloads (e.g. file mtime changed).
+    pub static_frame_generation: u64,
 }
 
-/// Serializable summary of a single pooled native video layer.
+/// Serializable summary of a single pooled native video or image layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeLayerSummary {
     pub layer_id: String,
@@ -84,6 +99,14 @@ pub struct MultiLayerPoolStatus {
     pub max_decoders: usize,
     pub active_decoders: usize,
     pub active_video_layers: usize,
+    #[serde(default)]
+    pub active_image_layers: usize,
+    #[serde(default)]
+    pub cached_images: usize,
+    #[serde(default)]
+    pub cached_image_bytes: usize,
+    #[serde(default)]
+    pub active_audio_layers: usize,
     pub deduplicated_layers: usize,
     pub skipped_over_budget: usize,
     pub evicted_decoders: usize,
@@ -100,9 +123,11 @@ struct DesiredSourceMeta {
     layer_ids: HashSet<String>,
 }
 
-/// Bounded pool of deduplicated `DecoderWorker`s shared by active native video layers.
+/// Bounded pool of deduplicated `DecoderWorker`s and cached static images shared
+/// by active native video and still-image layers.
 pub struct SourceDecoderPool {
     slots: HashMap<String, SourceSlot>,
+    image_cache: ImageFrameCache,
     max_decoders: usize,
     last_status: MultiLayerPoolStatus,
 }
@@ -112,6 +137,7 @@ impl SourceDecoderPool {
         let clamped = max_decoders.clamp(1, 16);
         Self {
             slots: HashMap::new(),
+            image_cache: ImageFrameCache::for_gpu(GpuClass::Unknown),
             max_decoders: clamped,
             last_status: MultiLayerPoolStatus {
                 max_decoders: clamped,
@@ -121,7 +147,16 @@ impl SourceDecoderPool {
     }
 
     pub fn for_gpu(gpu_class: GpuClass) -> Self {
-        Self::new(max_decoders_for_gpu(gpu_class))
+        let clamped = max_decoders_for_gpu(gpu_class).clamp(1, 16);
+        Self {
+            slots: HashMap::new(),
+            image_cache: ImageFrameCache::for_gpu(gpu_class),
+            max_decoders: clamped,
+            last_status: MultiLayerPoolStatus {
+                max_decoders: clamped,
+                ..MultiLayerPoolStatus::default()
+            },
+        }
     }
 
     pub fn set_max_decoders(&mut self, max_decoders: usize) {
@@ -163,8 +198,8 @@ impl SourceDecoderPool {
         }
     }
 
-    /// Reconciles active decoders with `snap`, reusing decoders for duplicate paths,
-    /// shutting down unreferenced decoders, and enforcing `self.max_decoders`.
+    /// Reconciles active decoders with `snap`, conservatively treating audio layers
+    /// as requiring WebView2 fallback when the caller has no verified D3D11 visualizer pass.
     pub fn sync_snapshot(
         &mut self,
         snap: &EngineSnapshot,
@@ -173,6 +208,27 @@ impl SourceDecoderPool {
         app_managed_dir: Option<&PathBuf>,
         prefer_hw: bool,
     ) -> (Vec<NativeLayerBinding>, MultiLayerPoolStatus) {
+        self.sync_snapshot_with_visualizer(
+            snap,
+            max_frames_per_decoder,
+            max_bytes_per_decoder,
+            app_managed_dir,
+            prefer_hw,
+            false,
+        )
+    }
+
+    /// Reconciles active decoders with `snap` while factoring in whether the D3D11
+    /// instanced audio visualizer shader compiled cleanly (`visualizer_shader_ready`).
+    pub fn sync_snapshot_with_visualizer(
+        &mut self,
+        snap: &EngineSnapshot,
+        max_frames_per_decoder: usize,
+        max_bytes_per_decoder: usize,
+        app_managed_dir: Option<&PathBuf>,
+        prefer_hw: bool,
+        visualizer_shader_ready: bool,
+    ) -> (Vec<NativeLayerBinding>, MultiLayerPoolStatus) {
         let mut enabled_layers: Vec<&NativeLayerState> =
             snap.layers.iter().filter(|l| l.enabled).collect();
         enabled_layers.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.id.cmp(&b.id)));
@@ -180,20 +236,67 @@ impl SourceDecoderPool {
         let mut requires_webview2_overlay = false;
         let mut fallback_reason: Option<String> = None;
         let mut video_layers: Vec<&NativeLayerState> = Vec::new();
+        let mut image_layers: Vec<(&NativeLayerState, String, Arc<DecodedFrame>, u64)> =
+            Vec::new();
+        let mut active_audio_layers = 0usize;
+        let mut active_image_keys: HashSet<String> = HashSet::new();
+        let mut image_ref_counts: HashMap<String, usize> = HashMap::new();
         let mut desired: HashMap<String, DesiredSourceMeta> = HashMap::new();
 
         for layer in enabled_layers {
-            if layer.media_type == "camera"
-                || layer.media_type == "text"
-                || layer.media_type == "audio"
-                || layer.media_type == "image"
-            {
+            if layer.media_type == "camera" || layer.media_type == "text" {
                 requires_webview2_overlay = true;
                 if fallback_reason.is_none() {
                     fallback_reason = Some(format!(
                         "Layer '{}' ({}) requires WebView2 overlay compositing.",
                         layer.name, layer.media_type
                     ));
+                }
+                continue;
+            }
+            if layer.media_type == "audio" {
+                if visualizer_shader_ready {
+                    active_audio_layers = active_audio_layers.saturating_add(1);
+                } else {
+                    requires_webview2_overlay = true;
+                    if fallback_reason.is_none() {
+                        fallback_reason = Some(format!(
+                            "Layer '{}' (audio) requires WebView2 overlay (native visualizer shader unavailable).",
+                            layer.name
+                        ));
+                    }
+                }
+                continue;
+            }
+            if layer.media_type == "image" {
+                let trimmed = layer.path.trim();
+                let cleaned = crate::strip_windows_verbatim_str(trimmed);
+                if trimmed.is_empty() || !is_supported_static_image_ext(Path::new(&cleaned)) {
+                    requires_webview2_overlay = true;
+                    if fallback_reason.is_none() {
+                        fallback_reason = Some(format!(
+                            "Layer '{}' (image) uses an unsupported or animated format requiring WebView2 Output.",
+                            layer.name
+                        ));
+                    }
+                    continue;
+                }
+                match self.image_cache.get_or_load(trimmed) {
+                    Ok((frame, generation)) => {
+                        let key = normalize_source_key(&cleaned);
+                        active_image_keys.insert(key.clone());
+                        *image_ref_counts.entry(key.clone()).or_insert(0) += 1;
+                        image_layers.push((layer, key, frame, generation));
+                    }
+                    Err(err) => {
+                        requires_webview2_overlay = true;
+                        if fallback_reason.is_none() {
+                            fallback_reason = Some(format!(
+                                "Layer '{}' (image) fell back to WebView2 Output: {}",
+                                layer.name, err
+                            ));
+                        }
+                    }
                 }
                 continue;
             }
@@ -217,6 +320,9 @@ impl SourceDecoderPool {
             meta.layer_ids.insert(layer.id.clone());
             video_layers.push(layer);
         }
+
+        // Evict cached images that are no longer referenced by any active static image layer.
+        self.image_cache.retain_sources(&active_image_keys);
 
         // Evict decoders whose source path is no longer referenced by any active video layer.
         let mut evicted_decoders = 0usize;
@@ -315,16 +421,14 @@ impl SourceDecoderPool {
                 layer_id: layer.id.clone(),
                 source_key: key,
                 path: layer.path.clone(),
+                source_kind: NativeLayerSourceKind::Video,
                 z_index: layer.z_index,
                 playing: effective_playing,
                 loop_enabled: layer.loop_enabled,
-                params: LayerRenderParams {
-                    opacity: eff_opacity,
-                    cover,
-                    blend_mode: blend_mode_shader_id(&layer.blend_mode),
-                    ..LayerRenderParams::default()
-                },
-                frame_queue: slot.worker.frame_queue(),
+                params: layer_state_to_render_params(layer, eff_opacity, cover),
+                frame_queue: Some(slot.worker.frame_queue()),
+                static_frame: None,
+                static_frame_generation: 0,
             });
             summaries.push(NativeLayerSummary {
                 layer_id: layer.id.clone(),
@@ -339,6 +443,41 @@ impl SourceDecoderPool {
         }
 
         let active_video_layers = bindings.len();
+
+        for (layer, key, frame, generation) in image_layers {
+            let eff_opacity =
+                ((layer.opacity / 100.0) * master_op * layer.fade_factor).clamp(0.0, 1.0);
+            let shared_source = image_ref_counts.get(&key).copied().unwrap_or(1) > 1;
+            bindings.push(NativeLayerBinding {
+                layer_id: layer.id.clone(),
+                source_key: key,
+                path: layer.path.clone(),
+                source_kind: NativeLayerSourceKind::Image,
+                z_index: layer.z_index,
+                playing: false,
+                loop_enabled: false,
+                params: layer_state_to_render_params(layer, eff_opacity, cover),
+                frame_queue: None,
+                static_frame: Some(frame),
+                static_frame_generation: generation,
+            });
+            summaries.push(NativeLayerSummary {
+                layer_id: layer.id.clone(),
+                path: layer.path.clone(),
+                z_index: layer.z_index,
+                playing: false,
+                loop_enabled: false,
+                opacity: eff_opacity,
+                blend_mode: layer.blend_mode.clone(),
+                shared_source,
+            });
+        }
+
+        // Preserve exact bottom-to-top compositing order across mixed video + image layers.
+        bindings.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.layer_id.cmp(&b.layer_id)));
+        summaries.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.layer_id.cmp(&b.layer_id)));
+
+        let active_image_layers = bindings.len().saturating_sub(active_video_layers);
         let active_decoders = self.slots.len();
         let deduplicated_layers = active_video_layers.saturating_sub(active_decoders);
 
@@ -346,6 +485,10 @@ impl SourceDecoderPool {
             max_decoders: self.max_decoders,
             active_decoders,
             active_video_layers,
+            active_image_layers,
+            cached_images: self.image_cache.len(),
+            cached_image_bytes: self.image_cache.total_bytes(),
+            active_audio_layers,
             deduplicated_layers,
             skipped_over_budget,
             evicted_decoders,
@@ -357,12 +500,13 @@ impl SourceDecoderPool {
         (bindings, status)
     }
 
-    /// Cleanly terminates all pooled FFmpeg decoder threads and releases queued memory.
+    /// Cleanly terminates all pooled FFmpeg decoder threads and releases queued/cached memory.
     pub fn shutdown_all(&mut self) -> usize {
         let count = self.slots.len();
         for (_, mut slot) in self.slots.drain() {
             slot.worker.shutdown();
         }
+        self.image_cache.clear();
         self.last_status = MultiLayerPoolStatus {
             max_decoders: self.max_decoders,
             evicted_decoders: count,
@@ -375,6 +519,42 @@ impl SourceDecoderPool {
 impl Drop for SourceDecoderPool {
     fn drop(&mut self) {
         self.shutdown_all();
+    }
+}
+
+/// Converts a sanitized `NativeLayerState` into GPU shader `LayerRenderParams`.
+/// NDC Y points up while UI Y points down, so `offset_y` and `rotation_deg` are negated
+/// to match Canvas2D and WebGL visually.
+pub fn layer_state_to_render_params(
+    layer: &NativeLayerState,
+    opacity: f32,
+    cover: bool,
+) -> LayerRenderParams {
+    let safe_finite = |v: f32, lo: f32, hi: f32, fallback: f32| {
+        if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            fallback
+        }
+    };
+    LayerRenderParams {
+        opacity: safe_finite(opacity, 0.0, 1.0, 1.0),
+        brightness: safe_finite(layer.brightness, 0.0, 200.0, 100.0) / 100.0,
+        contrast: safe_finite(layer.contrast, 0.0, 200.0, 100.0) / 100.0,
+        saturation: safe_finite(layer.saturation, 0.0, 200.0, 100.0) / 100.0,
+        invert: layer.invert,
+        mirror_x: layer.mirror_x,
+        cover,
+        blend_mode: blend_mode_shader_id(&layer.blend_mode),
+        offset_x: (safe_finite(layer.offset_x, -100.0, 100.0, 0.0) / 100.0) * 2.0,
+        offset_y: -(safe_finite(layer.offset_y, -100.0, 100.0, 0.0) / 100.0) * 2.0,
+        scale_x: safe_finite(layer.scale_x, 0.1, 4.0, 1.0),
+        scale_y: safe_finite(layer.scale_y, 0.1, 4.0, 1.0),
+        rotation_rad: -safe_finite(layer.rotation_deg, -360.0, 360.0, 0.0).to_radians(),
+        hue_shift_rad: safe_finite(layer.hue_shift_deg, -360.0, 360.0, 0.0).to_radians(),
+        vignette: (safe_finite(layer.vignette, 0.0, 100.0, 0.0) / 100.0).clamp(0.0, 1.0),
+        rgb_split: (safe_finite(layer.rgb_split, 0.0, 100.0, 0.0) / 100.0 * 0.05)
+            .clamp(0.0, 0.05),
     }
 }
 
@@ -397,7 +577,62 @@ mod tests {
             volume: 100.0,
             mute: false,
             loop_enabled: true,
+            ..NativeLayerState::default()
         }
+    }
+
+    #[test]
+    fn maps_layer_transform_and_effects_to_d3d11_units() {
+        let mut layer = make_layer("fx1", "clip.mp4", "video", 0);
+        layer.offset_x = 25.0;
+        layer.offset_y = 50.0;
+        layer.scale_x = 1.5;
+        layer.scale_y = 0.75;
+        layer.rotation_deg = 90.0;
+        layer.brightness = 150.0;
+        layer.contrast = 80.0;
+        layer.saturation = 120.0;
+        layer.hue_shift_deg = -90.0;
+        layer.vignette = 60.0;
+        layer.rgb_split = 50.0;
+        layer.invert = true;
+        layer.mirror_x = true;
+        layer.blend_mode = "screen".to_string();
+
+        let p = layer_state_to_render_params(&layer, 0.7, true);
+        assert!((p.opacity - 0.7).abs() < 1e-5);
+        assert!(p.cover);
+        assert_eq!(p.blend_mode, 1);
+        assert!((p.offset_x - 0.5).abs() < 1e-5);
+        assert!((p.offset_y - (-1.0)).abs() < 1e-5);
+        assert!((p.scale_x - 1.5).abs() < 1e-5);
+        assert!((p.scale_y - 0.75).abs() < 1e-5);
+        assert!((p.rotation_rad - (-std::f32::consts::FRAC_PI_2)).abs() < 1e-5);
+        assert!((p.brightness - 1.5).abs() < 1e-5);
+        assert!((p.contrast - 0.8).abs() < 1e-5);
+        assert!((p.saturation - 1.2).abs() < 1e-5);
+        assert!((p.hue_shift_rad - (-std::f32::consts::FRAC_PI_2)).abs() < 1e-5);
+        assert!((p.vignette - 0.6).abs() < 1e-5);
+        assert!((p.rgb_split - 0.025).abs() < 1e-5);
+        assert!(p.invert);
+        assert!(p.mirror_x);
+
+        // Non-finite inputs must fall back cleanly to exact no-op defaults.
+        let mut bad = make_layer("bad", "clip.mp4", "video", 0);
+        bad.offset_x = f32::NAN;
+        bad.scale_x = f32::INFINITY;
+        bad.rotation_deg = f32::NEG_INFINITY;
+        bad.hue_shift_deg = f32::NAN;
+        bad.vignette = f32::INFINITY;
+        bad.rgb_split = f32::NAN;
+        let bp = layer_state_to_render_params(&bad, f32::NAN, false);
+        assert_eq!(bp.opacity, 1.0);
+        assert_eq!(bp.offset_x, 0.0);
+        assert_eq!(bp.scale_x, 1.0);
+        assert_eq!(bp.rotation_rad, 0.0);
+        assert_eq!(bp.hue_shift_rad, 0.0);
+        assert_eq!(bp.vignette, 0.0);
+        assert_eq!(bp.rgb_split, 0.0);
     }
 
     fn make_snapshot(layers: Vec<NativeLayerState>, blackout: bool) -> EngineSnapshot {
@@ -437,7 +672,10 @@ mod tests {
         assert_eq!(st.deduplicated_layers, 1);
         assert_eq!(bindings[0].layer_id, "l1");
         assert_eq!(bindings[1].layer_id, "l2");
-        assert!(Arc::ptr_eq(&bindings[0].frame_queue, &bindings[1].frame_queue));
+        assert!(Arc::ptr_eq(
+            bindings[0].frame_queue.as_ref().expect("video queue"),
+            bindings[1].frame_queue.as_ref().expect("video queue"),
+        ));
         assert!(st.layers[0].shared_source);
         assert!(st.layers[1].shared_source);
 
@@ -496,5 +734,121 @@ mod tests {
         assert!(st.fallback_reason.is_some());
         assert!(!bindings[0].playing);
         assert_eq!(pool.shutdown_all(), 1);
+    }
+
+    #[test]
+    fn mixes_static_image_and_video_layers_in_z_order_with_zero_extra_decoders() {
+        use image::{ImageBuffer, ImageFormat, Rgba};
+        use std::io::Cursor;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vjexa_layer_pool_img_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("logo.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_raw(2, 2, vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 255, 255, 255, 255])
+                .unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        img.write_to(&mut cursor, ImageFormat::Png).unwrap();
+        std::fs::write(&img_path, cursor.into_inner()).unwrap();
+
+        let mut pool = SourceDecoderPool::for_gpu(GpuClass::IntegratedIntel);
+        let mut img_layer = make_layer("img1", &img_path.to_string_lossy(), "image", 5);
+        img_layer.blend_mode = "screen".to_string();
+        img_layer.playing = false;
+        let vid_layer = make_layer("vid1", "/nonexistent/bg.mp4", "video", 1);
+
+        let snap = make_snapshot(vec![img_layer, vid_layer], false);
+        let (bindings, st) = pool.sync_snapshot(&snap, 2, 1024 * 1024, None, false);
+
+        assert!(!st.requires_webview2_overlay);
+        assert!(st.fallback_reason.is_none());
+        assert_eq!(st.active_decoders, 1);
+        assert_eq!(st.active_video_layers, 1);
+        assert_eq!(st.active_image_layers, 1);
+        assert_eq!(st.cached_images, 1);
+        assert_eq!(st.cached_image_bytes, 16);
+        assert_eq!(bindings[0].layer_id, "vid1");
+        assert_eq!(bindings[0].source_kind, NativeLayerSourceKind::Video);
+        assert!(bindings[0].frame_queue.is_some());
+        assert!(bindings[0].static_frame.is_none());
+        assert_eq!(bindings[1].layer_id, "img1");
+        assert_eq!(bindings[1].source_kind, NativeLayerSourceKind::Image);
+        assert_eq!(bindings[1].params.blend_mode, 1); // screen
+        assert!(bindings[1].frame_queue.is_none());
+        assert!(bindings[1].static_frame.is_some());
+        assert!(bindings[1].static_frame_generation >= 1);
+
+        // Removing the image layer evicts it from the cache immediately.
+        let vid_only = make_snapshot(vec![make_layer("vid1", "/nonexistent/bg.mp4", "video", 1)], false);
+        let (_, st2) = pool.sync_snapshot(&vid_only, 2, 1024 * 1024, None, false);
+        assert_eq!(st2.active_image_layers, 0);
+        assert_eq!(st2.cached_images, 0);
+        assert_eq!(st2.cached_image_bytes, 0);
+
+        // Re-adding and shutting down clears image cache too.
+        let mut img_again = make_layer("img2", &img_path.to_string_lossy(), "image", 2);
+        img_again.playing = false;
+        let _ = pool.sync_snapshot(&make_snapshot(vec![img_again], false), 2, 1024 * 1024, None, false);
+        let _ = pool.shutdown_all();
+        assert_eq!(pool.image_cache.len(), 0);
+        assert_eq!(pool.image_cache.total_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_animated_gif_and_failed_static_images_for_webview2_fallback() {
+        let mut pool = SourceDecoderPool::new(4);
+        let mut gif = make_layer("gif1", "/nonexistent/anim.gif", "image", 1);
+        gif.playing = false;
+        let (_, st_gif) = pool.sync_snapshot(&make_snapshot(vec![gif], false), 2, 1024 * 1024, None, false);
+        assert!(st_gif.requires_webview2_overlay);
+        assert_eq!(st_gif.active_image_layers, 0);
+        assert!(st_gif.fallback_reason.is_some());
+
+        let mut missing_png = make_layer("img_missing", "/nonexistent/missing.png", "image", 1);
+        missing_png.playing = false;
+        let (_, st_missing) =
+            pool.sync_snapshot(&make_snapshot(vec![missing_png], false), 2, 1024 * 1024, None, false);
+        assert!(st_missing.requires_webview2_overlay);
+        assert_eq!(st_missing.active_image_layers, 0);
+        assert!(st_missing.fallback_reason.is_some());
+    }
+
+    #[test]
+    fn tracks_audio_layers_based_on_visualizer_shader_readiness_and_keeps_camera_text_fallback() {
+        let mut pool = SourceDecoderPool::new(4);
+        let audio = make_layer("aud1", "", "audio", 2);
+        let snap = make_snapshot(vec![audio], false);
+
+        // Shader unavailable -> honest WebView2 fallback.
+        let (_, st_off) = pool.sync_snapshot_with_visualizer(&snap, 2, 1024, None, false, false);
+        assert!(st_off.requires_webview2_overlay);
+        assert_eq!(st_off.active_audio_layers, 0);
+        assert!(st_off.fallback_reason.is_some());
+
+        // Shader ready -> native visualizer pass handles audio without forcing WebView2.
+        let (_, st_on) = pool.sync_snapshot_with_visualizer(&snap, 2, 1024, None, false, true);
+        assert!(!st_on.requires_webview2_overlay);
+        assert_eq!(st_on.active_audio_layers, 1);
+        assert!(st_on.fallback_reason.is_none());
+
+        // Text and camera still force WebView2 overlay even when visualizer shader is ready.
+        let text = make_layer("txt1", "text://1", "text", 3);
+        let (_, st_txt) = pool.sync_snapshot_with_visualizer(
+            &make_snapshot(vec![make_layer("aud2", "", "audio", 2), text], false),
+            2,
+            1024,
+            None,
+            false,
+            true,
+        );
+        assert!(st_txt.requires_webview2_overlay);
+        assert_eq!(st_txt.active_audio_layers, 1);
+        assert!(st_txt.fallback_reason.is_some());
     }
 }

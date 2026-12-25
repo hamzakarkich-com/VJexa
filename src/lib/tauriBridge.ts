@@ -178,6 +178,8 @@ interface RawNativeRendererStatus {
   dropped_late_frames: number;
   device_lost_recoveries: number;
   last_frame_format: string | null;
+  visualizer_shader_ready?: boolean;
+  visualizer_error?: string | null;
   last_error: string | null;
 }
 
@@ -200,6 +202,8 @@ function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDi
     droppedLateFrames: raw.dropped_late_frames ?? 0,
     deviceLostRecoveries: raw.device_lost_recoveries ?? 0,
     lastFrameFormat: raw.last_frame_format ?? null,
+    visualizerShaderReady: Boolean(raw.visualizer_shader_ready),
+    visualizerError: raw.visualizer_error ?? null,
     lastError: raw.last_error ?? null,
   };
 }
@@ -399,6 +403,14 @@ export async function nativeRendererSetEffects(params: {
   invert: boolean;
   mirrorX: boolean;
   blendMode: string;
+  hueShiftRad?: number;
+  vignette?: number;
+  rgbSplit?: number;
+  offsetX?: number;
+  offsetY?: number;
+  scaleX?: number;
+  scaleY?: number;
+  rotationRad?: number;
 }): Promise<void> {
   const internals = getTauriInternals();
   if (!internals) return;
@@ -411,7 +423,27 @@ export async function nativeRendererSetEffects(params: {
       invert: params.invert,
       mirrorX: params.mirrorX,
       blendMode: params.blendMode,
+      hueShiftRad: params.hueShiftRad ?? 0,
+      vignette: params.vignette ?? 0,
+      rgbSplit: params.rgbSplit ?? 0,
+      offsetX: params.offsetX ?? 0,
+      offsetY: params.offsetY ?? 0,
+      scaleX: params.scaleX ?? 1,
+      scaleY: params.scaleY ?? 1,
+      rotationRad: params.rotationRad ?? 0,
     });
+  } catch {
+    // non-fatal sync error
+  }
+}
+
+export async function nativeRendererSetOutputMapping(
+  mapping: import('./outputMapping').OutputMappingConfig
+): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('native_renderer_set_output_mapping', { mapping });
   } catch {
     // non-fatal sync error
   }
@@ -443,6 +475,46 @@ export async function nativeRendererSyncClock(
     });
   } catch {
     // non-fatal clock sync error
+  }
+}
+
+export interface NativeVisualizerConfigPayload {
+  mode: 'waveform' | 'bars' | 'circle' | 'mirror-bars';
+  primary_color: string;
+  secondary_color: string;
+  sensitivity: number;
+  smoothing: number;
+  thickness: number;
+  glow: boolean;
+  offset_x: number;
+  offset_y: number;
+  scale: number;
+}
+
+export interface NativeVisualizerLayerPayload {
+  layer_id: string;
+  z_index: number;
+  opacity: number;
+  blend_mode: string;
+  config: NativeVisualizerConfigPayload;
+  frame: {
+    bins: number[];
+    wave: number[];
+    bass: number;
+    mid: number;
+    high: number;
+  };
+}
+
+export async function nativeRendererSyncVisualizers(
+  layers: NativeVisualizerLayerPayload[]
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    return await internals.invoke<boolean>('native_renderer_sync_visualizers', { layers });
+  } catch {
+    return false;
   }
 }
 
@@ -511,6 +583,19 @@ export interface NativeMultiLayerState {
   volume: number;
   mute: boolean;
   loop_enabled: boolean;
+  offset_x?: number;
+  offset_y?: number;
+  scale_x?: number;
+  scale_y?: number;
+  rotation_deg?: number;
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  hue_shift_deg?: number;
+  vignette?: number;
+  rgb_split?: number;
+  invert?: boolean;
+  mirror_x?: boolean;
 }
 
 export interface NativeMultiLayerSnapshot {
@@ -539,6 +624,10 @@ export interface MultiLayerPoolStatus {
   max_decoders: number;
   active_decoders: number;
   active_video_layers: number;
+  active_image_layers?: number;
+  active_audio_layers?: number;
+  cached_images?: number;
+  cached_image_bytes?: number;
   deduplicated_layers: number;
   skipped_over_budget: number;
   evicted_decoders: number;

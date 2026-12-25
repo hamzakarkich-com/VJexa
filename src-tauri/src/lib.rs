@@ -222,7 +222,7 @@ fn classify_extension(path: &Path) -> Option<(&'static str, String)> {
     }
 }
 
-fn strip_windows_verbatim_str(raw: &str) -> String {
+pub(crate) fn strip_windows_verbatim_str(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("\\\\?\\UNC\\") {
         format!("\\\\{}", rest)
     } else if let Some(rest) = raw.strip_prefix("\\\\?\\") {
@@ -1363,6 +1363,14 @@ fn native_engine_stop_layers(state: tauri::State<'_, NativeEngineManager>) -> Re
 }
 
 #[tauri::command]
+fn native_renderer_sync_visualizers(
+    state: tauri::State<'_, NativeEngineManager>,
+    layers: Vec<native_engine::d3d11_backend::NativeVisualizerLayerState>,
+) -> Result<bool, String> {
+    state.sync_native_visualizers(layers)
+}
+
+#[tauri::command]
 fn native_renderer_open_output(
     app: AppHandle,
     state: tauri::State<'_, NativeEngineManager>,
@@ -1424,6 +1432,7 @@ fn native_renderer_set_fit(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn native_renderer_set_effects(
     state: tauri::State<'_, NativeEngineManager>,
     opacity: f32,
@@ -1433,6 +1442,14 @@ fn native_renderer_set_effects(
     invert: bool,
     mirror_x: bool,
     blend_mode: String,
+    hue_shift_rad: Option<f32>,
+    vignette: Option<f32>,
+    rgb_split: Option<f32>,
+    offset_x: Option<f32>,
+    offset_y: Option<f32>,
+    scale_x: Option<f32>,
+    scale_y: Option<f32>,
+    rotation_rad: Option<f32>,
 ) -> Result<(), String> {
     state.set_native_effects(
         opacity,
@@ -1442,7 +1459,23 @@ fn native_renderer_set_effects(
         invert,
         mirror_x,
         &blend_mode,
+        hue_shift_rad,
+        vignette,
+        rgb_split,
+        offset_x,
+        offset_y,
+        scale_x,
+        scale_y,
+        rotation_rad,
     )
+}
+
+#[tauri::command]
+fn native_renderer_set_output_mapping(
+    state: tauri::State<'_, NativeEngineManager>,
+    mapping: native_engine::output_mapping::OutputMappingConfig,
+) -> Result<(), String> {
+    state.set_native_output_mapping(mapping)
 }
 
 #[tauri::command]
@@ -1523,12 +1556,14 @@ pub fn run() {
             native_engine_sync_layers,
             native_engine_multi_layer_status,
             native_engine_stop_layers,
+            native_renderer_sync_visualizers,
             native_renderer_open_output,
             native_renderer_close_output,
             native_renderer_status,
             native_renderer_set_blackout,
             native_renderer_set_fit,
             native_renderer_set_effects,
+            native_renderer_set_output_mapping,
             native_renderer_sync_clock,
         ])
         .run(tauri::generate_context!())

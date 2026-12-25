@@ -1,4 +1,6 @@
 import type {
+  AudioModConfig,
+  AudioModSource,
   AutosaveRecord,
   BlendMode,
   Clip,
@@ -20,7 +22,9 @@ import type {
   VisualizerConfig,
   VisualizerMode,
   VisualizerSource,
+  VisualizerSyncFrame,
 } from '../types';
+import { DEFAULT_OUTPUT_MAPPING, normalizeOutputMapping } from './outputMapping';
 import { VJEXA_THEME } from './theme';
 
 export const APP_VERSION = '0.2.2';
@@ -95,6 +99,24 @@ export const DEFAULT_LAYER_EFFECTS: LayerEffects = {
   blur: 0,
   invert: false,
   mirror: false,
+  offsetX: 0,
+  offsetY: 0,
+  scaleX: 1,
+  scaleY: 1,
+  rotationDeg: 0,
+  hueShiftDeg: 0,
+  vignette: 0,
+  rgbSplit: 0,
+};
+
+export const DEFAULT_AUDIO_MOD: AudioModConfig = {
+  enabled: false,
+  source: 'bass',
+  opacityAmount: 0,
+  scaleAmount: 0,
+  rotationDegAmount: 0,
+  hueShiftDegAmount: 0,
+  rgbSplitAmount: 0,
 };
 
 export const DEFAULT_TEXT_CONFIG: TextLayerConfig = {
@@ -191,6 +213,7 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   audioInputDeviceId: 'default',
   audioInputSensitivity: 1.0,
   askAudioDeviceOnStart: true,
+  outputMapping: { ...DEFAULT_OUTPUT_MAPPING },
 };
 
 const PREFS_KEY = 'vjexa_preferences_v2';
@@ -255,6 +278,134 @@ export function normalizeLayerEffects(input?: Partial<LayerEffects> | null): Lay
     blur: Math.round(clamp(safeFiniteNumber(e.blur, 0), 0, 20) * 10) / 10,
     invert: Boolean(e.invert),
     mirror: Boolean(e.mirror),
+    offsetX: Math.round(clamp(safeFiniteNumber(e.offsetX, 0), -100, 100) * 10) / 10,
+    offsetY: Math.round(clamp(safeFiniteNumber(e.offsetY, 0), -100, 100) * 10) / 10,
+    scaleX: Math.round(clamp(safeFiniteNumber(e.scaleX, 1), 0.1, 4) * 100) / 100,
+    scaleY: Math.round(clamp(safeFiniteNumber(e.scaleY, 1), 0.1, 4) * 100) / 100,
+    rotationDeg: Math.round(clamp(safeFiniteNumber(e.rotationDeg, 0), -360, 360) * 10) / 10,
+    hueShiftDeg: Math.round(clamp(safeFiniteNumber(e.hueShiftDeg, 0), -180, 180)),
+    vignette: Math.round(clamp(safeFiniteNumber(e.vignette, 0), 0, 100)),
+    rgbSplit: Math.round(clamp(safeFiniteNumber(e.rgbSplit, 0), 0, 100)),
+  };
+}
+
+export function normalizeAudioMod(input?: Partial<AudioModConfig> | null): AudioModConfig {
+  const m = input && typeof input === 'object' ? input : {};
+  const rawSource = m.source;
+  const source: AudioModSource =
+    rawSource === 'mid' || rawSource === 'high' || rawSource === 'energy' || rawSource === 'beat'
+      ? rawSource
+      : 'bass';
+  return {
+    enabled: Boolean(m.enabled),
+    source,
+    opacityAmount: Math.round(clamp(safeFiniteNumber(m.opacityAmount, 0), 0, 1) * 100) / 100,
+    scaleAmount: Math.round(clamp(safeFiniteNumber(m.scaleAmount, 0), 0, 1) * 100) / 100,
+    rotationDegAmount: Math.round(clamp(safeFiniteNumber(m.rotationDegAmount, 0), -90, 90)),
+    hueShiftDegAmount: Math.round(clamp(safeFiniteNumber(m.hueShiftDegAmount, 0), -180, 180)),
+    rgbSplitAmount: Math.round(clamp(safeFiniteNumber(m.rgbSplitAmount, 0), 0, 1) * 100) / 100,
+  };
+}
+
+export function hasActiveAudioMod(mod?: Partial<AudioModConfig> | null): boolean {
+  if (!mod || !mod.enabled) return false;
+  const m = normalizeAudioMod(mod);
+  return (
+    m.opacityAmount !== 0 ||
+    m.scaleAmount !== 0 ||
+    m.rotationDegAmount !== 0 ||
+    m.hueShiftDegAmount !== 0 ||
+    m.rgbSplitAmount !== 0
+  );
+}
+
+export interface ModulatedLayerParams {
+  opacity: number;
+  scaleX: number;
+  scaleY: number;
+  rotationDeg: number;
+  hueShiftDeg: number;
+  rgbSplit: number;
+}
+
+export type AudioModSignalFrame = Partial<VisualizerSyncFrame> & {
+  energy?: number;
+  beat?: number;
+};
+
+function clamp01Finite(v: unknown): number {
+  const n = typeof v === 'number' ? v : 0;
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+/**
+ * Computes audio-reactive modulated layer parameters from base values, an
+ * `AudioModConfig`, and a live `VisualizerSyncFrame`. Exact no-op when disabled,
+ * when `frame` is missing, or when the selected band signal is `0`.
+ */
+export function computeAudioModulatedParams(
+  base: ModulatedLayerParams,
+  mod?: Partial<AudioModConfig> | null,
+  frame?: AudioModSignalFrame | null
+): ModulatedLayerParams {
+  const safeBase: ModulatedLayerParams = {
+    opacity: clamp(safeFiniteNumber(base.opacity, 100), 0, 100),
+    scaleX: clamp(safeFiniteNumber(base.scaleX, 1), 0.1, 4),
+    scaleY: clamp(safeFiniteNumber(base.scaleY, 1), 0.1, 4),
+    rotationDeg: clamp(safeFiniteNumber(base.rotationDeg, 0), -360, 360),
+    hueShiftDeg: clamp(safeFiniteNumber(base.hueShiftDeg, 0), -180, 180),
+    rgbSplit: clamp(safeFiniteNumber(base.rgbSplit, 0), 0, 100),
+  };
+  if (!mod || !mod.enabled || !frame) {
+    return safeBase;
+  }
+  const m = normalizeAudioMod(mod);
+  if (!hasActiveAudioMod(m)) {
+    return safeBase;
+  }
+
+  let signal = 0;
+  const bass = clamp01Finite(frame.bass);
+  const mid = clamp01Finite(frame.mid);
+  const high = clamp01Finite(frame.high);
+  switch (m.source) {
+    case 'mid':
+      signal = mid;
+      break;
+    case 'high':
+      signal = high;
+      break;
+    case 'energy':
+      signal =
+        frame.energy !== undefined
+          ? clamp01Finite(frame.energy)
+          : clamp01Finite(bass * 0.5 + mid * 0.35 + high * 0.15);
+      break;
+    case 'beat':
+      signal =
+        frame.beat !== undefined
+          ? clamp01Finite(frame.beat)
+          : bass > 0.65
+            ? clamp01Finite((bass - 0.65) / 0.35)
+            : 0;
+      break;
+    default:
+      signal = bass;
+      break;
+  }
+
+  if (signal <= 0.0001) {
+    return safeBase;
+  }
+
+  return {
+    opacity: clamp(safeBase.opacity * (1 - m.opacityAmount * (1 - signal)), 0, 100),
+    scaleX: clamp(safeBase.scaleX * (1 + m.scaleAmount * signal * 0.5), 0.1, 4),
+    scaleY: clamp(safeBase.scaleY * (1 + m.scaleAmount * signal * 0.5), 0.1, 4),
+    rotationDeg: clamp(safeBase.rotationDeg + m.rotationDegAmount * signal, -360, 360),
+    hueShiftDeg: clamp(safeBase.hueShiftDeg + m.hueShiftDegAmount * signal, -180, 180),
+    rgbSplit: clamp(safeBase.rgbSplit + m.rgbSplitAmount * signal * 100, 0, 100),
   };
 }
 
@@ -346,7 +497,19 @@ export function normalizeTextConfig(input?: Partial<TextLayerConfig> | null): Te
   };
 }
 
-export function hasActiveEffects(effects?: Partial<LayerEffects> | null): boolean {
+export function hasActiveTransform(effects?: Partial<LayerEffects> | null): boolean {
+  if (!effects) return false;
+  const e = normalizeLayerEffects(effects);
+  return (
+    (e.offsetX ?? 0) !== 0 ||
+    (e.offsetY ?? 0) !== 0 ||
+    (e.scaleX ?? 1) !== 1 ||
+    (e.scaleY ?? 1) !== 1 ||
+    (e.rotationDeg ?? 0) !== 0
+  );
+}
+
+export function hasActiveColorEffects(effects?: Partial<LayerEffects> | null): boolean {
   if (!effects) return false;
   const e = normalizeLayerEffects(effects);
   return (
@@ -354,10 +517,18 @@ export function hasActiveEffects(effects?: Partial<LayerEffects> | null): boolea
     e.contrast !== 100 ||
     e.saturation !== 100 ||
     e.hue !== 0 ||
+    (e.hueShiftDeg ?? 0) !== 0 ||
     e.blur !== 0 ||
+    (e.vignette ?? 0) !== 0 ||
+    (e.rgbSplit ?? 0) !== 0 ||
     e.invert ||
     e.mirror
   );
+}
+
+export function hasActiveEffects(effects?: Partial<LayerEffects> | null): boolean {
+  if (!effects) return false;
+  return hasActiveColorEffects(effects) || hasActiveTransform(effects);
 }
 
 /**
@@ -375,7 +546,8 @@ export function buildCanvasFilter(
   if (e.brightness + boost !== 100) parts.push(`brightness(${e.brightness + boost}%)`);
   if (e.contrast !== 100) parts.push(`contrast(${e.contrast}%)`);
   if (e.saturation !== 100) parts.push(`saturate(${e.saturation}%)`);
-  if (e.hue !== 0) parts.push(`hue-rotate(${e.hue}deg)`);
+  const totalHue = e.hue + (e.hueShiftDeg ?? 0);
+  if (totalHue !== 0) parts.push(`hue-rotate(${totalHue}deg)`);
   const blurPx =
     typeof maxBlurPx === 'number' && Number.isFinite(maxBlurPx) && maxBlurPx >= 0
       ? Math.min(e.blur, maxBlurPx)
@@ -891,6 +1063,7 @@ export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): 
       Math.round(clamp(safeFiniteNumber(s.audioInputSensitivity, 1.0), 0.2, 3.0) * 100) / 100,
     askAudioDeviceOnStart:
       typeof s.askAudioDeviceOnStart === 'boolean' ? s.askAudioDeviceOnStart : true,
+    outputMapping: normalizeOutputMapping(s.outputMapping),
   };
 }
 
@@ -1062,6 +1235,7 @@ export function serializeProject(
         inPointSec: c.inPointSec,
         outPointSec: c.outPointSec,
         effects: c.effects ? normalizeLayerEffects(c.effects) : undefined,
+        audioMod: c.audioMod ? normalizeAudioMod(c.audioMod) : undefined,
         colorTag: c.colorTag && c.colorTag !== 'none' ? c.colorTag : undefined,
         textConfig: c.textConfig ? normalizeTextConfig(c.textConfig) : undefined,
         visualizerConfig: c.visualizerConfig
@@ -1085,6 +1259,7 @@ export function serializeProject(
       mute: l.mute,
       speed: normalizeSpeed(l.speed),
       effects: l.effects ? normalizeLayerEffects(l.effects) : undefined,
+      audioMod: l.audioMod ? normalizeAudioMod(l.audioMod) : undefined,
       textConfig: l.textConfig ? normalizeTextConfig(l.textConfig) : undefined,
       visualizerConfig: l.visualizerConfig
         ? normalizeVisualizerConfig(l.visualizerConfig)
@@ -1121,6 +1296,7 @@ export function snapshotProjectState(
         inPointSec: c.inPointSec,
         outPointSec: c.outPointSec,
         effects: c.effects ? normalizeLayerEffects(c.effects) : undefined,
+        audioMod: c.audioMod ? normalizeAudioMod(c.audioMod) : undefined,
         colorTag: c.colorTag && c.colorTag !== 'none' ? normalizeColorTag(c.colorTag) : 'none',
         textConfig: c.textConfig ? normalizeTextConfig(c.textConfig) : undefined,
         visualizerConfig: c.visualizerConfig
@@ -1246,6 +1422,10 @@ export function parseProjectJson(text: string): ProjectData {
           effects:
             c.effects && typeof c.effects === 'object'
               ? normalizeLayerEffects(c.effects as Partial<LayerEffects>)
+              : undefined,
+          audioMod:
+            c.audioMod && typeof c.audioMod === 'object'
+              ? normalizeAudioMod(c.audioMod as Partial<AudioModConfig>)
               : undefined,
           colorTag: normalizeColorTag(c.colorTag),
           textConfig:
@@ -1381,6 +1561,10 @@ export function parseProjectJson(text: string): ProjectData {
               effects:
                 l.effects && typeof l.effects === 'object'
                   ? normalizeLayerEffects(l.effects)
+                  : undefined,
+              audioMod:
+                l.audioMod && typeof l.audioMod === 'object'
+                  ? normalizeAudioMod(l.audioMod)
                   : undefined,
               textConfig:
                 l.textConfig && typeof l.textConfig === 'object'

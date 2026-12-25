@@ -18,10 +18,77 @@ pub struct NativeLayerState {
     pub volume: f32,
     pub mute: bool,
     pub loop_enabled: bool,
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default)]
+    pub offset_y: f32,
+    #[serde(default = "default_unit_scale")]
+    pub scale_x: f32,
+    #[serde(default = "default_unit_scale")]
+    pub scale_y: f32,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default = "default_hundred")]
+    pub brightness: f32,
+    #[serde(default = "default_hundred")]
+    pub contrast: f32,
+    #[serde(default = "default_hundred")]
+    pub saturation: f32,
+    #[serde(default)]
+    pub hue_shift_deg: f32,
+    #[serde(default)]
+    pub vignette: f32,
+    #[serde(default)]
+    pub rgb_split: f32,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub mirror_x: bool,
+}
+
+impl Default for NativeLayerState {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            media_type: "video".to_string(),
+            path: String::new(),
+            z_index: 0,
+            enabled: true,
+            playing: false,
+            opacity: 100.0,
+            fade_factor: 1.0,
+            blend_mode: "normal".to_string(),
+            volume: 100.0,
+            mute: false,
+            loop_enabled: false,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+            brightness: 100.0,
+            contrast: 100.0,
+            saturation: 100.0,
+            hue_shift_deg: 0.0,
+            vignette: 0.0,
+            rgb_split: 0.0,
+            invert: false,
+            mirror_x: false,
+        }
+    }
 }
 
 fn default_fade_factor() -> f32 {
     1.0
+}
+
+fn default_unit_scale() -> f32 {
+    1.0
+}
+
+fn default_hundred() -> f32 {
+    100.0
 }
 
 fn default_blend_mode() -> String {
@@ -87,6 +154,17 @@ impl EngineSnapshot {
             layer.opacity = clamp_finite(layer.opacity, 0.0, 100.0, 100.0);
             layer.volume = clamp_finite(layer.volume, 0.0, 100.0, 100.0);
             layer.fade_factor = clamp_finite(layer.fade_factor, 0.0, 1.0, 1.0);
+            layer.offset_x = clamp_finite(layer.offset_x, -100.0, 100.0, 0.0);
+            layer.offset_y = clamp_finite(layer.offset_y, -100.0, 100.0, 0.0);
+            layer.scale_x = clamp_finite(layer.scale_x, 0.1, 4.0, 1.0);
+            layer.scale_y = clamp_finite(layer.scale_y, 0.1, 4.0, 1.0);
+            layer.rotation_deg = clamp_finite(layer.rotation_deg, -360.0, 360.0, 0.0);
+            layer.brightness = clamp_finite(layer.brightness, 0.0, 200.0, 100.0);
+            layer.contrast = clamp_finite(layer.contrast, 0.0, 200.0, 100.0);
+            layer.saturation = clamp_finite(layer.saturation, 0.0, 200.0, 100.0);
+            layer.hue_shift_deg = clamp_finite(layer.hue_shift_deg, -360.0, 360.0, 0.0);
+            layer.vignette = clamp_finite(layer.vignette, 0.0, 100.0, 0.0);
+            layer.rgb_split = clamp_finite(layer.rgb_split, 0.0, 100.0, 0.0);
             if !matches!(
                 layer.blend_mode.as_str(),
                 "normal" | "screen" | "add" | "multiply"
@@ -139,6 +217,19 @@ mod tests {
                 volume: 220.0,
                 mute: false,
                 loop_enabled: true,
+                offset_x: 250.0,
+                offset_y: -150.0,
+                scale_x: 10.0,
+                scale_y: 0.01,
+                rotation_deg: 720.0,
+                brightness: 500.0,
+                contrast: -10.0,
+                saturation: 300.0,
+                hue_shift_deg: 900.0,
+                vignette: 120.0,
+                rgb_split: -5.0,
+                invert: false,
+                mirror_x: false,
             }],
             blackout: false,
             master_opacity: -20.0,
@@ -159,6 +250,17 @@ mod tests {
         assert_eq!(snap.layers[0].volume, 100.0);
         assert_eq!(snap.layers[0].fade_factor, 0.0);
         assert_eq!(snap.layers[0].blend_mode, "normal");
+        assert_eq!(snap.layers[0].offset_x, 100.0);
+        assert_eq!(snap.layers[0].offset_y, -100.0);
+        assert_eq!(snap.layers[0].scale_x, 4.0);
+        assert_eq!(snap.layers[0].scale_y, 0.1);
+        assert_eq!(snap.layers[0].rotation_deg, 360.0);
+        assert_eq!(snap.layers[0].brightness, 200.0);
+        assert_eq!(snap.layers[0].contrast, 0.0);
+        assert_eq!(snap.layers[0].saturation, 200.0);
+        assert_eq!(snap.layers[0].hue_shift_deg, 360.0);
+        assert_eq!(snap.layers[0].vignette, 100.0);
+        assert_eq!(snap.layers[0].rgb_split, 0.0);
     }
 
     #[test]
@@ -178,6 +280,18 @@ mod tests {
                 volume: f32::NEG_INFINITY,
                 mute: false,
                 loop_enabled: false,
+                offset_x: f32::NAN,
+                offset_y: f32::INFINITY,
+                scale_x: f32::NAN,
+                scale_y: f32::NEG_INFINITY,
+                rotation_deg: f32::NAN,
+                brightness: f32::NAN,
+                contrast: f32::INFINITY,
+                saturation: f32::NEG_INFINITY,
+                hue_shift_deg: f32::NAN,
+                vignette: f32::INFINITY,
+                rgb_split: f32::NAN,
+                ..NativeLayerState::default()
             }],
             blackout: false,
             master_opacity: f32::NAN,
@@ -194,5 +308,49 @@ mod tests {
         assert_eq!(snap.layers[0].opacity, 100.0);
         assert_eq!(snap.layers[0].volume, 100.0);
         assert_eq!(snap.layers[0].fade_factor, 1.0);
+        assert_eq!(snap.layers[0].offset_x, 0.0);
+        assert_eq!(snap.layers[0].offset_y, 0.0);
+        assert_eq!(snap.layers[0].scale_x, 1.0);
+        assert_eq!(snap.layers[0].scale_y, 1.0);
+        assert_eq!(snap.layers[0].rotation_deg, 0.0);
+        assert_eq!(snap.layers[0].brightness, 100.0);
+        assert_eq!(snap.layers[0].contrast, 100.0);
+        assert_eq!(snap.layers[0].saturation, 100.0);
+        assert_eq!(snap.layers[0].hue_shift_deg, 0.0);
+        assert_eq!(snap.layers[0].vignette, 0.0);
+        assert_eq!(snap.layers[0].rgb_split, 0.0);
+    }
+
+    #[test]
+    fn deserializes_legacy_layer_state_with_noop_defaults() {
+        let legacy_json = r#"{
+            "id": "legacy-1",
+            "name": "Legacy",
+            "media_type": "video",
+            "path": "C:\\media\\clip.mp4",
+            "z_index": 0,
+            "enabled": true,
+            "playing": true,
+            "opacity": 80.0,
+            "volume": 100.0,
+            "mute": false,
+            "loop_enabled": true
+        }"#;
+        let layer: NativeLayerState = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert_eq!(layer.fade_factor, 1.0);
+        assert_eq!(layer.blend_mode, "normal");
+        assert_eq!(layer.offset_x, 0.0);
+        assert_eq!(layer.offset_y, 0.0);
+        assert_eq!(layer.scale_x, 1.0);
+        assert_eq!(layer.scale_y, 1.0);
+        assert_eq!(layer.rotation_deg, 0.0);
+        assert_eq!(layer.brightness, 100.0);
+        assert_eq!(layer.contrast, 100.0);
+        assert_eq!(layer.saturation, 100.0);
+        assert_eq!(layer.hue_shift_deg, 0.0);
+        assert_eq!(layer.vignette, 0.0);
+        assert_eq!(layer.rgb_split, 0.0);
+        assert!(!layer.invert);
+        assert!(!layer.mirror_x);
     }
 }

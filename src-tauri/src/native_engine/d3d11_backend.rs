@@ -7,9 +7,9 @@
 //! into reusable dynamic GPU textures respecting `RowPitch`, and presents frames
 //! with VSync and bounded `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` recovery.
 
-use super::queue::{
-    poll_next_frame_paced, DecodedFrameQueue, PixelFormat, PresentationClock,
-};
+use super::output_mapping::OutputMappingConfig;
+use super::queue::{DecodedFrameQueue, PixelFormat};
+use super::visualizer_native::{VisualizerConfig, VisualizerSyncFrame};
 use super::GpuClass;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, SyncSender};
@@ -135,7 +135,8 @@ pub fn should_hide_cursor_for_hit_test(hit_test_lparam: isize) -> bool {
     (hit_test_lparam & 0xFFFF) as u32 == HTCLIENT_CODE
 }
 
-/// Pixel shader converting 3-plane YUV420p (BT.709 limited range) on the GPU.
+/// Pixel shader converting 3-plane YUV420p (BT.709 limited range) on the GPU with
+/// premultiplied-alpha Resolume-style effects (defaults are exact no-ops).
 pub const YUV420P_EFFECTS_PS_HLSL: &str = r#"
 Texture2D<float> tex_y : register(t0);
 Texture2D<float> tex_u : register(t1);
@@ -148,31 +149,56 @@ cbuffer LayerEffects : register(b0) {
     float contrast;
     float saturation;
     float invert_flag;
-    float3 _pad;
+    float hue_shift_rad;
+    float vignette;
+    float rgb_split;
 };
 
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+float3 sample_yuv_rgb(float2 uv) {
     float y = (tex_y.Sample(samp, uv) - (16.0 / 255.0)) * (255.0 / 219.0);
     float u = (tex_u.Sample(samp, uv) - (128.0 / 255.0)) * (255.0 / 224.0);
     float v = (tex_v.Sample(samp, uv) - (128.0 / 255.0)) * (255.0 / 224.0);
-
-    float3 rgb = float3(
+    return saturate(float3(
         y + 1.5748 * v,
         y - 0.1873 * u - 0.4681 * v,
         y + 1.8556 * u
-    );
-    rgb = saturate(rgb);
+    ));
+}
+
+float3 apply_hue_shift(float3 color, float angle) {
+    float cos_a = cos(angle);
+    float sin_a = sin(angle);
+    float3 k = float3(0.57735027, 0.57735027, 0.57735027);
+    return color * cos_a + cross(k, color) * sin_a + k * dot(k, color) * (1.0 - cos_a);
+}
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+    float3 rgb = sample_yuv_rgb(uv);
+    if (rgb_split > 0.0001) {
+        float2 d = float2(rgb_split, 0.0);
+        rgb.r = sample_yuv_rgb(saturate(uv + d)).r;
+        rgb.b = sample_yuv_rgb(saturate(uv - d)).b;
+    }
     rgb *= brightness;
     rgb = (rgb - 0.5) * contrast + 0.5;
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = lerp(float3(luma, luma, luma), rgb, saturation);
+    if (abs(hue_shift_rad) > 0.0001) {
+        rgb = apply_hue_shift(rgb, hue_shift_rad);
+    }
     rgb = lerp(rgb, 1.0 - rgb, invert_flag);
+    if (vignette > 0.0001) {
+        float dist = length((uv - 0.5) * 2.0);
+        float vig = 1.0 - saturate(vignette) * smoothstep(0.4, 1.414, dist);
+        rgb *= vig;
+    }
     float a = saturate(opacity);
     return float4(saturate(rgb) * a, a);
 }
 "#;
 
-/// Pixel shader rendering BGRA8/RGBA8 frames directly on the GPU with basic effects.
+/// Pixel shader rendering BGRA8/RGBA8 frames directly on the GPU with
+/// premultiplied-alpha Resolume-style effects (defaults are exact no-ops).
 pub const BGRA_EFFECTS_PS_HLSL: &str = r#"
 Texture2D<float4> tex_rgba : register(t0);
 SamplerState      samp     : register(s0);
@@ -183,16 +209,39 @@ cbuffer LayerEffects : register(b0) {
     float contrast;
     float saturation;
     float invert_flag;
-    float3 _pad;
+    float hue_shift_rad;
+    float vignette;
+    float rgb_split;
 };
+
+float3 apply_hue_shift(float3 color, float angle) {
+    float cos_a = cos(angle);
+    float sin_a = sin(angle);
+    float3 k = float3(0.57735027, 0.57735027, 0.57735027);
+    return color * cos_a + cross(k, color) * sin_a + k * dot(k, color) * (1.0 - cos_a);
+}
 
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float4 s = tex_rgba.Sample(samp, uv);
-    float3 rgb = s.rgb * brightness;
+    float3 rgb = s.rgb;
+    if (rgb_split > 0.0001) {
+        float2 d = float2(rgb_split, 0.0);
+        rgb.r = tex_rgba.Sample(samp, saturate(uv + d)).r;
+        rgb.b = tex_rgba.Sample(samp, saturate(uv - d)).b;
+    }
+    rgb *= brightness;
     rgb = (rgb - 0.5) * contrast + 0.5;
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = lerp(float3(luma, luma, luma), rgb, saturation);
+    if (abs(hue_shift_rad) > 0.0001) {
+        rgb = apply_hue_shift(rgb, hue_shift_rad);
+    }
     rgb = lerp(rgb, 1.0 - rgb, invert_flag);
+    if (vignette > 0.0001) {
+        float dist = length((uv - 0.5) * 2.0);
+        float vig = 1.0 - saturate(vignette) * smoothstep(0.4, 1.414, dist);
+        rgb *= vig;
+    }
     float a = saturate(s.a * opacity);
     return float4(saturate(rgb) * a, a);
 }
@@ -218,10 +267,31 @@ pub struct NativeRendererStatus {
     pub dropped_late_frames: u64,
     pub device_lost_recoveries: u32,
     pub last_frame_format: Option<PixelFormat>,
+    #[serde(default)]
+    pub visualizer_shader_ready: bool,
+    #[serde(default)]
+    pub visualizer_error: Option<String>,
     pub last_error: Option<String>,
 }
 
-/// Visual parameters applied on GPU via HLSL constant buffers and blend states.
+/// Compact per-layer audio visualizer state streamed to the D3D11 render thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeVisualizerLayerState {
+    pub layer_id: String,
+    pub z_index: i32,
+    pub opacity: f32,
+    pub blend_mode: String,
+    pub config: VisualizerConfig,
+    pub frame: VisualizerSyncFrame,
+}
+
+/// Initial capacity (in 48-byte `VisualizerQuadInstance` elements) for the dynamic GPU buffer.
+pub const VISUALIZER_INITIAL_CAPACITY: usize = 256;
+
+/// Hard upper bound on instanced visualizer quads per draw call (4096 * 48 = 192 KiB).
+pub const VISUALIZER_MAX_INSTANCES: usize = 4096;
+
+/// Visual and 2D transform parameters applied on GPU via HLSL constant buffers and blend states.
 #[derive(Debug, Clone, Copy)]
 pub struct LayerRenderParams {
     pub opacity: f32,
@@ -233,6 +303,22 @@ pub struct LayerRenderParams {
     pub cover: bool,
     /// 0 = normal, 1 = screen, 2 = add, 3 = multiply (matches `blend_mode_shader_id`).
     pub blend_mode: u32,
+    /// Normalized screen-space horizontal offset in NDC units (`0.0` = centered).
+    pub offset_x: f32,
+    /// Normalized screen-space vertical offset in NDC units (`0.0` = centered).
+    pub offset_y: f32,
+    /// Horizontal scale multiplier around layer center (`1.0` = unscaled).
+    pub scale_x: f32,
+    /// Vertical scale multiplier around layer center (`1.0` = unscaled).
+    pub scale_y: f32,
+    /// Aspect-preserving counter-clockwise rotation in radians (`0.0` = upright).
+    pub rotation_rad: f32,
+    /// Hue rotation in radians (`0.0` = exact no-op).
+    pub hue_shift_rad: f32,
+    /// Radial edge darkening strength (`0.0` = disabled, `1.0` = strong vignette).
+    pub vignette: f32,
+    /// Horizontal chromatic aberration UV offset (`0.0` = disabled).
+    pub rgb_split: f32,
 }
 
 impl Default for LayerRenderParams {
@@ -246,6 +332,14 @@ impl Default for LayerRenderParams {
             mirror_x: false,
             cover: false,
             blend_mode: 0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_rad: 0.0,
+            hue_shift_rad: 0.0,
+            vignette: 0.0,
+            rgb_split: 0.0,
         }
     }
 }
@@ -267,6 +361,7 @@ pub enum PresenterCommand {
     },
     SetFrameSource(Option<Arc<DecodedFrameQueue>>),
     SetLayerBindings(Vec<crate::native_engine::layer_pool::NativeLayerBinding>),
+    SetVisualizerLayers(Vec<NativeVisualizerLayerState>),
     SetPlaybackState {
         playing: bool,
         speed: f64,
@@ -291,7 +386,16 @@ pub enum PresenterCommand {
         contrast: f32,
         saturation: f32,
         invert: bool,
+        hue_shift_rad: f32,
+        vignette: f32,
+        rgb_split: f32,
+        offset_x: f32,
+        offset_y: f32,
+        scale_x: f32,
+        scale_y: f32,
+        rotation_rad: f32,
     },
+    SetOutputMapping(OutputMappingConfig),
     SetComputeMode(crate::native_engine::ComputeMode),
     CloseOutput,
     Shutdown,
@@ -332,10 +436,19 @@ pub fn viewport_to_ndc_rect(
 mod win_impl {
     use super::*;
     use crate::native_engine::d3d11_renderer::{
-        compute_fit_rect, DeviceLossRecovery, COMPOSITE_LAYER_VS_HLSL, NV12_EFFECTS_PS_HLSL,
+        blend_mode_shader_id, compute_fit_rect, DeviceLossRecovery, LayerEffectsConstants,
+        LayerTransformConstants, COMPOSITE_LAYER_VS_HLSL, NV12_EFFECTS_PS_HLSL,
     };
     use crate::native_engine::layer_pool::NativeLayerBinding;
-    use crate::native_engine::queue::DecodedFrame;
+    use crate::native_engine::output_mapping::{
+        build_mapping_constants, OutputMappingConstants, OUTPUT_MAPPING_PS_HLSL,
+        OUTPUT_MAPPING_VS_HLSL,
+    };
+    use crate::native_engine::queue::{poll_next_frame_paced, DecodedFrame, PresentationClock};
+    use crate::native_engine::visualizer_native::{
+        build_visualizer_draw_batch, VisualizerQuadInstance, VISUALIZER_INSTANCED_PS_HLSL,
+        VISUALIZER_INSTANCED_VS_HLSL,
+    };
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::ptr;
@@ -349,22 +462,23 @@ mod win_impl {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{
         ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_SRV_DIMENSION_TEXTURE2D,
+        D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_SRV_DIMENSION_BUFFEREX,
+        D3D_SRV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
         ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
         ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_DEST_COLOR,
-        D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-        D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
-        D3D11_CPU_ACCESS_WRITE,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC,
+        D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_COLOR,
+        D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFEREX_SRV, D3D11_BUFFER_DESC,
+        D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
         D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-        D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
-        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+        D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
+        D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
+        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -394,24 +508,8 @@ mod win_impl {
 
     const OUTPUT_CLASS_NAME: windows::core::PCWSTR = w!("VJexaNativeD3d11Output");
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct LayerTransformCb {
-        rect_ndc: [f32; 4],
-        mirror_uv: [f32; 2],
-        _pad: [f32; 2],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct LayerEffectsCb {
-        opacity: f32,
-        brightness: f32,
-        contrast: f32,
-        saturation: f32,
-        invert_flag: f32,
-        _pad: [f32; 3],
-    }
+    type LayerTransformCb = LayerTransformConstants;
+    type LayerEffectsCb = LayerEffectsConstants;
 
     #[allow(dead_code)]
     struct DynamicTexture {
@@ -431,6 +529,237 @@ mod win_impl {
         plane2: Option<DynamicTexture>,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VisualizerViewportCb {
+        viewport_size: [f32; 2],
+        _pad: [f32; 2],
+    }
+
+    struct VisualizerGpuPass {
+        vs: ID3D11VertexShader,
+        ps: ID3D11PixelShader,
+        cb_viewport: ID3D11Buffer,
+        instance_buffer: ID3D11Buffer,
+        instance_srv: ID3D11ShaderResourceView,
+        capacity: usize,
+    }
+
+    impl VisualizerGpuPass {
+        fn create_instance_buffer(
+            device: &ID3D11Device,
+            capacity: usize,
+        ) -> Result<(ID3D11Buffer, ID3D11ShaderResourceView), String> {
+            let safe_cap = capacity.clamp(16, VISUALIZER_MAX_INSTANCES);
+            let stride = std::mem::size_of::<VisualizerQuadInstance>();
+            debug_assert_eq!(stride, 48);
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: (safe_cap * stride) as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+                StructureByteStride: stride as u32,
+            };
+            let mut buf_opt: Option<ID3D11Buffer> = None;
+            unsafe { device.CreateBuffer(&desc, None, Some(&mut buf_opt)) }
+                .map_err(|e| format!("Visualizer CreateBuffer failed: {}", e))?;
+            let buffer =
+                buf_opt.ok_or_else(|| "Visualizer instance buffer was None".to_string())?;
+
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D_SRV_DIMENSION_BUFFEREX,
+                Anonymous:
+                    windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        BufferEx: D3D11_BUFFEREX_SRV {
+                            FirstElement: 0,
+                            NumElements: safe_cap as u32,
+                            Flags: 0,
+                        },
+                    },
+            };
+            let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+            unsafe { device.CreateShaderResourceView(&buffer, Some(&srv_desc), Some(&mut srv_opt)) }
+                .map_err(|e| format!("Visualizer CreateShaderResourceView failed: {}", e))?;
+            let srv = srv_opt.ok_or_else(|| "Visualizer SRV was None".to_string())?;
+            Ok((buffer, srv))
+        }
+
+        fn new(device: &ID3D11Device) -> Result<Self, String> {
+            let vs_blob = compile_hlsl(VISUALIZER_INSTANCED_VS_HLSL, s!("vs_5_0"))
+                .map_err(|e| format!("Visualizer VS compile failed: {}", e))?;
+            let ps_blob = compile_hlsl(VISUALIZER_INSTANCED_PS_HLSL, s!("ps_5_0"))
+                .map_err(|e| format!("Visualizer PS compile failed: {}", e))?;
+
+            let mut vs_opt: Option<ID3D11VertexShader> = None;
+            unsafe { device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs_opt)) }
+                .map_err(|e| format!("Visualizer CreateVertexShader failed: {}", e))?;
+            let vs = vs_opt.ok_or_else(|| "Visualizer VertexShader was None".to_string())?;
+
+            let mut ps_opt: Option<ID3D11PixelShader> = None;
+            unsafe { device.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&mut ps_opt)) }
+                .map_err(|e| format!("Visualizer CreatePixelShader failed: {}", e))?;
+            let ps = ps_opt.ok_or_else(|| "Visualizer PixelShader was None".to_string())?;
+
+            let cb_viewport = create_constant_buffer::<VisualizerViewportCb>(device)?;
+            let (instance_buffer, instance_srv) =
+                Self::create_instance_buffer(device, VISUALIZER_INITIAL_CAPACITY)?;
+
+            Ok(Self {
+                vs,
+                ps,
+                cb_viewport,
+                instance_buffer,
+                instance_srv,
+                capacity: VISUALIZER_INITIAL_CAPACITY,
+            })
+        }
+
+        fn upload_instances(
+            &mut self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            instances: &[VisualizerQuadInstance],
+        ) -> Result<u32, String> {
+            let count = instances.len().min(VISUALIZER_MAX_INSTANCES);
+            if count == 0 {
+                return Ok(0);
+            }
+            if count > self.capacity {
+                let target_cap = count
+                    .next_power_of_two()
+                    .clamp(VISUALIZER_INITIAL_CAPACITY, VISUALIZER_MAX_INSTANCES);
+                let (buf, srv) = Self::create_instance_buffer(device, target_cap)?;
+                self.instance_buffer = buf;
+                self.instance_srv = srv;
+                self.capacity = target_cap;
+            }
+            let resource: ID3D11Resource = self
+                .instance_buffer
+                .cast()
+                .map_err(|e| format!("Cast visualizer buffer failed: {}", e))?;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                context
+                    .Map(&resource, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .map_err(|e| format!("Map visualizer buffer failed: {}", e))?;
+                if mapped.pData.is_null() {
+                    context.Unmap(&resource, 0);
+                    return Err("Mapped visualizer buffer pointer was null".to_string());
+                }
+                let byte_len = count * std::mem::size_of::<VisualizerQuadInstance>();
+                ptr::copy_nonoverlapping(
+                    instances.as_ptr() as *const u8,
+                    mapped.pData as *mut u8,
+                    byte_len,
+                );
+                context.Unmap(&resource, 0);
+            }
+            Ok(count as u32)
+        }
+    }
+
+    struct OutputMappingGpuPass {
+        vs: ID3D11VertexShader,
+        ps: ID3D11PixelShader,
+        cb_mapping: ID3D11Buffer,
+        scene_tex: Option<ID3D11Texture2D>,
+        scene_rtv: Option<ID3D11RenderTargetView>,
+        scene_srv: Option<ID3D11ShaderResourceView>,
+        width: u32,
+        height: u32,
+    }
+
+    impl OutputMappingGpuPass {
+        fn new(device: &ID3D11Device) -> Result<Self, String> {
+            let vs_blob = compile_hlsl(OUTPUT_MAPPING_VS_HLSL, s!("vs_5_0"))?;
+            let ps_blob = compile_hlsl(OUTPUT_MAPPING_PS_HLSL, s!("ps_5_0"))?;
+            let mut vs_opt: Option<ID3D11VertexShader> = None;
+            unsafe {
+                device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs_opt))
+            }
+            .map_err(|e| format!("OutputMapping CreateVertexShader failed: {}", e))?;
+            let vs = vs_opt.ok_or_else(|| "OutputMapping VertexShader was None".to_string())?;
+            let mut ps_opt: Option<ID3D11PixelShader> = None;
+            unsafe {
+                device.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&mut ps_opt))
+            }
+            .map_err(|e| format!("OutputMapping CreatePixelShader failed: {}", e))?;
+            let ps = ps_opt.ok_or_else(|| "OutputMapping PixelShader was None".to_string())?;
+            let cb_mapping = create_constant_buffer::<OutputMappingConstants>(device)?;
+            Ok(Self {
+                vs,
+                ps,
+                cb_mapping,
+                scene_tex: None,
+                scene_rtv: None,
+                scene_srv: None,
+                width: 0,
+                height: 0,
+            })
+        }
+
+        fn ensure_scene_target(
+            &mut self,
+            device: &ID3D11Device,
+            width: u32,
+            height: u32,
+        ) -> Result<(ID3D11RenderTargetView, ID3D11ShaderResourceView), String> {
+            let w = width.max(1);
+            let h = height.max(1);
+            if self.width == w && self.height == h {
+                if let (Some(rtv), Some(srv)) = (self.scene_rtv.clone(), self.scene_srv.clone()) {
+                    return Ok((rtv, srv));
+                }
+            }
+            self.scene_tex = None;
+            self.scene_rtv = None;
+            self.scene_srv = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }
+                .map_err(|e| format!("OutputMapping CreateTexture2D failed: {}", e))?;
+            let tex = tex_opt.ok_or_else(|| "OutputMapping Texture2D was None".to_string())?;
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            unsafe { device.CreateRenderTargetView(&tex, None, Some(&mut rtv_opt)) }
+                .map_err(|e| format!("OutputMapping CreateRenderTargetView failed: {}", e))?;
+            let rtv = rtv_opt.ok_or_else(|| "OutputMapping RTV was None".to_string())?;
+            let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+            unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut srv_opt)) }
+                .map_err(|e| format!("OutputMapping CreateShaderResourceView failed: {}", e))?;
+            let srv = srv_opt.ok_or_else(|| "OutputMapping SRV was None".to_string())?;
+            self.scene_tex = Some(tex);
+            self.scene_rtv = Some(rtv.clone());
+            self.scene_srv = Some(srv.clone());
+            self.width = w;
+            self.height = h;
+            Ok((rtv, srv))
+        }
+
+        fn release_target(&mut self) {
+            self.scene_tex = None;
+            self.scene_rtv = None;
+            self.scene_srv = None;
+            self.width = 0;
+            self.height = 0;
+        }
+    }
+
     struct D3d11Pipeline {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
@@ -448,8 +777,13 @@ mod win_impl {
         blend_multiply: ID3D11BlendState,
         cb_transform: ID3D11Buffer,
         cb_effects: ID3D11Buffer,
+        visualizer_pass: Option<VisualizerGpuPass>,
+        visualizer_init_error: Option<String>,
+        mapping_pass: Option<OutputMappingGpuPass>,
+        mapping_init_error: Option<String>,
         frame_tex: Option<FrameTextures>,
         layer_textures: HashMap<String, FrameTextures>,
+        layer_texture_versions: HashMap<String, u64>,
         width: u32,
         height: u32,
         adapter_name: String,
@@ -947,6 +1281,18 @@ mod win_impl {
             let cb_transform = create_constant_buffer::<LayerTransformCb>(&device)?;
             let cb_effects = create_constant_buffer::<LayerEffectsCb>(&device)?;
 
+            // Compile the instanced audio visualizer shaders gracefully: if compilation
+            // fails on a driver, keep D3D11 video/image output running and leave WebView2
+            // fallback flagged accurately via `visualizer_shader_ready == false`.
+            let (visualizer_pass, visualizer_init_error) = match VisualizerGpuPass::new(&device) {
+                Ok(pass) => (Some(pass), None),
+                Err(err) => (None, Some(err)),
+            };
+            let (mapping_pass, mapping_init_error) = match OutputMappingGpuPass::new(&device) {
+                Ok(pass) => (Some(pass), None),
+                Err(err) => (None, Some(err)),
+            };
+
             Ok(Self {
                 device,
                 context,
@@ -964,8 +1310,13 @@ mod win_impl {
                 blend_multiply,
                 cb_transform,
                 cb_effects,
+                visualizer_pass,
+                visualizer_init_error,
+                mapping_pass,
+                mapping_init_error,
                 frame_tex: None,
                 layer_textures: HashMap::new(),
+                layer_texture_versions: HashMap::new(),
                 width: 1920,
                 height: 1080,
                 adapter_name,
@@ -974,6 +1325,176 @@ mod win_impl {
                 nv12_srv_supported,
                 has_frame: false,
             })
+        }
+
+        fn ensure_visualizer_pass(&mut self) {
+            if self.visualizer_pass.is_none() && self.visualizer_init_error.is_none() {
+                match VisualizerGpuPass::new(&self.device) {
+                    Ok(pass) => self.visualizer_pass = Some(pass),
+                    Err(err) => self.visualizer_init_error = Some(err),
+                }
+            }
+        }
+
+        fn release_visualizer_pass(&mut self) {
+            unsafe {
+                self.context.VSSetShaderResources(0, Some(&[None]));
+                self.context.VSSetConstantBuffers(0, Some(&[None]));
+            }
+            self.visualizer_pass = None;
+        }
+
+        fn release_mapping_pass(&mut self) {
+            unsafe {
+                self.context.PSSetShaderResources(0, Some(&[None]));
+                self.context.PSSetConstantBuffers(0, Some(&[None]));
+            }
+            if let Some(mp) = self.mapping_pass.as_mut() {
+                mp.release_target();
+            }
+        }
+
+        fn ensure_mapping_pass_and_target(
+            &mut self,
+            mapping: &OutputMappingConfig,
+        ) -> Option<(ID3D11RenderTargetView, ID3D11ShaderResourceView)> {
+            if mapping.is_identity() {
+                if let Some(mp) = self.mapping_pass.as_mut() {
+                    mp.release_target();
+                }
+                return None;
+            }
+            if self.mapping_pass.is_none() && self.mapping_init_error.is_none() {
+                match OutputMappingGpuPass::new(&self.device) {
+                    Ok(pass) => self.mapping_pass = Some(pass),
+                    Err(err) => self.mapping_init_error = Some(err),
+                }
+            }
+            let mp = self.mapping_pass.as_mut()?;
+            match mp.ensure_scene_target(&self.device, self.width, self.height) {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    self.mapping_init_error = Some(err);
+                    None
+                }
+            }
+        }
+
+        fn draw_output_mapping_warp(
+            &mut self,
+            back_rtv: &ID3D11RenderTargetView,
+            scene_srv: &ID3D11ShaderResourceView,
+            mapping: &OutputMappingConfig,
+        ) -> Result<(), (bool, String)> {
+            let Some(mp) = self.mapping_pass.as_ref() else {
+                return Ok(());
+            };
+            let cb = build_mapping_constants(mapping);
+            write_constant_buffer(&self.context, &mp.cb_mapping, &cb).map_err(|e| (false, e))?;
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: self.width as f32,
+                Height: self.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            unsafe {
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(back_rtv.clone())]), None);
+                self.context
+                    .ClearRenderTargetView(back_rtv, &[0.0, 0.0, 0.0, 1.0]);
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context.IASetInputLayout(None);
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                self.context.VSSetShader(&mp.vs, None);
+                self.context.PSSetShader(&mp.ps, None);
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(mp.cb_mapping.clone())]));
+                self.context
+                    .PSSetShaderResources(0, Some(&[Some(scene_srv.clone())]));
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+                self.context.Draw(4, 0);
+                // Clear SRV slot so next frame can bind scene texture as RTV without hazard warning.
+                self.context.PSSetShaderResources(0, Some(&[None]));
+            }
+            Ok(())
+        }
+
+        fn draw_visualizer_layer(
+            &mut self,
+            viz: &NativeVisualizerLayerState,
+        ) -> Result<(), (bool, String)> {
+            if viz.opacity <= 0.0001 {
+                return Ok(());
+            }
+            let Some(pass) = self.visualizer_pass.as_mut() else {
+                return Ok(());
+            };
+            let batch =
+                build_visualizer_draw_batch(self.width, self.height, &viz.config, &viz.frame);
+            let mut instances = batch.all_instances();
+            if instances.is_empty() {
+                return Ok(());
+            }
+            if instances.len() > VISUALIZER_MAX_INSTANCES {
+                instances.truncate(VISUALIZER_MAX_INSTANCES);
+            }
+            let layer_alpha = viz.opacity.clamp(0.0, 1.0);
+            if (layer_alpha - 1.0).abs() > 1e-4 {
+                for inst in &mut instances {
+                    inst.color_rgba[3] *= layer_alpha;
+                }
+            }
+            let count = pass
+                .upload_instances(&self.device, &self.context, &instances)
+                .map_err(|e| (false, e))?;
+            if count == 0 {
+                return Ok(());
+            }
+            let vp_cb = VisualizerViewportCb {
+                viewport_size: [self.width as f32, self.height as f32],
+                _pad: [0.0, 0.0],
+            };
+            write_constant_buffer(&self.context, &pass.cb_viewport, &vp_cb)
+                .map_err(|e| (false, e))?;
+
+            let blend_id = blend_mode_shader_id(&viz.blend_mode);
+            let active_blend = match blend_id {
+                1 => &self.blend_screen,
+                2 => &self.blend_add,
+                3 => &self.blend_multiply,
+                _ => &self.blend_normal,
+            };
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: self.width as f32,
+                Height: self.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            unsafe {
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context.IASetInputLayout(None);
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                self.context.VSSetShader(&pass.vs, None);
+                self.context
+                    .VSSetConstantBuffers(0, Some(&[Some(pass.cb_viewport.clone())]));
+                self.context
+                    .VSSetShaderResources(0, Some(&[Some(pass.instance_srv.clone())]));
+                self.context.PSSetShader(&pass.ps, None);
+                self.context
+                    .OMSetBlendState(Some(active_blend), None, 0xFFFF_FFFF);
+                self.context.DrawInstanced(4, count, 0, 0);
+                // Clear SRV slot immediately so subsequent video/image passes stay clean.
+                self.context.VSSetShaderResources(0, Some(&[None]));
+            }
+            Ok(())
         }
 
         fn attach_hwnd(&mut self, hwnd: HWND, width: u32, height: u32) -> Result<(), String> {
@@ -1012,6 +1533,9 @@ mod win_impl {
                 self.context.OMSetRenderTargets(None, None);
                 self.context.ClearState();
                 self.context.Flush();
+            }
+            if let Some(mp) = self.mapping_pass.as_mut() {
+                mp.release_target();
             }
             self.rtv = None;
             self.swap_chain = None;
@@ -1245,8 +1769,39 @@ mod win_impl {
             Ok(())
         }
 
+        /// Uploads a static image frame once per `(source_key, generation)` and
+        /// automatically re-uploads if `layer_textures` was cleared on close or device recovery.
+        /// Returns `Ok(true)` when a GPU texture upload occurred.
+        fn upload_static_frame_for_source(
+            &mut self,
+            source_key: &str,
+            frame: &DecodedFrame,
+            generation: u64,
+        ) -> Result<bool, String> {
+            if self.layer_textures.contains_key(source_key)
+                && self.layer_texture_versions.get(source_key).copied() == Some(generation)
+            {
+                return Ok(false);
+            }
+            self.upload_frame_for_source(source_key, frame)?;
+            if self.layer_textures.contains_key(source_key) {
+                self.layer_texture_versions
+                    .insert(source_key.to_string(), generation);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
         fn retain_source_textures(&mut self, active_keys: &HashSet<String>) {
             self.layer_textures.retain(|k, _| active_keys.contains(k));
+            self.layer_texture_versions
+                .retain(|k, _| active_keys.contains(k));
+        }
+
+        fn clear_layer_textures(&mut self) {
+            self.layer_textures.clear();
+            self.layer_texture_versions.clear();
         }
 
         fn draw_textured_quad(
@@ -1255,6 +1810,13 @@ mod win_impl {
             params: LayerRenderParams,
         ) -> Result<(), (bool, String)> {
             let fit = compute_fit_rect(ft.width, ft.height, self.width, self.height, params.cover);
+            let safe_finite = |v: f32, lo: f32, hi: f32, fallback: f32| {
+                if v.is_finite() {
+                    v.clamp(lo, hi)
+                } else {
+                    fallback
+                }
+            };
             let transform = LayerTransformCb {
                 rect_ndc: viewport_to_ndc_rect(
                     fit.x,
@@ -1264,16 +1826,28 @@ mod win_impl {
                     self.width,
                     self.height,
                 ),
-                mirror_uv: [if params.mirror_x { -1.0 } else { 1.0 }, 1.0],
-                _pad: [0.0, 0.0],
+                mirror_scale_rot: [
+                    if params.mirror_x { -1.0 } else { 1.0 },
+                    safe_finite(params.scale_x, 0.05, 8.0, 1.0),
+                    safe_finite(params.scale_y, 0.05, 8.0, 1.0),
+                    safe_finite(params.rotation_rad, -std::f32::consts::TAU * 4.0, std::f32::consts::TAU * 4.0, 0.0),
+                ],
+                offset_viewport: [
+                    safe_finite(params.offset_x, -4.0, 4.0, 0.0),
+                    safe_finite(params.offset_y, -4.0, 4.0, 0.0),
+                    self.width as f32,
+                    self.height as f32,
+                ],
             };
             let effects = LayerEffectsCb {
-                opacity: params.opacity.clamp(0.0, 1.0),
-                brightness: params.brightness.clamp(0.0, 4.0),
-                contrast: params.contrast.clamp(0.0, 4.0),
-                saturation: params.saturation.clamp(0.0, 4.0),
+                opacity: safe_finite(params.opacity, 0.0, 1.0, 1.0),
+                brightness: safe_finite(params.brightness, 0.0, 4.0, 1.0),
+                contrast: safe_finite(params.contrast, 0.0, 4.0, 1.0),
+                saturation: safe_finite(params.saturation, 0.0, 4.0, 1.0),
                 invert_flag: if params.invert { 1.0 } else { 0.0 },
-                _pad: [0.0; 3],
+                hue_shift_rad: safe_finite(params.hue_shift_rad, -std::f32::consts::TAU, std::f32::consts::TAU, 0.0),
+                vignette: safe_finite(params.vignette, 0.0, 1.0, 0.0),
+                rgb_split: safe_finite(params.rgb_split, 0.0, 0.05, 0.0),
             };
             write_constant_buffer(&self.context, &self.cb_transform, &transform)
                 .map_err(|e| (false, e))?;
@@ -1345,25 +1919,45 @@ mod win_impl {
             &mut self,
             blackout: bool,
             params: LayerRenderParams,
+            visualizers: &[NativeVisualizerLayerState],
+            mapping: &OutputMappingConfig,
             sync_interval: u32,
         ) -> Result<(), (bool, String)> {
-            let Some(rtv) = self.rtv.as_ref() else {
+            let Some(rtv) = self.rtv.clone() else {
                 return Ok(());
             };
-            let Some(sc) = self.swap_chain.as_ref() else {
+            let Some(sc) = self.swap_chain.clone() else {
                 return Ok(());
             };
+
+            let offscreen = if blackout {
+                None
+            } else {
+                self.ensure_mapping_pass_and_target(mapping)
+            };
+            let active_rtv = offscreen
+                .as_ref()
+                .map(|(scene_rtv, _)| scene_rtv.clone())
+                .unwrap_or_else(|| rtv.clone());
 
             unsafe {
                 self.context
-                    .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                    .OMSetRenderTargets(Some(&[Some(active_rtv.clone())]), None);
                 self.context
-                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    .ClearRenderTargetView(&active_rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
 
-            if !blackout && self.has_frame {
-                if let Some(ft) = self.frame_tex.as_ref() {
-                    self.draw_textured_quad(ft, params)?;
+            if !blackout {
+                if self.has_frame {
+                    if let Some(ft) = self.frame_tex.as_ref() {
+                        self.draw_textured_quad(ft, params)?;
+                    }
+                }
+                for viz in visualizers {
+                    self.draw_visualizer_layer(viz)?;
+                }
+                if let Some((_, scene_srv)) = offscreen.as_ref() {
+                    self.draw_output_mapping_warp(&rtv, scene_srv, mapping)?;
                 }
             }
 
@@ -1379,30 +1973,64 @@ mod win_impl {
             &mut self,
             blackout: bool,
             bindings: &[NativeLayerBinding],
+            visualizers: &[NativeVisualizerLayerState],
+            mapping: &OutputMappingConfig,
             sync_interval: u32,
         ) -> Result<(), (bool, String)> {
-            let Some(rtv) = self.rtv.as_ref() else {
+            let Some(rtv) = self.rtv.clone() else {
                 return Ok(());
             };
-            let Some(sc) = self.swap_chain.as_ref() else {
+            let Some(sc) = self.swap_chain.clone() else {
                 return Ok(());
             };
+
+            let offscreen = if blackout {
+                None
+            } else {
+                self.ensure_mapping_pass_and_target(mapping)
+            };
+            let active_rtv = offscreen
+                .as_ref()
+                .map(|(scene_rtv, _)| scene_rtv.clone())
+                .unwrap_or_else(|| rtv.clone());
 
             unsafe {
                 self.context
-                    .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                    .OMSetRenderTargets(Some(&[Some(active_rtv.clone())]), None);
                 self.context
-                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    .ClearRenderTargetView(&active_rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
 
             if !blackout {
-                for binding in bindings {
-                    if binding.params.opacity <= 0.0001 {
-                        continue;
+                // Two-pointer merge keeps video, image, and visualizer layers in exact z-order.
+                let mut bi = 0usize;
+                let mut vi = 0usize;
+                while bi < bindings.len() || vi < visualizers.len() {
+                    let take_binding = match (bindings.get(bi), visualizers.get(vi)) {
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (Some(b), Some(v)) => {
+                            (b.z_index, b.layer_id.as_str()) <= (v.z_index, v.layer_id.as_str())
+                        }
+                        (None, None) => break,
+                    };
+                    if take_binding {
+                        let binding = &bindings[bi];
+                        bi += 1;
+                        if binding.params.opacity <= 0.0001 {
+                            continue;
+                        }
+                        if let Some(ft) = self.layer_textures.get(&binding.source_key) {
+                            self.draw_textured_quad(ft, binding.params)?;
+                        }
+                    } else {
+                        let viz = &visualizers[vi];
+                        vi += 1;
+                        self.draw_visualizer_layer(viz)?;
                     }
-                    if let Some(ft) = self.layer_textures.get(&binding.source_key) {
-                        self.draw_textured_quad(ft, binding.params)?;
-                    }
+                }
+                if let Some((_, scene_srv)) = offscreen.as_ref() {
+                    self.draw_output_mapping_warp(&rtv, scene_srv, mapping)?;
                 }
             }
 
@@ -1466,7 +2094,9 @@ mod win_impl {
             }
             if let Some(p) = pipeline.as_mut() {
                 p.has_frame = false;
-                p.layer_textures.clear();
+                p.clear_layer_textures();
+                p.release_visualizer_pass();
+                p.release_mapping_pass();
             }
             lifecycle.handle_close();
             *dirty = false;
@@ -1476,6 +2106,7 @@ mod win_impl {
                 s.swapchain_active = false;
                 s.output_hwnd_active = false;
                 s.presented_fps = 0.0;
+                s.visualizer_shader_ready = false;
                 s.last_error = None;
             }
         }
@@ -1486,6 +2117,10 @@ mod win_impl {
         ) {
             let mut playing_by_key: HashMap<String, bool> = HashMap::new();
             for b in bindings {
+                // Static image layers have no frame_queue and must not keep the render loop awake.
+                if b.frame_queue.is_none() {
+                    continue;
+                }
                 let entry = playing_by_key
                     .entry(b.source_key.clone())
                     .or_insert(false);
@@ -1508,10 +2143,12 @@ mod win_impl {
             let mut lifecycle = OutputWindowLifecycle::default();
             let mut frame_source: Option<Arc<DecodedFrameQueue>> = None;
             let mut layer_bindings: Vec<NativeLayerBinding> = Vec::new();
+            let mut visualizer_layers: Vec<NativeVisualizerLayerState> = Vec::new();
             let mut layer_clocks: HashMap<String, PresentationClock> = HashMap::new();
             let mut use_multi_layer = false;
             let mut blackout = false;
             let mut params = LayerRenderParams::default();
+            let mut output_mapping = OutputMappingConfig::default();
             let mut recovery = DeviceLossRecovery::new(3);
             let mut dirty = false;
             let mut always_on_top_state = true;
@@ -1545,6 +2182,8 @@ mod win_impl {
                                             s.gpu_class = Some(p.gpu_class);
                                             s.is_hardware_adapter = p.is_hardware;
                                             s.nv12_srv_supported = p.nv12_srv_supported;
+                                            s.visualizer_shader_ready = p.visualizer_pass.is_some();
+                                            s.visualizer_error = p.visualizer_init_error.clone();
                                             s.last_error = None;
                                         }
                                         pipeline = Some(p);
@@ -1566,7 +2205,9 @@ mod win_impl {
                                 if !unsafe { IsWindow(existing).as_bool() } {
                                     if let Some(p) = pipeline.as_mut() {
                                         p.detach_swapchain();
-                                        p.layer_textures.clear();
+                                        p.clear_layer_textures();
+                                        p.release_visualizer_pass();
+                                        p.release_mapping_pass();
                                     }
                                     layer_clocks.clear();
                                     hwnd = None;
@@ -1590,10 +2231,19 @@ mod win_impl {
                                     };
                                     match res {
                                         Ok(()) => {
+                                            p.ensure_visualizer_pass();
+                                            let viz_ready = p.visualizer_pass.is_some();
+                                            let viz_err = p.visualizer_init_error.clone();
                                             if plan.was_hidden {
                                                 // Clear any previous session's frame before revealing.
                                                 p.has_frame = false;
-                                                let _ = p.render_and_present(true, params, 0);
+                                                let _ = p.render_and_present(
+                                                    true,
+                                                    params,
+                                                    &[],
+                                                    &output_mapping,
+                                                    0,
+                                                );
                                             }
                                             if plan.needs_reposition || plan.was_hidden {
                                                 show_output_noactivate(
@@ -1612,6 +2262,8 @@ mod win_impl {
                                                 s.width = p.width;
                                                 s.height = p.height;
                                                 s.presented_fps = 0.0;
+                                                s.visualizer_shader_ready = viz_ready;
+                                                s.visualizer_error = viz_err;
                                                 s.last_error = None;
                                             }
                                         }
@@ -1633,8 +2285,17 @@ mod win_impl {
                                         if let Some(p) = pipeline.as_mut() {
                                             match p.attach_hwnd(h, safe_w, safe_h) {
                                                 Ok(()) => {
+                                                    p.ensure_visualizer_pass();
+                                                    let viz_ready = p.visualizer_pass.is_some();
+                                                    let viz_err = p.visualizer_init_error.clone();
                                                     p.has_frame = false;
-                                                    let _ = p.render_and_present(true, params, 0);
+                                                    let _ = p.render_and_present(
+                                                        true,
+                                                        params,
+                                                        &[],
+                                                        &output_mapping,
+                                                        0,
+                                                    );
                                                     show_output_noactivate(
                                                         h,
                                                         x,
@@ -1649,6 +2310,8 @@ mod win_impl {
                                                         s.width = p.width;
                                                         s.height = p.height;
                                                         s.presented_fps = 0.0;
+                                                        s.visualizer_shader_ready = viz_ready;
+                                                        s.visualizer_error = viz_err;
                                                         s.last_error = None;
                                                     }
                                                     dirty = true;
@@ -1728,7 +2391,7 @@ mod win_impl {
                                 layer_bindings.clear();
                                 layer_clocks.clear();
                                 if let Some(p) = pipeline.as_mut() {
-                                    p.layer_textures.clear();
+                                    p.clear_layer_textures();
                                 }
                             }
                         }
@@ -1745,10 +2408,42 @@ mod win_impl {
                             Self::rebuild_layer_clocks(&bindings, &mut layer_clocks);
                             if let Some(p) = pipeline.as_mut() {
                                 p.retain_source_textures(&active_keys);
+                                for b in &bindings {
+                                    if let Some(static_frame) = b.static_frame.as_ref() {
+                                        match p.upload_static_frame_for_source(
+                                            &b.source_key,
+                                            static_frame,
+                                            b.static_frame_generation,
+                                        ) {
+                                            Ok(true) => {
+                                                if let Ok(mut s) = status.lock() {
+                                                    s.last_frame_format = Some(static_frame.format);
+                                                }
+                                            }
+                                            Ok(false) => {}
+                                            Err(err) => {
+                                                if let Ok(mut s) = status.lock() {
+                                                    s.last_error = Some(err);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             use_multi_layer = true;
                             layer_bindings = bindings;
                             dirty = true;
+                        }
+                        PresenterCommand::SetVisualizerLayers(mut layers) => {
+                            layers.sort_by(|a, b| {
+                                a.z_index
+                                    .cmp(&b.z_index)
+                                    .then_with(|| a.layer_id.cmp(&b.layer_id))
+                            });
+                            visualizer_layers = layers;
+                            if lifecycle.visible {
+                                dirty = true;
+                            }
                         }
                         PresenterCommand::SetPlaybackState { playing, speed } => {
                             clock.set_playing(playing);
@@ -1813,12 +2508,32 @@ mod win_impl {
                             contrast,
                             saturation,
                             invert,
+                            hue_shift_rad,
+                            vignette,
+                            rgb_split,
+                            offset_x,
+                            offset_y,
+                            scale_x,
+                            scale_y,
+                            rotation_rad,
                         } => {
                             params.opacity = opacity;
                             params.brightness = brightness;
                             params.contrast = contrast;
                             params.saturation = saturation;
                             params.invert = invert;
+                            params.hue_shift_rad = hue_shift_rad;
+                            params.vignette = vignette;
+                            params.rgb_split = rgb_split;
+                            params.offset_x = offset_x;
+                            params.offset_y = offset_y;
+                            params.scale_x = scale_x;
+                            params.scale_y = scale_y;
+                            params.rotation_rad = rotation_rad;
+                            dirty = true;
+                        }
+                        PresenterCommand::SetOutputMapping(cfg) => {
+                            output_mapping = cfg.sanitized();
                             dirty = true;
                         }
                         PresenterCommand::SetComputeMode(new_mode) => {
@@ -1827,6 +2542,8 @@ mod win_impl {
                                 if let Some(mut old_p) = pipeline.take() {
                                     let prev_w = old_p.width.max(320);
                                     let prev_h = old_p.height.max(180);
+                                    old_p.release_visualizer_pass();
+                                    old_p.release_mapping_pass();
                                     old_p.detach_swapchain();
                                     drop(old_p);
                                     match D3d11Pipeline::new(compute_mode) {
@@ -1846,6 +2563,10 @@ mod win_impl {
                                                                 new_p.is_hardware;
                                                             s.nv12_srv_supported =
                                                                 new_p.nv12_srv_supported;
+                                                            s.visualizer_shader_ready =
+                                                                new_p.visualizer_pass.is_some();
+                                                            s.visualizer_error =
+                                                                new_p.visualizer_init_error.clone();
                                                             s.last_error = None;
                                                         }
                                                         if active {
@@ -1855,6 +2576,7 @@ mod win_impl {
                                                     Err(err) => {
                                                         if let Ok(mut s) = status.lock() {
                                                             s.swapchain_active = false;
+                                                            s.visualizer_shader_ready = false;
                                                             s.presented_fps = 0.0;
                                                             s.last_error = Some(err);
                                                         }
@@ -1868,6 +2590,10 @@ mod win_impl {
                                                 s.gpu_class = Some(new_p.gpu_class);
                                                 s.is_hardware_adapter = new_p.is_hardware;
                                                 s.nv12_srv_supported = new_p.nv12_srv_supported;
+                                                s.visualizer_shader_ready =
+                                                    new_p.visualizer_pass.is_some();
+                                                s.visualizer_error =
+                                                    new_p.visualizer_init_error.clone();
                                                 s.last_error = None;
                                             }
                                             pipeline = Some(new_p);
@@ -1876,6 +2602,7 @@ mod win_impl {
                                             if let Ok(mut s) = status.lock() {
                                                 s.device_created = false;
                                                 s.swapchain_active = false;
+                                                s.visualizer_shader_ready = false;
                                                 s.presented_fps = 0.0;
                                                 s.last_error = Some(err);
                                             }
@@ -1888,6 +2615,7 @@ mod win_impl {
                             // Park/hide the HWND & swapchain instead of destroying them so
                             // re-opening does not re-trigger GPU overlay/DWM hooks or lag.
                             OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
+                            visualizer_layers.clear();
                             layer_clocks.clear();
                             Self::park_output_closed(
                                 hwnd,
@@ -1902,9 +2630,12 @@ mod win_impl {
                         PresenterCommand::Shutdown => {
                             OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
                             layer_bindings.clear();
+                            visualizer_layers.clear();
                             layer_clocks.clear();
                             if let Some(p) = pipeline.as_mut() {
-                                p.layer_textures.clear();
+                                p.clear_layer_textures();
+                                p.release_visualizer_pass();
+                                p.release_mapping_pass();
                                 p.detach_swapchain();
                             }
                             drop(pipeline);
@@ -1919,6 +2650,7 @@ mod win_impl {
                                 s.swapchain_active = false;
                                 s.output_hwnd_active = false;
                                 s.device_created = false;
+                                s.visualizer_shader_ready = false;
                                 s.presented_fps = 0.0;
                             }
                             return;
@@ -1932,7 +2664,9 @@ mod win_impl {
                     pump_window_messages();
                     if !unsafe { IsWindow(h).as_bool() } {
                         if let Some(p) = pipeline.as_mut() {
-                            p.layer_textures.clear();
+                            p.clear_layer_textures();
+                            p.release_visualizer_pass();
+                            p.release_mapping_pass();
                             p.detach_swapchain();
                         }
                         layer_clocks.clear();
@@ -1997,12 +2731,38 @@ mod win_impl {
                     let mut min_sleep_ms = 16u64;
                     let mut total_dropped_late = 0u64;
                     for binding in &layer_bindings {
-                        // Never poll the same shared queue twice for duplicate layers.
+                        // Never poll/upload the same shared source twice for duplicate layers.
                         if !polled_keys.insert(binding.source_key.clone()) {
                             continue;
                         }
+                        if let Some(static_frame) = binding.static_frame.as_ref() {
+                            if let Some(p) = pipeline.as_mut() {
+                                match p.upload_static_frame_for_source(
+                                    &binding.source_key,
+                                    static_frame,
+                                    binding.static_frame_generation,
+                                ) {
+                                    Ok(true) => {
+                                        dirty = true;
+                                        if let Ok(mut s) = status.lock() {
+                                            s.last_frame_format = Some(static_frame.format);
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.last_error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let Some(frame_queue) = binding.frame_queue.as_ref() else {
+                            continue;
+                        };
                         let clk = layer_clocks.entry(binding.source_key.clone()).or_default();
-                        let poll = poll_next_frame_paced(&binding.frame_queue, clk);
+                        let poll = poll_next_frame_paced(frame_queue, clk);
                         min_sleep_ms = min_sleep_ms.min(poll.wait_ms.clamp(1, 16));
                         total_dropped_late = total_dropped_late.saturating_add(poll.dropped_late);
                         if let Some(frame) = poll.frame_to_upload {
@@ -2023,7 +2783,7 @@ mod win_impl {
                                     }
                                 }
                             }
-                            binding.frame_queue.recycle_frame(frame);
+                            frame_queue.recycle_frame(frame);
                         }
                     }
                     if total_dropped_late > 0 {
@@ -2069,9 +2829,21 @@ mod win_impl {
                 if dirty && hwnd.is_some() {
                     if let Some(p) = pipeline.as_mut() {
                         let present_res = if use_multi_layer {
-                            p.render_layers_and_present(blackout, &layer_bindings, 1)
+                            p.render_layers_and_present(
+                                blackout,
+                                &layer_bindings,
+                                &visualizer_layers,
+                                &output_mapping,
+                                1,
+                            )
                         } else {
-                            p.render_and_present(blackout, params, 1)
+                            p.render_and_present(
+                                blackout,
+                                params,
+                                &visualizer_layers,
+                                &output_mapping,
+                                1,
+                            )
                         };
                         match present_res {
                             Ok(()) => {
@@ -2105,6 +2877,8 @@ mod win_impl {
                                             err, recovery.attempts
                                         ));
                                     }
+                                    p.release_visualizer_pass();
+                                    p.release_mapping_pass();
                                     p.detach_swapchain();
                                     pipeline = None;
                                     let mut cancelled_during_backoff = false;
@@ -2216,6 +2990,10 @@ mod win_impl {
                                                                         new_p.is_hardware;
                                                                     s.nv12_srv_supported =
                                                                         new_p.nv12_srv_supported;
+                                                                    s.visualizer_shader_ready =
+                                                                        new_p.visualizer_pass.is_some();
+                                                                    s.visualizer_error =
+                                                                        new_p.visualizer_init_error.clone();
                                                                     s.last_error = None;
                                                                 }
                                                                 unsafe {
@@ -2250,6 +3028,7 @@ mod win_impl {
                                             if let Ok(mut s) = status.lock() {
                                                 s.device_created = false;
                                                 s.swapchain_active = false;
+                                                s.visualizer_shader_ready = false;
                                                 s.presented_fps = 0.0;
                                                 s.last_error = Some(
                                                     recover_err.unwrap_or_else(|| {
@@ -2262,12 +3041,14 @@ mod win_impl {
                                 } else {
                                     dirty = false;
                                     if device_lost {
+                                        p.release_visualizer_pass();
                                         p.detach_swapchain();
                                         pipeline = None;
                                     }
                                     if let Ok(mut s) = status.lock() {
                                         if device_lost {
                                             s.device_created = false;
+                                            s.visualizer_shader_ready = false;
                                         }
                                         s.swapchain_active = false;
                                         s.presented_fps = 0.0;
@@ -2390,13 +3171,28 @@ mod tests {
     fn extra_hlsl_shaders_have_valid_entry_points() {
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("tex_u"));
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("tex_v"));
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("hue_shift_rad"));
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("vignette"));
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("rgb_split"));
         assert!(YUV420P_EFFECTS_PS_HLSL.contains("saturate(rgb) * a, a"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("tex_rgba"));
+        assert!(BGRA_EFFECTS_PS_HLSL.contains("hue_shift_rad"));
+        assert!(BGRA_EFFECTS_PS_HLSL.contains("vignette"));
+        assert!(BGRA_EFFECTS_PS_HLSL.contains("rgb_split"));
         assert!(BGRA_EFFECTS_PS_HLSL.contains("saturate(rgb) * a, a"));
         assert!(
             crate::native_engine::d3d11_renderer::NV12_EFFECTS_PS_HLSL
                 .contains("saturate(rgb) * a, a")
         );
+        let def = LayerRenderParams::default();
+        assert_eq!(def.offset_x, 0.0);
+        assert_eq!(def.offset_y, 0.0);
+        assert_eq!(def.scale_x, 1.0);
+        assert_eq!(def.scale_y, 1.0);
+        assert_eq!(def.rotation_rad, 0.0);
+        assert_eq!(def.hue_shift_rad, 0.0);
+        assert_eq!(def.vignette, 0.0);
+        assert_eq!(def.rgb_split, 0.0);
     }
 
     #[test]
@@ -2497,5 +3293,29 @@ mod tests {
         assert!(should_hide_cursor_for_hit_test(HTCLIENT_CODE as isize));
         assert!(!should_hide_cursor_for_hit_test(2)); // HTCAPTION
         assert!(!should_hide_cursor_for_hit_test(0)); // HTNOWHERE
+    }
+
+    #[test]
+    fn visualizer_layer_state_round_trips_and_capacity_bounds_hold() {
+        assert!(VISUALIZER_INITIAL_CAPACITY >= 16);
+        assert!(VISUALIZER_INITIAL_CAPACITY <= VISUALIZER_MAX_INSTANCES);
+        let sample = NativeVisualizerLayerState {
+            layer_id: "aud-1".to_string(),
+            z_index: 2,
+            opacity: 0.75,
+            blend_mode: "screen".to_string(),
+            config: VisualizerConfig::default(),
+            frame: VisualizerSyncFrame {
+                bins: vec![0, 64, 128, 255],
+                wave: vec![128, 160, 96, 128],
+                bass: 0.6,
+                mid: 0.4,
+                high: 0.2,
+            },
+        };
+        let json = serde_json::to_string(&sample).expect("serialize visualizer layer");
+        let parsed: NativeVisualizerLayerState =
+            serde_json::from_str(&json).expect("deserialize visualizer layer");
+        assert_eq!(parsed, sample);
     }
 }

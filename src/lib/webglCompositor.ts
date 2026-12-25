@@ -38,6 +38,10 @@ interface UniformLocations {
   u_texSize: WebGLUniformLocation | null;
   u_uvScale: WebGLUniformLocation | null;
   u_uvOffset: WebGLUniformLocation | null;
+  u_viewportSize: WebGLUniformLocation | null;
+  u_offsetPx: WebGLUniformLocation | null;
+  u_transformScale: WebGLUniformLocation | null;
+  u_rotationRad: WebGLUniformLocation | null;
   u_opacity: WebGLUniformLocation | null;
   u_brightness: WebGLUniformLocation | null;
   u_contrast: WebGLUniformLocation | null;
@@ -45,6 +49,8 @@ interface UniformLocations {
   u_hueRad: WebGLUniformLocation | null;
   u_invert: WebGLUniformLocation | null;
   u_mirror: WebGLUniformLocation | null;
+  u_vignette: WebGLUniformLocation | null;
+  u_rgbSplit: WebGLUniformLocation | null;
   u_wipeX: WebGLUniformLocation | null;
   u_blurPx: WebGLUniformLocation | null;
   u_isMultiply: WebGLUniformLocation | null;
@@ -68,6 +74,10 @@ uniform sampler2D u_tex;
 uniform vec2 u_texSize;
 uniform vec2 u_uvScale;
 uniform vec2 u_uvOffset;
+uniform vec2 u_viewportSize;
+uniform vec2 u_offsetPx;
+uniform vec2 u_transformScale;
+uniform float u_rotationRad;
 uniform float u_opacity;
 uniform float u_brightness;
 uniform float u_contrast;
@@ -75,6 +85,8 @@ uniform float u_saturation;
 uniform float u_hueRad;
 uniform float u_invert;
 uniform float u_mirror;
+uniform float u_vignette;
+uniform float u_rgbSplit;
 uniform float u_wipeX;
 uniform float u_blurPx;
 uniform float u_isMultiply;
@@ -108,7 +120,17 @@ void main() {
   if (v_uv.x > u_wipeX) {
     discard;
   }
-  vec2 mapped = (v_uv - u_uvOffset) / max(u_uvScale, vec2(0.0001));
+  vec2 safeVp = max(u_viewportSize, vec2(1.0));
+  vec2 screenUv = v_uv;
+  if (abs(u_offsetPx.x) > 0.01 || abs(u_offsetPx.y) > 0.01 || abs(u_rotationRad) > 0.0001 || abs(u_transformScale.x - 1.0) > 0.0001 || abs(u_transformScale.y - 1.0) > 0.0001) {
+    vec2 shiftedPx = (v_uv - 0.5) * safeVp - u_offsetPx;
+    float c = cos(u_rotationRad);
+    float s = sin(u_rotationRad);
+    vec2 rotPx = vec2(shiftedPx.x * c + shiftedPx.y * s, -shiftedPx.x * s + shiftedPx.y * c);
+    vec2 localPx = rotPx / max(u_transformScale, vec2(0.0001));
+    screenUv = localPx / safeVp + 0.5;
+  }
+  vec2 mapped = (screenUv - u_uvOffset) / max(u_uvScale, vec2(0.0001));
   if (u_mirror > 0.5) {
     mapped.x = 1.0 - mapped.x;
   }
@@ -118,6 +140,11 @@ void main() {
 
   vec4 texel = sampleTex(mapped);
   vec3 rgb = texel.rgb;
+  if (u_rgbSplit > 0.0001) {
+    vec2 d = vec2(u_rgbSplit, 0.0);
+    rgb.r = sampleTex(clamp(mapped + d, 0.0, 1.0)).r;
+    rgb.b = sampleTex(clamp(mapped - d, 0.0, 1.0)).b;
+  }
 
   rgb *= u_brightness;
   rgb = (rgb - 0.5) * u_contrast + 0.5;
@@ -128,6 +155,11 @@ void main() {
   }
   if (u_invert > 0.5) {
     rgb = vec3(1.0) - rgb;
+  }
+  if (u_vignette > 0.0001) {
+    float dist = length((mapped - 0.5) * 2.0);
+    float vig = 1.0 - clamp(u_vignette, 0.0, 1.0) * smoothstep(0.4, 1.414, dist);
+    rgb *= vig;
   }
   rgb = clamp(rgb, 0.0, 1.0);
 
@@ -325,6 +357,10 @@ export class WebGLCompositor {
       u_texSize: gl.getUniformLocation(program, 'u_texSize'),
       u_uvScale: gl.getUniformLocation(program, 'u_uvScale'),
       u_uvOffset: gl.getUniformLocation(program, 'u_uvOffset'),
+      u_viewportSize: gl.getUniformLocation(program, 'u_viewportSize'),
+      u_offsetPx: gl.getUniformLocation(program, 'u_offsetPx'),
+      u_transformScale: gl.getUniformLocation(program, 'u_transformScale'),
+      u_rotationRad: gl.getUniformLocation(program, 'u_rotationRad'),
       u_opacity: gl.getUniformLocation(program, 'u_opacity'),
       u_brightness: gl.getUniformLocation(program, 'u_brightness'),
       u_contrast: gl.getUniformLocation(program, 'u_contrast'),
@@ -332,6 +368,8 @@ export class WebGLCompositor {
       u_hueRad: gl.getUniformLocation(program, 'u_hueRad'),
       u_invert: gl.getUniformLocation(program, 'u_invert'),
       u_mirror: gl.getUniformLocation(program, 'u_mirror'),
+      u_vignette: gl.getUniformLocation(program, 'u_vignette'),
+      u_rgbSplit: gl.getUniformLocation(program, 'u_rgbSplit'),
       u_wipeX: gl.getUniformLocation(program, 'u_wipeX'),
       u_blurPx: gl.getUniformLocation(program, 'u_blurPx'),
       u_isMultiply: gl.getUniformLocation(program, 'u_isMultiply'),
@@ -465,8 +503,16 @@ export class WebGLCompositor {
       const brightness = Math.max(0, (fx?.brightness ?? 100) / 100 + pulseBoost);
       const contrast = Math.max(0, (fx?.contrast ?? 100) / 100);
       const saturation = Math.max(0, (fx?.saturation ?? 100) / 100);
-      const hueRad = ((fx?.hue ?? 0) * Math.PI) / 180;
+      const totalHueDeg = (fx?.hue ?? 0) + (fx?.hueShiftDeg ?? 0);
+      const hueRad = (totalHueDeg * Math.PI) / 180;
       const blurPx = Math.min(Math.max(0, fx?.blur ?? 0), item.maxBlurPx);
+      const offsetXPx = ((Number.isFinite(fx?.offsetX) ? fx!.offsetX! : 0) / 100) * cw;
+      const offsetYPx = ((Number.isFinite(fx?.offsetY) ? fx!.offsetY! : 0) / 100) * ch;
+      const scaleX = Math.min(4, Math.max(0.1, Number.isFinite(fx?.scaleX) ? fx!.scaleX! : 1));
+      const scaleY = Math.min(4, Math.max(0.1, Number.isFinite(fx?.scaleY) ? fx!.scaleY! : 1));
+      const rotationRad = ((Number.isFinite(fx?.rotationDeg) ? fx!.rotationDeg! : 0) * Math.PI) / 180;
+      const vignette = Math.min(1, Math.max(0, (Number.isFinite(fx?.vignette) ? fx!.vignette! : 0) / 100));
+      const rgbSplit = Math.min(1, Math.max(0, (Number.isFinite(fx?.rgbSplit) ? fx!.rgbSplit! : 0) / 100)) * 0.05;
 
       let isMultiply = 0;
       if (item.blendMode === 'screen') {
@@ -483,6 +529,10 @@ export class WebGLCompositor {
       if (u.u_texSize) gl.uniform2f(u.u_texSize, item.mediaWidth, item.mediaHeight);
       if (u.u_uvScale) gl.uniform2f(u.u_uvScale, uvScaleX, uvScaleY);
       if (u.u_uvOffset) gl.uniform2f(u.u_uvOffset, uvOffsetX, uvOffsetY);
+      if (u.u_viewportSize) gl.uniform2f(u.u_viewportSize, cw, ch);
+      if (u.u_offsetPx) gl.uniform2f(u.u_offsetPx, offsetXPx, offsetYPx);
+      if (u.u_transformScale) gl.uniform2f(u.u_transformScale, scaleX, scaleY);
+      if (u.u_rotationRad) gl.uniform1f(u.u_rotationRad, rotationRad);
       if (u.u_opacity) gl.uniform1f(u.u_opacity, item.opacity);
       if (u.u_brightness) gl.uniform1f(u.u_brightness, brightness);
       if (u.u_contrast) gl.uniform1f(u.u_contrast, contrast);
@@ -490,6 +540,8 @@ export class WebGLCompositor {
       if (u.u_hueRad) gl.uniform1f(u.u_hueRad, hueRad);
       if (u.u_invert) gl.uniform1f(u.u_invert, fx?.invert ? 1 : 0);
       if (u.u_mirror) gl.uniform1f(u.u_mirror, fx?.mirror ? 1 : 0);
+      if (u.u_vignette) gl.uniform1f(u.u_vignette, vignette);
+      if (u.u_rgbSplit) gl.uniform1f(u.u_rgbSplit, rgbSplit);
       if (u.u_wipeX) gl.uniform1f(u.u_wipeX, item.wipeCutoff);
       if (u.u_blurPx) gl.uniform1f(u.u_blurPx, blurPx);
       if (u.u_isMultiply) gl.uniform1f(u.u_isMultiply, isMultiply);

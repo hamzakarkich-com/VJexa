@@ -285,6 +285,7 @@ mod tests {
             volume: 100.0,
             mute: false,
             loop_enabled: true,
+            ..NativeLayerState::default()
         }
     }
 

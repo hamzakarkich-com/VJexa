@@ -4,6 +4,7 @@ import type {
   CompositorBackend,
   EngineMetrics,
   FitMode,
+  LayerEffects,
   LayerState,
   MediaAsset,
   PerformanceMode,
@@ -14,6 +15,8 @@ import type {
   VisualizerConfig,
   VisualizerSyncFrame,
 } from '../types';
+import type { OutputMappingConfig } from '../lib/outputMapping';
+import { normalizeOutputMapping } from '../lib/outputMapping';
 import {
   DEFAULT_LAYER_EFFECTS,
   DEFAULT_TEXT_CONFIG,
@@ -22,10 +25,13 @@ import {
   buildCanvasFilter,
   captureLiveThumbnail,
   clamp,
+  computeAudioModulatedParams,
   drawTextOverlay,
+  hasActiveAudioMod,
   hasActiveEffects,
   isCrossOriginHttpUrl,
   isTauriAssetProtocolUrl,
+  normalizeAudioMod,
   normalizeBlendMode,
   normalizeLayerEffects,
   normalizeSpeed,
@@ -33,6 +39,7 @@ import {
   normalizeTransitionType,
   normalizeVisualizerConfig,
   uid,
+  type AudioModSignalFrame,
 } from '../lib/media';
 import { broadcastSceneSync } from '../lib/tauriBridge';
 import {
@@ -104,6 +111,7 @@ export class PlaybackEngine {
   private fitMode: FitMode = 'contain';
   private outputWidth = 1920;
   private outputHeight = 1080;
+  private outputMapping: OutputMappingConfig | null = null;
   private onErrorCb?: (message: string) => void;
   private onThumbnailCb?: (path: string, thumbnail: string) => void;
   private capturedThumbPaths = new Set<string>();
@@ -533,6 +541,7 @@ export class PlaybackEngine {
       outputHeight: this.outputHeight,
       fitMode: this.fitMode,
       performanceMode: this.performanceMode,
+      outputMapping: this.outputMapping ?? undefined,
       layers: this.layers.map((l) => ({
         id: l.id,
         name: l.name,
@@ -549,6 +558,7 @@ export class PlaybackEngine {
         loop: l.loop,
         speed: normalizeSpeed(l.speed),
         effects: l.effects ? normalizeLayerEffects(l.effects) : undefined,
+        audioMod: l.audioMod ? normalizeAudioMod(l.audioMod) : undefined,
         textConfig: l.textConfig ? normalizeTextConfig(l.textConfig) : undefined,
         visualizerConfig: l.visualizerConfig
           ? normalizeVisualizerConfig(l.visualizerConfig)
@@ -579,6 +589,10 @@ export class PlaybackEngine {
       }
     }
     return result;
+  }
+
+  public getVisualizerFrames(): Record<string, VisualizerSyncFrame> | undefined {
+    return this.collectVisualizerFrames();
   }
 
   private throttledVisualizerSync(): void {
@@ -684,6 +698,11 @@ export class PlaybackEngine {
     this.outputWidth = Math.round(clamp(width, 320, 7680));
     this.outputHeight = Math.round(clamp(height, 180, 4320));
     this.fitMode = fitMode === 'cover' ? 'cover' : 'contain';
+    this.emit();
+  }
+
+  public setOutputMapping(mapping?: Partial<OutputMappingConfig> | null): void {
+    this.outputMapping = mapping ? normalizeOutputMapping(mapping) : null;
     this.emit();
   }
 
@@ -891,6 +910,7 @@ export class PlaybackEngine {
       inPointSec: clip.inPointSec,
       outPointSec: clip.outPointSec,
       effects: clip.effects ? normalizeLayerEffects(clip.effects) : { ...DEFAULT_LAYER_EFFECTS },
+      audioMod: clip.audioMod ? normalizeAudioMod(clip.audioMod) : undefined,
       textConfig: clip.textConfig ? normalizeTextConfig(clip.textConfig) : undefined,
       visualizerConfig:
         clip.mediaType === 'audio'
@@ -1647,6 +1667,7 @@ export class PlaybackEngine {
         effects: saved.effects
           ? normalizeLayerEffects(saved.effects)
           : { ...DEFAULT_LAYER_EFFECTS },
+        audioMod: saved.audioMod ? normalizeAudioMod(saved.audioMod) : undefined,
         textConfig: saved.textConfig ? normalizeTextConfig(saved.textConfig) : undefined,
         visualizerConfig:
           saved.mediaType === 'audio'
@@ -1818,6 +1839,7 @@ export class PlaybackEngine {
         | 'inPointSec'
         | 'outPointSec'
         | 'effects'
+        | 'audioMod'
         | 'textConfig'
         | 'visualizerConfig'
       >
@@ -1837,6 +1859,9 @@ export class PlaybackEngine {
     if ('outPointSec' in patch) layer.outPointSec = patch.outPointSec;
     if (patch.effects !== undefined) {
       layer.effects = normalizeLayerEffects(patch.effects);
+    }
+    if ('audioMod' in patch) {
+      layer.audioMod = patch.audioMod ? normalizeAudioMod(patch.audioMod) : undefined;
     }
     if (patch.textConfig !== undefined) {
       layer.textConfig = normalizeTextConfig(patch.textConfig);
@@ -2154,6 +2179,7 @@ export class PlaybackEngine {
     const items: WebGLLayerDrawItem[] = [];
     const activeOverlayIds = new Set<string>();
     const maxBlurPx = this.performanceProfile.maxBlurPx;
+    const sharedModFrame = this.resolveModSignalFrame(visible);
 
     for (const layer of visible) {
       const rawFade = clamp(layer.fadeFactor, 0, 1);
@@ -2163,7 +2189,13 @@ export class PlaybackEngine {
             ? 0
             : (rawFade - 0.5) * 2
           : rawFade;
-      const alpha = clamp((clamp(layer.opacity, 0, 100) / 100) * masterOp * effectiveFade, 0, 1);
+      const baseAlpha = clamp((clamp(layer.opacity, 0, 100) / 100) * masterOp * effectiveFade, 0, 1);
+      if (baseAlpha <= 0.001) continue;
+      const { alpha, effects: effectiveEffects } = this.resolveLayerAudioMod(
+        layer,
+        baseAlpha,
+        sharedModFrame
+      );
       if (alpha <= 0.001) continue;
 
       const wipeCutoff =
@@ -2241,7 +2273,7 @@ export class PlaybackEngine {
               : el.currentTime,
           opacity: alpha,
           blendMode,
-          effects: layer.effects,
+          effects: effectiveEffects,
           wipeCutoff,
           audioPulse: pulse,
           maxBlurPx,
@@ -2257,7 +2289,7 @@ export class PlaybackEngine {
           frameToken: null,
           opacity: alpha,
           blendMode,
-          effects: layer.effects,
+          effects: effectiveEffects,
           wipeCutoff,
           audioPulse: pulse,
           maxBlurPx,
@@ -2336,6 +2368,7 @@ export class PlaybackEngine {
     const supportsFilter = 'filter' in ctx;
     const maxBlurPx = this.performanceProfile.maxBlurPx;
     const activeOverlayIds = new Set<string>();
+    const sharedModFrame = this.resolveModSignalFrame(visible);
 
     for (const layer of visible) {
       const rawFade = clamp(layer.fadeFactor, 0, 1);
@@ -2345,7 +2378,13 @@ export class PlaybackEngine {
             ? 0
             : (rawFade - 0.5) * 2
           : rawFade;
-      const alpha = (clamp(layer.opacity, 0, 100) / 100) * masterOp * effectiveFade;
+      const baseAlpha = (clamp(layer.opacity, 0, 100) / 100) * masterOp * effectiveFade;
+      if (baseAlpha <= 0.001) continue;
+      const { alpha, effects: effectiveEffects } = this.resolveLayerAudioMod(
+        layer,
+        baseAlpha,
+        sharedModFrame
+      );
       if (alpha <= 0.001) continue;
 
       if (layer.mediaType === 'text') {
@@ -2435,23 +2474,33 @@ export class PlaybackEngine {
         this.transitionType === 'additive' && rawFade < 0.999
           ? 'lighter'
           : blendModeToCompositeOp(layer.blendMode);
-      const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(layer.effects));
+      const fxSource = effectiveEffects;
+      const needsFilter = supportsFilter && (pulse > 0.01 || hasActiveEffects(fxSource));
       let filterStr = 'none';
       if (needsFilter) {
-        const fx = layer.effects;
-        const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
+        const fx = fxSource;
+        const fKey = `${fx?.brightness ?? 100}|${fx?.contrast ?? 100}|${fx?.saturation ?? 100}|${fx?.hue ?? 0}|${fx?.hueShiftDeg ?? 0}|${fx?.blur ?? 0}|${fx?.invert ? 1 : 0}|${Math.round(pulse * 100)}|${maxBlurPx}`;
         const cached = this.filterCache.get(layer.id);
         if (cached && cached.key === fKey) {
           filterStr = cached.value;
         } else {
-          filterStr = buildCanvasFilter(layer.effects, pulse, maxBlurPx);
+          filterStr = buildCanvasFilter(fxSource, pulse, maxBlurPx);
           this.filterCache.set(layer.id, { key: fKey, value: filterStr });
         }
       } else {
         this.filterCache.delete(layer.id);
       }
       const applyFilter = supportsFilter && filterStr !== 'none';
-      const mirror = Boolean(layer.effects?.mirror);
+      const mirror = Boolean(fxSource?.mirror);
+      const offsetX = Number.isFinite(fxSource?.offsetX) ? fxSource!.offsetX! : 0;
+      const offsetY = Number.isFinite(fxSource?.offsetY) ? fxSource!.offsetY! : 0;
+      const scaleX = Number.isFinite(fxSource?.scaleX) ? clamp(fxSource!.scaleX!, 0.1, 4) : 1;
+      const scaleY = Number.isFinite(fxSource?.scaleY) ? clamp(fxSource!.scaleY!, 0.1, 4) : 1;
+      const rotationDeg = Number.isFinite(fxSource?.rotationDeg) ? fxSource!.rotationDeg! : 0;
+      const vignette = Number.isFinite(fxSource?.vignette) ? clamp(fxSource!.vignette! / 100, 0, 1) : 0;
+      const hasTransform =
+        offsetX !== 0 || offsetY !== 0 || scaleX !== 1 || scaleY !== 1 || rotationDeg !== 0;
+      const hasVignette = vignette > 0.001;
       const clampedAlpha = clamp(alpha, 0, 1);
 
       const baseScale =
@@ -2464,7 +2513,14 @@ export class PlaybackEngine {
       const dx = (cw - drawW) / 2;
       const dy = (ch - drawH) / 2;
 
-      const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999 || applyFilter || mirror;
+      const needsState =
+        needsWipeClip ||
+        compositeOp !== 'source-over' ||
+        clampedAlpha < 0.999 ||
+        applyFilter ||
+        mirror ||
+        hasTransform ||
+        hasVignette;
       if (needsState) {
         ctx.save();
         if (needsWipeClip) {
@@ -2481,13 +2537,39 @@ export class PlaybackEngine {
         if (applyFilter) {
           ctx.filter = filterStr;
         }
-        if (mirror) {
-          ctx.translate(cw, 0);
-          ctx.scale(-1, 1);
-        }
-        ctx.drawImage(drawSource, dx, dy, drawW, drawH);
-        if (applyFilter) {
-          ctx.filter = 'none';
+        if (hasTransform || mirror) {
+          ctx.translate(cw * 0.5 + (offsetX / 100) * cw, ch * 0.5 + (offsetY / 100) * ch);
+          if (rotationDeg !== 0) {
+            ctx.rotate((rotationDeg * Math.PI) / 180);
+          }
+          ctx.scale((mirror ? -1 : 1) * scaleX, scaleY);
+          ctx.drawImage(drawSource, -drawW / 2, -drawH / 2, drawW, drawH);
+          if (applyFilter) {
+            ctx.filter = 'none';
+          }
+          if (hasVignette && typeof ctx.createRadialGradient === 'function') {
+            const outerR = Math.hypot(drawW, drawH) * 0.5;
+            const grad = ctx.createRadialGradient(0, 0, outerR * 0.28, 0, 0, outerR);
+            grad.addColorStop(0, 'rgba(0,0,0,0)');
+            grad.addColorStop(1, `rgba(0,0,0,${vignette.toFixed(3)})`);
+            ctx.fillStyle = grad;
+            ctx.fillRect(-drawW / 2, -drawH / 2, drawW, drawH);
+          }
+        } else {
+          ctx.drawImage(drawSource, dx, dy, drawW, drawH);
+          if (applyFilter) {
+            ctx.filter = 'none';
+          }
+          if (hasVignette && typeof ctx.createRadialGradient === 'function') {
+            const cx = cw * 0.5;
+            const cy = ch * 0.5;
+            const outerR = Math.hypot(drawW, drawH) * 0.5;
+            const grad = ctx.createRadialGradient(cx, cy, outerR * 0.28, cx, cy, outerR);
+            grad.addColorStop(0, 'rgba(0,0,0,0)');
+            grad.addColorStop(1, `rgba(0,0,0,${vignette.toFixed(3)})`);
+            ctx.fillStyle = grad;
+            ctx.fillRect(dx, dy, drawW, drawH);
+          }
         }
         ctx.restore();
       } else {
@@ -2512,6 +2594,62 @@ export class PlaybackEngine {
       culledCount,
       typeof performance !== 'undefined' ? performance.now() - start : 0
     );
+  }
+
+  private resolveModSignalFrame(visible: ReadonlyArray<LayerState>): AudioModSignalFrame | null {
+    const needsMod = visible.some((l) => hasActiveAudioMod(l.audioMod));
+    if (!needsMod) return null;
+    const frames = this.collectVisualizerFrames();
+    if (frames) {
+      const first = Object.values(frames)[0];
+      if (first) return first;
+    }
+    if (this.micVisualizerFrame) return this.micVisualizerFrame;
+    if (this.audioPulse > 0.001) {
+      const p = clamp(this.audioPulse, 0, 1);
+      return {
+        bass: p,
+        mid: p * 0.7,
+        high: p * 0.4,
+        energy: p,
+        beat: p > 0.65 ? (p - 0.65) / 0.35 : 0,
+      };
+    }
+    return null;
+  }
+
+  private resolveLayerAudioMod(
+    layer: LayerState,
+    baseAlpha: number,
+    frame: AudioModSignalFrame | null
+  ): { alpha: number; effects: LayerEffects | undefined } {
+    if (!frame || !hasActiveAudioMod(layer.audioMod)) {
+      return { alpha: baseAlpha, effects: layer.effects };
+    }
+    const baseFx = layer.effects ?? DEFAULT_LAYER_EFFECTS;
+    const modulated = computeAudioModulatedParams(
+      {
+        opacity: baseAlpha * 100,
+        scaleX: baseFx.scaleX ?? 1,
+        scaleY: baseFx.scaleY ?? 1,
+        rotationDeg: baseFx.rotationDeg ?? 0,
+        hueShiftDeg: baseFx.hueShiftDeg ?? 0,
+        rgbSplit: baseFx.rgbSplit ?? 0,
+      },
+      layer.audioMod,
+      frame
+    );
+    return {
+      alpha: clamp(modulated.opacity / 100, 0, 1),
+      effects: {
+        ...baseFx,
+        scaleX: modulated.scaleX,
+        scaleY: modulated.scaleY,
+        rotationDeg: modulated.rotationDeg,
+        hueShiftDeg: modulated.hueShiftDeg,
+        rgbSplit: modulated.rgbSplit,
+      },
+    };
   }
 
   public dispose(): void {

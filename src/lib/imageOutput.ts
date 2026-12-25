@@ -1,5 +1,6 @@
 import type { FitMode, LayerEffects, SceneSyncMessage, TextLayerConfig } from '../types';
-import { hasActiveEffects } from './media';
+import { hasActiveAudioMod, hasActiveEffects } from './media';
+import { isIdentityOutputMapping } from './outputMapping';
 
 /**
  * Returns the layer ID when the scene consists of a single clean video OR image
@@ -7,7 +8,12 @@ import { hasActiveEffects } from './media';
  * HTML element (`<video>` or `<img>`) with zero per-frame redraw/scaling overhead.
  */
 export function getDirectMediaLayerId(snapshot: SceneSyncMessage): string | null {
-  if (snapshot.blackout || snapshot.flashActive || (snapshot.audioPulse ?? 0) > 0.01) {
+  if (
+    snapshot.blackout ||
+    snapshot.flashActive ||
+    (snapshot.audioPulse ?? 0) > 0.01 ||
+    !isIdentityOutputMapping(snapshot.outputMapping)
+  ) {
     return null;
   }
   if ((snapshot.masterOpacity ?? 100) < 99.9) {
@@ -46,6 +52,48 @@ export function hasVisibleImageLayer(
 ): boolean {
   return layers.some(
     (l) => l.enabled && l.mediaType === 'image' && l.opacity > 0.001 && l.fadeFactor > 0.001
+  );
+}
+
+const NATIVE_STATIC_IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp)$/i;
+const REMOTE_OR_VIRTUAL_URI_RE = /^(data|blob|https?|asset):/i;
+
+/**
+ * Returns true when an image layer points to a local static file supported by
+ * the native Rust D3D11 image loader (`png`, `jpg`, `jpeg`, `webp`, `bmp`).
+ * Animated `.gif` files and remote/data/blob URLs stay on WebView2 Output.
+ */
+export function isNativeD3d11StaticImageLayer(layer: {
+  mediaType: string;
+  path?: string;
+}): boolean {
+  if (layer.mediaType !== 'image') return false;
+  const trimmed = (layer.path ?? '').trim();
+  if (!trimmed || REMOTE_OR_VIRTUAL_URI_RE.test(trimmed)) return false;
+  return NATIVE_STATIC_IMAGE_EXT_RE.test(trimmed);
+}
+
+/**
+ * Returns true when an enabled, visible image layer cannot be decoded natively
+ * by D3D11 (e.g. animated `.gif`, missing path, or `data:`/`blob:`/`http:` URL)
+ * and therefore requires WebView2 Output.
+ */
+export function hasNonNativeD3d11ImageLayer(
+  layers: ReadonlyArray<{
+    enabled: boolean;
+    mediaType: string;
+    opacity: number;
+    fadeFactor: number;
+    path?: string;
+  }>
+): boolean {
+  return layers.some(
+    (l) =>
+      l.enabled &&
+      l.mediaType === 'image' &&
+      l.opacity > 0.001 &&
+      l.fadeFactor > 0.001 &&
+      !isNativeD3d11StaticImageLayer(l)
   );
 }
 
@@ -411,6 +459,14 @@ function serializeEffects(fx?: LayerEffects): string {
     Math.round(fx.blur * 10),
     fx.invert ? 1 : 0,
     fx.mirror ? 1 : 0,
+    Math.round((fx.offsetX ?? 0) * 10),
+    Math.round((fx.offsetY ?? 0) * 10),
+    Math.round((fx.scaleX ?? 1) * 100),
+    Math.round((fx.scaleY ?? 1) * 100),
+    Math.round((fx.rotationDeg ?? 0) * 10),
+    Math.round(fx.hueShiftDeg ?? 0),
+    Math.round(fx.vignette ?? 0),
+    Math.round(fx.rgbSplit ?? 0),
   ].join(',');
 }
 
@@ -471,6 +527,9 @@ export function computeSceneVisualSignature(snapshot: SceneSyncMessage): string 
       Math.round(l.fadeFactor * 1000),
       l.fadingOut ? 1 : 0,
       serializeEffects(l.effects),
+      hasActiveAudioMod(l.audioMod)
+        ? `${l.audioMod!.source},${l.audioMod!.opacityAmount},${l.audioMod!.scaleAmount},${l.audioMod!.rotationDegAmount},${l.audioMod!.hueShiftDegAmount},${l.audioMod!.rgbSplitAmount}`
+        : '',
       l.mediaType === 'text' ? serializeText(l.textConfig) : '',
       l.mediaType === 'audio' && l.visualizerConfig
         ? `${l.visualizerConfig.mode},${l.visualizerConfig.source},${l.visualizerConfig.primaryColor},${l.visualizerConfig.secondaryColor},${l.visualizerConfig.sensitivity},${l.visualizerConfig.thickness},${l.visualizerConfig.glow ? 1 : 0},${l.visualizerConfig.offsetX ?? 0},${l.visualizerConfig.offsetY ?? 0},${l.visualizerConfig.scale ?? 1}`

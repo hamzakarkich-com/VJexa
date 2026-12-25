@@ -73,6 +73,39 @@ export interface LayerEffects {
   blur: number;
   invert: boolean;
   mirror: boolean;
+  /** Horizontal position offset percentage (-100..100, default 0) */
+  offsetX?: number;
+  /** Vertical position offset percentage (-100..100, default 0) */
+  offsetY?: number;
+  /** Horizontal scale multiplier (0.1..4, default 1) */
+  scaleX?: number;
+  /** Vertical scale multiplier (0.1..4, default 1) */
+  scaleY?: number;
+  /** Clockwise rotation in degrees (-360..360, default 0) */
+  rotationDeg?: number;
+  /** Relative hue shift in degrees (-180..180, default 0) */
+  hueShiftDeg?: number;
+  /** Radial vignette darkening strength (0..100, default 0) */
+  vignette?: number;
+  /** Horizontal RGB chromatic aberration split (0..100, default 0) */
+  rgbSplit?: number;
+}
+
+export type AudioModSource = 'bass' | 'mid' | 'high' | 'energy' | 'beat';
+
+export interface AudioModConfig {
+  enabled: boolean;
+  source: AudioModSource;
+  /** 0..1 opacity envelope depth (default 0) */
+  opacityAmount: number;
+  /** 0..1 additive scale boost depth (default 0) */
+  scaleAmount: number;
+  /** -90..90 deg rotation swing (default 0) */
+  rotationDegAmount: number;
+  /** -180..180 deg hue shift swing (default 0) */
+  hueShiftDegAmount: number;
+  /** 0..1 additive RGB split depth (default 0) */
+  rgbSplitAmount: number;
 }
 
 export interface TextLayerConfig {
@@ -157,6 +190,7 @@ export interface Clip {
   /** Optional loop end time in seconds */
   outPointSec?: number;
   effects?: LayerEffects;
+  audioMod?: AudioModConfig;
   colorTag?: ColorTag;
   textConfig?: TextLayerConfig;
   visualizerConfig?: VisualizerConfig;
@@ -196,6 +230,7 @@ export interface LayerState {
   inPointSec?: number;
   outPointSec?: number;
   effects?: LayerEffects;
+  audioMod?: AudioModConfig;
   textConfig?: TextLayerConfig;
   visualizerConfig?: VisualizerConfig;
   positionMs: number;
@@ -227,6 +262,7 @@ export interface OutputSettings {
   /** 0.2..3.0 (default 1.0) */
   audioInputSensitivity?: number;
   askAudioDeviceOnStart?: boolean;
+  outputMapping?: import('./lib/outputMapping').OutputMappingConfig;
 }
 
 export interface MonitorInfo {
@@ -258,6 +294,8 @@ export interface NativeRendererDiagnostics {
   droppedLateFrames: number;
   deviceLostRecoveries: number;
   lastFrameFormat: string | null;
+  visualizerShaderReady?: boolean;
+  visualizerError?: string | null;
   lastError: string | null;
 }
 
@@ -376,6 +414,7 @@ export interface ProjectData {
       inPointSec?: number;
       outPointSec?: number;
       effects?: LayerEffects;
+      audioMod?: AudioModConfig;
       colorTag?: ColorTag;
       textConfig?: TextLayerConfig;
       visualizerConfig?: VisualizerConfig;
@@ -397,6 +436,7 @@ export interface ProjectData {
     mute: boolean;
     speed?: number;
     effects?: LayerEffects;
+    audioMod?: AudioModConfig;
     textConfig?: TextLayerConfig;
     visualizerConfig?: VisualizerConfig;
   }>;
@@ -428,6 +468,7 @@ export interface SceneSyncMessage {
     loop: boolean;
     speed?: number;
     effects?: LayerEffects;
+    audioMod?: AudioModConfig;
     textConfig?: TextLayerConfig;
     visualizerConfig?: VisualizerConfig;
     positionMs: number;
@@ -443,6 +484,7 @@ export interface SceneSyncMessage {
   outputHeight?: number;
   fitMode?: FitMode;
   performanceMode?: PerformanceMode;
+  outputMapping?: import('./lib/outputMapping').OutputMappingConfig;
 }
 
 export type AnnouncementSeverity = 'info' | 'feature' | 'warning' | 'maintenance';

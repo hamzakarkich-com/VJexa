@@ -52,6 +52,8 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  AudioModConfig,
+  AudioModSource,
   AutosaveRecord,
   AvailableUpdateInfo,
   BlendMode,
@@ -81,6 +83,7 @@ import {
   APP_DISPLAY_VERSION,
   APP_VERSION,
   BLEND_MODES,
+  DEFAULT_AUDIO_MOD,
   DEFAULT_LAYER_EFFECTS,
   DEFAULT_TEXT_CONFIG,
   DEFAULT_VISUALIZER_CONFIG,
@@ -99,10 +102,13 @@ import {
   getExtension,
   getFileName,
   getFolderName,
-  hasActiveEffects,
+  hasActiveAudioMod,
+  hasActiveColorEffects,
+  hasActiveTransform,
   loadAutosave,
   loadLocalPreferences,
   loadRecentProjects,
+  normalizeAudioMod,
   normalizeComputeMode,
   normalizeLayerEffects,
   normalizePermissions,
@@ -122,6 +128,12 @@ import {
   stripExtension,
   uid,
 } from './lib/media';
+import {
+  DEFAULT_OUTPUT_MAPPING,
+  isIdentityOutputMapping,
+  normalizeOutputMapping,
+  type OutputMappingConfig,
+} from './lib/outputMapping';
 import {
   eventToKeyString,
   loadShortcuts,
@@ -155,7 +167,9 @@ import {
   nativeRendererSetBlackout,
   nativeRendererSetEffects,
   nativeRendererSetFit,
+  nativeRendererSetOutputMapping,
   nativeRendererSyncClock,
+  nativeRendererSyncVisualizers,
   nativeResolveMediaPermissionRequest,
   nativeSavePreferences,
   nativeSaveProjectFile,
@@ -172,12 +186,22 @@ import {
 } from './lib/tauriBridge';
 import {
   D3d11IpcQueue,
+  VISUALIZER_SYNC_INTERVAL_LOW_END_MS,
+  VISUALIZER_SYNC_INTERVAL_MS,
+  buildD3d11EffectsPayload,
+  buildNativeMultiLayerState,
+  buildNativeVisualizerPayloads,
   classifyD3d11HealthStatus,
   createD3d11SyncCache,
   planD3d11Sync,
+  shouldSendVisualizerSync,
   type D3d11SyncCache,
 } from './lib/d3d11Sync';
-import { hasVisibleAudioLayer, hasVisibleImageLayer } from './lib/imageOutput';
+import {
+  hasNonNativeD3d11ImageLayer,
+  hasVisibleAudioLayer,
+  isNativeD3d11StaticImageLayer,
+} from './lib/imageOutput';
 import { resolvePerformanceProfile, resolvePreviewConfig } from './lib/performance';
 import { PlaybackEngine } from './engine/PlaybackEngine';
 import { SceneCanvas } from './components/SceneCanvas';
@@ -338,6 +362,7 @@ function VJexaStudio() {
   const [outputOpen, setOutputOpen] = useState(false);
   const [nativeOutputActive, setNativeOutputActive] = useState(false);
   const [d3d11OutputActive, setD3d11OutputActive] = useState(false);
+  const [d3d11VisualizerReady, setD3d11VisualizerReady] = useState(false);
 
   // Audio-reactive, BPM, MIDI & overlay tool states
   const [bpm, setBpm] = useState(0);
@@ -347,7 +372,10 @@ function VJexaStudio() {
   const [audioInputPrompt, setAudioInputPrompt] = useState<{
     warningMessage: string | null;
   } | null>(null);
+  const [showTransform, setShowTransform] = useState(false);
   const [showEffects, setShowEffects] = useState(false);
+  const [showAudioMod, setShowAudioMod] = useState(false);
+  const [showOutputMapping, setShowOutputMapping] = useState(false);
   const [showTextSettings, setShowTextSettings] = useState(true);
   const [showVisualizerSettings, setShowVisualizerSettings] = useState(true);
   const [cameraDialogOpen, setCameraDialogOpen] = useState(false);
@@ -441,6 +469,9 @@ function VJexaStudio() {
   const outputOpenRef = useRef(false);
   const nativeOutputActiveRef = useRef(false);
   const d3d11OutputActiveRef = useRef(false);
+  const d3d11VisualizerReadyRef = useRef(false);
+  const d3d11VisualizerLastSentAtRef = useRef(0);
+  const d3d11VisualizerHadLayersRef = useRef(false);
   const outputMetricsRef = useRef<OutputMetricsPayload | null>(null);
   const d3d11ImageFallbackRef = useRef(false);
   const settingsRef = useRef<OutputSettings>(initialSettings);
@@ -481,6 +512,10 @@ function VJexaStudio() {
   useEffect(() => {
     d3d11OutputActiveRef.current = d3d11OutputActive;
   }, [d3d11OutputActive]);
+
+  useEffect(() => {
+    d3d11VisualizerReadyRef.current = d3d11VisualizerReady;
+  }, [d3d11VisualizerReady]);
 
   useEffect(() => {
     outputOpenRef.current = outputOpen;
@@ -830,6 +865,7 @@ function VJexaStudio() {
     engine.setHostContainer(hiddenHostRef.current);
     engine.setErrorHandler((msg) => showStatus(msg, 7000));
     engine.setOutputConfig(settings.width, settings.height, settings.fitMode);
+    engine.setOutputMapping(settings.outputMapping);
     engine.setPerformanceMode(settings.performanceMode ?? 'auto');
     engine.setMaxLayers(settings.maxLayers);
     engine.setFadeMs(fadeMs);
@@ -863,12 +899,16 @@ function VJexaStudio() {
         d3d11IpcQueueRef.current.invalidate();
         nativeOutputActiveRef.current = false;
         d3d11OutputActiveRef.current = false;
+        d3d11VisualizerReadyRef.current = false;
+        d3d11VisualizerHadLayersRef.current = false;
+        d3d11VisualizerLastSentAtRef.current = 0;
         d3d11ImageFallbackRef.current = false;
         d3d11SyncCacheRef.current = createD3d11SyncCache();
         d3d11MultiLayerSigRef.current = '';
         outputOpenRef.current = false;
         setNativeOutputActive(false);
         setD3d11OutputActive(false);
+        setD3d11VisualizerReady(false);
         setOutputOpen(false);
         if (wasD3d11) {
           void d3d11IpcQueueRef.current.enqueueForce(async () => {
@@ -936,12 +976,20 @@ function VJexaStudio() {
             return;
           }
           const health = classifyD3d11HealthStatus(rStatus);
-          if (health === 'healthy') return;
+          if (health === 'healthy') {
+            const nextVizReady = Boolean(rStatus?.visualizerShaderReady);
+            if (nextVizReady !== d3d11VisualizerReadyRef.current) {
+              d3d11VisualizerReadyRef.current = nextVizReady;
+              setD3d11VisualizerReady(nextVizReady);
+            }
+            return;
+          }
 
           d3d11ImageFallbackRef.current = true;
           d3d11IpcQueueRef.current.invalidate();
           try {
             await d3d11IpcQueueRef.current.enqueueForce(async () => {
+              await nativeRendererSyncVisualizers([]);
               await nativeRendererCloseOutput().catch(() => {});
               await nativeStopMultiLayers();
               await nativeEngineControl({ type: 'stop' });
@@ -950,7 +998,11 @@ function VJexaStudio() {
             d3d11SyncCacheRef.current = createD3d11SyncCache();
             d3d11MultiLayerSigRef.current = '';
             d3d11OutputActiveRef.current = false;
+            d3d11VisualizerReadyRef.current = false;
+            d3d11VisualizerHadLayersRef.current = false;
+            d3d11VisualizerLastSentAtRef.current = 0;
             setD3d11OutputActive(false);
+            setD3d11VisualizerReady(false);
 
             if (health === 'closed-externally') {
               outputControllerRef.current.clearPending();
@@ -1010,24 +1062,20 @@ function VJexaStudio() {
       return;
     }
 
-    // Native D3D11 renders video layers natively (single- and multi-layer).
-    // When an image or audio visualizer layer becomes visible, cleanly switch to
-    // WebView2 Output (direct <img> fast-path + pre-scaled image cache + Canvas2D
-    // visualizer) instead of showing a blank/black screen.
-    const needsWebViewOutput = hasVisibleImageLayer(layers) || hasVisibleAudioLayer(layers);
-    if (needsWebViewOutput) {
+    // Native D3D11 renders video layers and local static image layers (png/jpg/webp/bmp).
+    // When an audio visualizer or non-native image (e.g. animated .gif) becomes visible,
+    // cleanly switch to WebView2 Output instead of showing a blank/black screen.
+    const triggerWebViewFallback = (reasonLabel: string) => {
       if (d3d11ImageFallbackRef.current) return;
       d3d11ImageFallbackRef.current = true;
       d3d11IpcQueueRef.current.invalidate();
-      const reasonLabel = hasVisibleAudioLayer(layers)
-        ? 'audio visualizer layers'
-        : 'image layers';
       const targetMonitorId = settings.selectedMonitorId;
       const outW = settings.width;
       const outH = settings.height;
       void (async () => {
         try {
           await d3d11IpcQueueRef.current.enqueueForce(async () => {
+            await nativeRendererSyncVisualizers([]);
             await nativeRendererCloseOutput().catch(() => {});
             await nativeStopMultiLayers();
             await nativeEngineControl({ type: 'stop' });
@@ -1036,7 +1084,11 @@ function VJexaStudio() {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
           d3d11MultiLayerSigRef.current = '';
           d3d11OutputActiveRef.current = false;
+          d3d11VisualizerReadyRef.current = false;
+          d3d11VisualizerHadLayersRef.current = false;
+          d3d11VisualizerLastSentAtRef.current = 0;
           setD3d11OutputActive(false);
+          setD3d11VisualizerReady(false);
           const opened = await nativeOpenOutputWindow(
             targetMonitorId,
             outW,
@@ -1054,7 +1106,7 @@ function VJexaStudio() {
               if (nativeOutputActiveRef.current) engine.pushSyncSnapshot(true);
             }, 250);
             showStatus(
-              `Direct3D 11 does not support ${reasonLabel} yet — switched to WebView2 Output`,
+              `Direct3D 11 does not support ${reasonLabel} — switched to WebView2 Output`,
               6000
             );
           } else {
@@ -1063,7 +1115,7 @@ function VJexaStudio() {
             setNativeOutputActive(false);
             setOutputOpen(false);
             showStatus(
-              `Direct3D 11 does not support ${reasonLabel} yet — could not open WebView2 Output`,
+              `Direct3D 11 does not support ${reasonLabel} — could not open WebView2 Output`,
               6000
             );
           }
@@ -1071,17 +1123,36 @@ function VJexaStudio() {
           d3d11ImageFallbackRef.current = false;
         }
       })();
+    };
+
+    const nonNativeImageVisible = hasNonNativeD3d11ImageLayer(layers);
+    const audioVisible = hasVisibleAudioLayer(layers);
+    if (nonNativeImageVisible || (audioVisible && !d3d11VisualizerReady)) {
+      triggerWebViewFallback(
+        nonNativeImageVisible
+          ? 'animated or non-local image layers yet'
+          : 'audio visualizer shader initialization on this GPU'
+      );
       return;
     }
 
     const activeVideoLayers = [...layers]
       .filter((l) => l.enabled && l.mediaType === 'video' && Boolean(l.path))
       .sort((a, b) => a.zIndex - b.zIndex);
+    const activeNativeImageLayers = [...layers]
+      .filter((l) => l.enabled && isNativeD3d11StaticImageLayer(l))
+      .sort((a, b) => a.zIndex - b.zIndex);
+    const activeNativeLayers = [...activeVideoLayers, ...activeNativeImageLayers].sort(
+      (a, b) => a.zIndex - b.zIndex || a.id.localeCompare(b.id)
+    );
 
-    // Phase 2 multi-layer path: when 2+ video layers are visible, route all active
-    // video layers through the deduplicated native SourceDecoderPool + D3D11 compositor
-    // and avoid spawning a duplicate single-layer decoder.
-    if (activeVideoLayers.length >= 2) {
+    const liveVizFrames = engine.getVisualizerFrames();
+    const liveAudioFrame = liveVizFrames ? Object.values(liveVizFrames)[0] ?? null : null;
+
+    // Multi-layer native path: route 2+ video layers OR any scene containing native
+    // static image layers through SourceDecoderPool + D3D11 compositor so image+video
+    // layers blend cleanly in exact z-order without duplicate single-layer decoders.
+    if (activeVideoLayers.length >= 2 || activeNativeImageLayers.length > 0) {
       const queue = d3d11IpcQueueRef.current;
       const epoch = queue.currentEpoch();
       const sig = JSON.stringify({
@@ -1092,16 +1163,38 @@ function VJexaStudio() {
         width: settings.width,
         height: settings.height,
         fitMode: settings.fitMode,
-        layers: activeVideoLayers.map((l) => [
-          l.id,
-          l.path,
-          l.zIndex,
-          l.playing,
-          l.loop,
-          Math.round(l.opacity * 100),
-          Math.round(l.fadeFactor * 1000),
-          l.blendMode,
-        ]),
+        layers: activeNativeLayers.map((l) => {
+          const fx = normalizeLayerEffects(l.effects);
+          const am = hasActiveAudioMod(l.audioMod) ? normalizeAudioMod(l.audioMod) : null;
+          return [
+            l.id,
+            l.mediaType,
+            l.path,
+            l.zIndex,
+            l.playing,
+            l.loop,
+            Math.round(l.opacity * 100),
+            Math.round(l.fadeFactor * 1000),
+            l.blendMode,
+            Math.round((fx.offsetX ?? 0) * 10),
+            Math.round((fx.offsetY ?? 0) * 10),
+            Math.round((fx.scaleX ?? 1) * 100),
+            Math.round((fx.scaleY ?? 1) * 100),
+            Math.round((fx.rotationDeg ?? 0) * 10),
+            fx.brightness,
+            fx.contrast,
+            fx.saturation,
+            fx.hue,
+            fx.hueShiftDeg ?? 0,
+            fx.vignette ?? 0,
+            fx.rgbSplit ?? 0,
+            fx.invert ? 1 : 0,
+            fx.mirror ? 1 : 0,
+            am
+              ? `${am.source}:${am.opacityAmount}:${am.scaleAmount}:${am.rotationDegAmount}:${am.hueShiftDegAmount}:${am.rgbSplitAmount}:${Math.round((liveAudioFrame?.bass ?? 0) * 50)}:${Math.round((liveAudioFrame?.mid ?? 0) * 50)}:${Math.round((liveAudioFrame?.high ?? 0) * 50)}`
+              : '',
+          ];
+        }),
       });
       if (sig !== d3d11MultiLayerSigRef.current) {
         const wasSingleLayer = d3d11SyncCacheRef.current.media !== null;
@@ -1111,22 +1204,8 @@ function VJexaStudio() {
           if (wasSingleLayer) {
             await nativeEngineControl({ type: 'stop' });
           }
-          await nativeSyncMultiLayers({
-            layers: activeVideoLayers.map((l) => ({
-              id: l.id,
-              name: l.name,
-              media_type: l.mediaType,
-              path: l.path,
-              z_index: l.zIndex,
-              enabled: l.enabled,
-              playing: l.playing,
-              opacity: l.opacity,
-              fade_factor: l.fadeFactor,
-              blend_mode: l.blendMode,
-              volume: l.volume,
-              mute: l.mute,
-              loop_enabled: l.loop,
-            })),
+          const poolStatus = await nativeSyncMultiLayers({
+            layers: activeNativeLayers.map((l) => buildNativeMultiLayerState(l, liveAudioFrame)),
             blackout,
             master_opacity: masterOpacity,
             master_volume: masterVolume,
@@ -1135,6 +1214,13 @@ function VJexaStudio() {
             output_height: settings.height,
             fit_mode: settings.fitMode === 'cover' ? 'cover' : 'contain',
           });
+          if (
+            poolStatus?.requires_webview2_overlay &&
+            epoch === queue.currentEpoch() &&
+            d3d11OutputActiveRef.current
+          ) {
+            triggerWebViewFallback(poolStatus.fallback_reason || 'one or more active layers');
+          }
         }, epoch);
       }
       return;
@@ -1155,21 +1241,12 @@ function VJexaStudio() {
           Math.min(1, (topVideo.opacity / 100) * (masterOpacity / 100) * topVideo.fadeFactor)
         )
       : 0;
-    const fx = topVideo?.effects;
     const plan = planD3d11Sync(
       d3d11SyncCacheRef.current,
       {
         blackout,
         fitCover: settings.fitMode === 'cover',
-        effects: {
-          opacity: effOpacity,
-          brightness: (fx?.brightness ?? 100) / 100,
-          contrast: (fx?.contrast ?? 100) / 100,
-          saturation: (fx?.saturation ?? 100) / 100,
-          invert: Boolean(fx?.invert),
-          mirrorX: Boolean(fx?.mirror),
-          blendMode: topVideo?.blendMode ?? 'normal',
-        },
+        effects: buildD3d11EffectsPayload(topVideo, effOpacity, liveAudioFrame),
         topVideo: topVideo
           ? {
               path: topVideo.path,
@@ -1245,6 +1322,7 @@ function VJexaStudio() {
     }
   }, [
     d3d11OutputActive,
+    d3d11VisualizerReady,
     layers,
     blackout,
     masterOpacity,
@@ -1257,6 +1335,91 @@ function VJexaStudio() {
     settings.height,
     engine,
     showStatus,
+  ]);
+
+  // Sync 4-corner output mapping to the native D3D11 presenter independently of decoder pool sync.
+  useEffect(() => {
+    if (!d3d11OutputActive) return;
+    const mapping = normalizeOutputMapping(settings.outputMapping);
+    void nativeRendererSetOutputMapping(mapping);
+  }, [d3d11OutputActive, settings.outputMapping]);
+
+  // Stream compact audio visualizer frames (~30 Hz standard, ~25 Hz low-end) directly
+  // into the native D3D11 instanced visualizer pass while active and shader-ready.
+  useEffect(() => {
+    if (!d3d11OutputActive || !d3d11VisualizerReady) {
+      if (d3d11VisualizerHadLayersRef.current && d3d11OutputActiveRef.current) {
+        d3d11VisualizerHadLayersRef.current = false;
+        d3d11VisualizerLastSentAtRef.current = 0;
+        void nativeRendererSyncVisualizers([]);
+      }
+      return;
+    }
+
+    const lowEndTier = resolvePerformanceProfile(settings.performanceMode).tier === 'low-end';
+    const intervalMs = lowEndTier
+      ? VISUALIZER_SYNC_INTERVAL_LOW_END_MS
+      : VISUALIZER_SYNC_INTERVAL_MS;
+    let inFlight = false;
+    let cancelled = false;
+
+    const pushFrames = (forceClear: boolean) => {
+      if (cancelled || inFlight || !d3d11OutputActiveRef.current || !d3d11VisualizerReadyRef.current) {
+        return;
+      }
+      const currentLayers = engine.getLayers();
+      const payloads = buildNativeVisualizerPayloads(
+        currentLayers,
+        engine.getVisualizerFrames(),
+        { blackout, masterOpacity }
+      );
+      if (payloads.length === 0) {
+        if (d3d11VisualizerHadLayersRef.current || forceClear) {
+          d3d11VisualizerHadLayersRef.current = false;
+          d3d11VisualizerLastSentAtRef.current = 0;
+          inFlight = true;
+          void nativeRendererSyncVisualizers([]).finally(() => {
+            inFlight = false;
+          });
+        }
+        return;
+      }
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (!shouldSendVisualizerSync(d3d11VisualizerLastSentAtRef.current, nowMs, lowEndTier)) {
+        return;
+      }
+      d3d11VisualizerLastSentAtRef.current = nowMs;
+      d3d11VisualizerHadLayersRef.current = true;
+      inFlight = true;
+      void nativeRendererSyncVisualizers(payloads).finally(() => {
+        inFlight = false;
+      });
+    };
+
+    pushFrames(false);
+    const hasAudio = hasVisibleAudioLayer(layers);
+    if (!hasAudio || blackout || masterOpacity <= 0.1) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = window.setInterval(() => {
+      pushFrames(false);
+    }, intervalMs);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    d3d11OutputActive,
+    d3d11VisualizerReady,
+    layers,
+    blackout,
+    masterOpacity,
+    settings.performanceMode,
+    engine,
   ]);
 
   // Sync fullscreenchange listener so exiting browser fullscreen via browser UI updates state
@@ -1308,6 +1471,7 @@ function VJexaStudio() {
           setSettings(finalPrefs);
           setFadeMs(finalPrefs.defaultTransitionMs);
           engine.setOutputConfig(finalPrefs.width, finalPrefs.height, finalPrefs.fitMode);
+          engine.setOutputMapping(finalPrefs.outputMapping);
           engine.setPerformanceMode(finalPrefs.performanceMode ?? 'auto');
           engine.setMaxLayers(finalPrefs.maxLayers);
           engine.setFadeMs(finalPrefs.defaultTransitionMs);
@@ -2155,6 +2319,7 @@ function VJexaStudio() {
       setMasterMute(data.masterMute);
 
       engine.setOutputConfig(data.settings.width, data.settings.height, data.settings.fitMode);
+      engine.setOutputMapping(data.settings.outputMapping);
       engine.setPerformanceMode(data.settings.performanceMode ?? 'auto');
       engine.setMaxLayers(data.settings.maxLayers);
       engine.setFadeMs(nextFade);
@@ -2514,16 +2679,13 @@ function VJexaStudio() {
       }
 
       // Try experimental native Direct3D 11 output when explicitly selected; fall back cleanly
-      // to WebView2 on any failure or when image / audio visualizer layers are visible.
+      // to WebView2 on any failure, non-native images, or when audio visualizer shader init fails.
       let d3d11FallbackReason: string | null = null;
       const activeLayers = engine.getLayers();
-      const imageLayerVisible = hasVisibleImageLayer(activeLayers);
+      const nonNativeImageVisible = hasNonNativeD3d11ImageLayer(activeLayers);
       const audioLayerVisible = hasVisibleAudioLayer(activeLayers);
-      const webViewRequired = imageLayerVisible || audioLayerVisible;
-      if (settings.outputEngine === 'd3d11' && webViewRequired) {
-        d3d11FallbackReason = audioLayerVisible
-          ? 'audio visualizer layers use WebView2 Output'
-          : 'image layers use WebView2 Output for crisp zero-lag display';
+      if (settings.outputEngine === 'd3d11' && nonNativeImageVisible) {
+        d3d11FallbackReason = 'animated or non-local image layers use WebView2 Output';
       } else if (settings.outputEngine === 'd3d11') {
         try {
           await nativeSetPreferredMediaBackend('native-ffmpeg-d3d11');
@@ -2536,14 +2698,25 @@ function VJexaStudio() {
           );
           await new Promise((resolve) => window.setTimeout(resolve, 140));
           const rStatus = await nativeGetRendererStatus();
-          if (rStatus?.d3d11Compiled && rStatus.deviceCreated && rStatus.swapchainActive && !rStatus.lastError) {
+          const vizReady = Boolean(rStatus?.visualizerShaderReady);
+          if (
+            rStatus?.d3d11Compiled &&
+            rStatus.deviceCreated &&
+            rStatus.swapchainActive &&
+            !rStatus.lastError &&
+            (!audioLayerVisible || vizReady)
+          ) {
             d3d11SyncCacheRef.current = createD3d11SyncCache();
             d3d11MultiLayerSigRef.current = '';
             d3d11IpcQueueRef.current.invalidate();
             d3d11OutputActiveRef.current = true;
+            d3d11VisualizerReadyRef.current = vizReady;
+            d3d11VisualizerHadLayersRef.current = false;
+            d3d11VisualizerLastSentAtRef.current = 0;
             nativeOutputActiveRef.current = true;
             outputOpenRef.current = true;
             setD3d11OutputActive(true);
+            setD3d11VisualizerReady(vizReady);
             setNativeOutputActive(true);
             setOutputOpen(true);
             const adapterLabel = rStatus.adapterName ?? 'GPU';
@@ -2556,9 +2729,13 @@ function VJexaStudio() {
           }
           d3d11FallbackReason =
             rStatus?.lastError ||
-            (rStatus && !rStatus.d3d11Compiled
-              ? 'Native Direct3D 11 is only available on Windows builds'
-              : 'Direct3D 11 swapchain failed to initialize');
+            (audioLayerVisible && !vizReady
+              ? rStatus?.visualizerError ||
+                'audio visualizer shaders failed to initialize on this GPU'
+              : rStatus && !rStatus.d3d11Compiled
+                ? 'Native Direct3D 11 is only available on Windows builds'
+                : 'Direct3D 11 swapchain failed to initialize');
+          await nativeRendererSyncVisualizers([]);
           await nativeRendererCloseOutput().catch(() => {});
           await nativeSetPreferredMediaBackend('webview2-html5');
         } catch (err) {
@@ -2579,7 +2756,9 @@ function VJexaStudio() {
         );
         if (opened) {
           d3d11OutputActiveRef.current = false;
+          d3d11VisualizerReadyRef.current = false;
           setD3d11OutputActive(false);
+          setD3d11VisualizerReady(false);
           nativeOutputActiveRef.current = true;
           outputOpenRef.current = true;
           setNativeOutputActive(true);
@@ -2594,7 +2773,7 @@ function VJexaStudio() {
           const hasCamera = engine.getLayers().some((l) => l.mediaType === 'camera' && l.enabled);
           if (d3d11FallbackReason) {
             showStatus(
-              webViewRequired
+              nonNativeImageVisible
                 ? `Direct3D 11 skipped (${d3d11FallbackReason})`
                 : `Direct3D 11 unavailable (${d3d11FallbackReason}) — fell back to WebView2 Output`,
               6500
@@ -2642,6 +2821,7 @@ function VJexaStudio() {
       d3d11IpcQueueRef.current.invalidate();
       try {
         await d3d11IpcQueueRef.current.enqueueForce(async () => {
+          await nativeRendererSyncVisualizers([]);
           await nativeRendererCloseOutput();
           await nativeStopMultiLayers();
           await nativeEngineControl({ type: 'stop' });
@@ -2659,9 +2839,13 @@ function VJexaStudio() {
         d3d11SyncCacheRef.current = createD3d11SyncCache();
         d3d11MultiLayerSigRef.current = '';
         d3d11OutputActiveRef.current = false;
+        d3d11VisualizerReadyRef.current = false;
+        d3d11VisualizerHadLayersRef.current = false;
+        d3d11VisualizerLastSentAtRef.current = 0;
         d3d11ImageFallbackRef.current = false;
         nativeOutputActiveRef.current = false;
         setD3d11OutputActive(false);
+        setD3d11VisualizerReady(false);
         setNativeOutputActive(false);
       }
     } else if (nativeOutputActiveRef.current) {
@@ -2721,6 +2905,7 @@ function VJexaStudio() {
       setSettings(next);
       setFadeMs(next.defaultTransitionMs);
       engine.setOutputConfig(next.width, next.height, next.fitMode);
+      engine.setOutputMapping(next.outputMapping);
       engine.setPerformanceMode(next.performanceMode ?? 'auto');
       engine.setMaxLayers(next.maxLayers);
       engine.setFadeMs(next.defaultTransitionMs);
@@ -4932,107 +5117,456 @@ function VJexaStudio() {
                   </div>
                 )}
 
-                {selectedLayer.mediaType !== 'text' && (
-                  <div className="border-t border-vj-border pt-3">
-                    <button
-                      type="button"
-                      onClick={() => setShowEffects((v) => !v)}
-                      className="flex h-7 w-full items-center justify-between text-[11px] font-medium text-vj-text-secondary hover:text-vj-text cursor-pointer"
-                    >
-                      <span className="flex items-center">
-                        <span>Visual Effects</span>
-                        {hasActiveEffects(selectedLayer.effects) && (
-                          <span className="ml-1.5 text-[10px] font-normal text-vj-primary-text">
-                            · Active
+                {selectedLayer.mediaType !== 'text' && (() => {
+                  const fx = normalizeLayerEffects(selectedLayer.effects);
+                  const updateFx = (patch: Partial<LayerEffects>) => {
+                    const next = normalizeLayerEffects({ ...fx, ...patch });
+                    engine.updateLayer(selectedLayer.id, { effects: next });
+                    if (selectedLayer.clipId) {
+                      setDecks((prev) =>
+                        prev.map((d) => ({
+                          ...d,
+                          clips: d.clips.map((c) =>
+                            c.id === selectedLayer.clipId ? { ...c, effects: next } : c
+                          ),
+                        }))
+                      );
+                    }
+                  };
+                  return (
+                    <>
+                      <div className="border-t border-vj-border pt-3">
+                        <button
+                          type="button"
+                          onClick={() => setShowTransform((v) => !v)}
+                          className="flex h-7 w-full items-center justify-between text-[11px] font-medium text-vj-text-secondary hover:text-vj-text cursor-pointer"
+                        >
+                          <span className="flex items-center">
+                            <span>Transform</span>
+                            {hasActiveTransform(fx) && (
+                              <span className="ml-1.5 text-[10px] font-normal text-vj-primary-text">
+                                · Active
+                              </span>
+                            )}
                           </span>
-                        )}
-                      </span>
-                      {showEffects ? (
-                        <ChevronDown className="h-3.5 w-3.5" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                    {showEffects && (() => {
-                      const fx = normalizeLayerEffects(selectedLayer.effects);
-                      const updateFx = (patch: Partial<LayerEffects>) => {
-                        const next = normalizeLayerEffects({ ...fx, ...patch });
-                        engine.updateLayer(selectedLayer.id, { effects: next });
-                        if (selectedLayer.clipId) {
-                          setDecks((prev) =>
-                            prev.map((d) => ({
-                              ...d,
-                              clips: d.clips.map((c) =>
-                                c.id === selectedLayer.clipId ? { ...c, effects: next } : c
-                              ),
-                            }))
-                          );
-                        }
-                      };
-                      return (
-                        <div className="mt-2 space-y-2.5 text-[11px]">
-                          {(
-                            [
-                              { key: 'brightness', label: 'Brightness', min: 0, max: 200, unit: '%' },
-                              { key: 'contrast', label: 'Contrast', min: 0, max: 200, unit: '%' },
-                              { key: 'saturation', label: 'Saturation', min: 0, max: 200, unit: '%' },
-                              { key: 'hue', label: 'Hue', min: 0, max: 360, unit: '°' },
-                              { key: 'blur', label: 'Blur', min: 0, max: 20, unit: 'px' },
-                            ] as const
-                          ).map((item) => (
-                            <div key={item.key}>
-                              <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
-                                <span>{item.label}</span>
-                                <span className="font-mono tabular-nums text-vj-text">
-                                  {fx[item.key]}
-                                  {item.unit}
-                                </span>
-                              </div>
-                              <input
-                                type="range"
-                                min={item.min}
-                                max={item.max}
-                                value={fx[item.key]}
-                                onChange={(e) => updateFx({ [item.key]: Number(e.target.value) })}
-                                className="vj-slider"
-                              />
+                          {showTransform ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        {showTransform && (
+                          <div className="mt-2 space-y-2.5 text-[11px]">
+                            {(
+                              [
+                                { key: 'offsetX', label: 'Position X', min: -100, max: 100, step: 1, unit: '%', def: 0 },
+                                { key: 'offsetY', label: 'Position Y', min: -100, max: 100, step: 1, unit: '%', def: 0 },
+                                { key: 'scaleX', label: 'Scale X', min: 0.1, max: 4, step: 0.05, unit: '×', def: 1 },
+                                { key: 'scaleY', label: 'Scale Y', min: 0.1, max: 4, step: 0.05, unit: '×', def: 1 },
+                                { key: 'rotationDeg', label: 'Rotation', min: -180, max: 180, step: 1, unit: '°', def: 0 },
+                              ] as const
+                            ).map((item) => {
+                              const val = fx[item.key] ?? item.def;
+                              const displayVal =
+                                item.step < 1 ? Number(val).toFixed(2) : Math.round(val);
+                              return (
+                                <div key={item.key}>
+                                  <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+                                    <span>{item.label}</span>
+                                    <span className="font-mono tabular-nums text-vj-text">
+                                      {displayVal}
+                                      {item.unit}
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={item.min}
+                                    max={item.max}
+                                    step={item.step}
+                                    value={val}
+                                    onChange={(e) => updateFx({ [item.key]: Number(e.target.value) })}
+                                    className="vj-slider"
+                                  />
+                                </div>
+                              );
+                            })}
+                            <div className="flex justify-end pt-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateFx({
+                                    offsetX: 0,
+                                    offsetY: 0,
+                                    scaleX: 1,
+                                    scaleY: 1,
+                                    rotationDeg: 0,
+                                  })
+                                }
+                                disabled={!hasActiveTransform(fx)}
+                                className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-faint"
+                              >
+                                Reset
+                              </button>
                             </div>
-                          ))}
-                          <div className="flex items-center justify-between pt-1">
-                            <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={fx.invert}
-                                onChange={(e) => updateFx({ invert: e.target.checked })}
-                                className="vj-check"
-                              />
-                              Invert
-                            </label>
-                            <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={fx.mirror}
-                                onChange={(e) => updateFx({ mirror: e.target.checked })}
-                                className="vj-check"
-                              />
-                              Mirror
-                            </label>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="border-t border-vj-border pt-3">
+                        <button
+                          type="button"
+                          onClick={() => setShowEffects((v) => !v)}
+                          className="flex h-7 w-full items-center justify-between text-[11px] font-medium text-vj-text-secondary hover:text-vj-text cursor-pointer"
+                        >
+                          <span className="flex items-center">
+                            <span>Visual Effects</span>
+                            {hasActiveColorEffects(fx) && (
+                              <span className="ml-1.5 text-[10px] font-normal text-vj-primary-text">
+                                · Active
+                              </span>
+                            )}
+                          </span>
+                          {showEffects ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        {showEffects && (
+                          <div className="mt-2 space-y-2.5 text-[11px]">
+                            {(
+                              [
+                                { key: 'brightness', label: 'Brightness', min: 0, max: 200, unit: '%', def: 100 },
+                                { key: 'contrast', label: 'Contrast', min: 0, max: 200, unit: '%', def: 100 },
+                                { key: 'saturation', label: 'Saturation', min: 0, max: 200, unit: '%', def: 100 },
+                                { key: 'hue', label: 'Hue', min: 0, max: 360, unit: '°', def: 0 },
+                                { key: 'hueShiftDeg', label: 'Hue Shift', min: -180, max: 180, unit: '°', def: 0 },
+                                { key: 'vignette', label: 'Vignette', min: 0, max: 100, unit: '%', def: 0 },
+                                { key: 'rgbSplit', label: 'RGB Split', min: 0, max: 100, unit: '%', def: 0 },
+                                { key: 'blur', label: 'Blur', min: 0, max: 20, unit: 'px', def: 0 },
+                              ] as const
+                            ).map((item) => {
+                              const val = fx[item.key] ?? item.def;
+                              return (
+                                <div key={item.key}>
+                                  <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+                                    <span>{item.label}</span>
+                                    <span className="font-mono tabular-nums text-vj-text">
+                                      {val}
+                                      {item.unit}
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={item.min}
+                                    max={item.max}
+                                    value={val}
+                                    onChange={(e) => updateFx({ [item.key]: Number(e.target.value) })}
+                                    className="vj-slider"
+                                  />
+                                </div>
+                              );
+                            })}
+                            <div className="flex items-center justify-between pt-1">
+                              <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={fx.invert}
+                                  onChange={(e) => updateFx({ invert: e.target.checked })}
+                                  className="vj-check"
+                                />
+                                Invert
+                              </label>
+                              <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={fx.mirror}
+                                  onChange={(e) => updateFx({ mirror: e.target.checked })}
+                                  className="vj-check"
+                                />
+                                Mirror
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateFx({
+                                    brightness: DEFAULT_LAYER_EFFECTS.brightness,
+                                    contrast: DEFAULT_LAYER_EFFECTS.contrast,
+                                    saturation: DEFAULT_LAYER_EFFECTS.saturation,
+                                    hue: DEFAULT_LAYER_EFFECTS.hue,
+                                    hueShiftDeg: 0,
+                                    vignette: 0,
+                                    rgbSplit: 0,
+                                    blur: DEFAULT_LAYER_EFFECTS.blur,
+                                    invert: DEFAULT_LAYER_EFFECTS.invert,
+                                    mirror: DEFAULT_LAYER_EFFECTS.mirror,
+                                  })
+                                }
+                                disabled={!hasActiveColorEffects(fx)}
+                                className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-faint"
+                              >
+                                Reset
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {(() => {
+                        const mod = normalizeAudioMod(selectedLayer.audioMod);
+                        const updateMod = (patch: Partial<AudioModConfig>) => {
+                          const next = normalizeAudioMod({ ...mod, ...patch });
+                          engine.updateLayer(selectedLayer.id, { audioMod: next });
+                          if (selectedLayer.clipId) {
+                            setDecks((prev) =>
+                              prev.map((d) => ({
+                                ...d,
+                                clips: d.clips.map((c) =>
+                                  c.id === selectedLayer.clipId ? { ...c, audioMod: next } : c
+                                ),
+                              }))
+                            );
+                          }
+                        };
+                        return (
+                          <div className="border-t border-vj-border pt-3">
                             <button
                               type="button"
-                              onClick={() => updateFx(DEFAULT_LAYER_EFFECTS)}
-                              disabled={!hasActiveEffects(fx)}
-                              className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-faint"
+                              onClick={() => setShowAudioMod((v) => !v)}
+                              className="flex h-7 w-full items-center justify-between text-[11px] font-medium text-vj-text-secondary hover:text-vj-text cursor-pointer"
                             >
-                              Reset
+                              <span className="flex items-center">
+                                <span>Audio Reactive</span>
+                                {hasActiveAudioMod(mod) && (
+                                  <span className="ml-1.5 text-[10px] font-normal text-vj-primary-text">
+                                    · {mod.source}
+                                  </span>
+                                )}
+                              </span>
+                              {showAudioMod ? (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              )}
                             </button>
+                            {showAudioMod && (
+                              <div className="mt-2 space-y-2.5 text-[11px]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={mod.enabled}
+                                      onChange={(e) => updateMod({ enabled: e.target.checked })}
+                                      className="vj-check"
+                                    />
+                                    Enable
+                                  </label>
+                                  <select
+                                    aria-label="Audio modulation source"
+                                    value={mod.source}
+                                    onChange={(e) =>
+                                      updateMod({ source: e.target.value as AudioModSource })
+                                    }
+                                    className="rounded border border-vj-border bg-vj-canvas px-1.5 py-0.5 text-[11px] text-vj-text focus:border-vj-primary focus:outline-none"
+                                  >
+                                    <option value="bass">Bass</option>
+                                    <option value="mid">Mid</option>
+                                    <option value="high">High</option>
+                                    <option value="energy">Energy</option>
+                                    <option value="beat">Beat</option>
+                                  </select>
+                                </div>
+                                {(
+                                  [
+                                    { key: 'opacityAmount', label: 'Opacity Amt', min: 0, max: 1, step: 0.05, unit: '' },
+                                    { key: 'scaleAmount', label: 'Scale Amt', min: 0, max: 1, step: 0.05, unit: '' },
+                                    { key: 'rotationDegAmount', label: 'Rotation Amt', min: -90, max: 90, step: 1, unit: '°' },
+                                    { key: 'hueShiftDegAmount', label: 'Hue Shift Amt', min: -180, max: 180, step: 5, unit: '°' },
+                                    { key: 'rgbSplitAmount', label: 'RGB Split Amt', min: 0, max: 1, step: 0.05, unit: '' },
+                                  ] as const
+                                ).map((item) => {
+                                  const val = mod[item.key];
+                                  return (
+                                    <div key={item.key}>
+                                      <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+                                        <span>{item.label}</span>
+                                        <span className="font-mono tabular-nums text-vj-text">
+                                          {item.unit ? val : val.toFixed(2)}
+                                          {item.unit}
+                                        </span>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={item.min}
+                                        max={item.max}
+                                        step={item.step}
+                                        value={val}
+                                        onChange={(e) =>
+                                          updateMod({ [item.key]: Number(e.target.value) })
+                                        }
+                                        className="vj-slider"
+                                      />
+                                    </div>
+                                  );
+                                })}
+                                <div className="flex justify-end">
+                                  <button
+                                    type="button"
+                                    onClick={() => updateMod({ ...DEFAULT_AUDIO_MOD })}
+                                    disabled={!mod.enabled && !hasActiveAudioMod(mod)}
+                                    className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-faint"
+                                  >
+                                    Reset
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                )}
+                        );
+                      })()}
+                    </>
+                  );
+                })()}
               </div>
             )}
+
+            {(() => {
+              const mapCfg = normalizeOutputMapping(settings.outputMapping);
+              const mappingActive = !isIdentityOutputMapping(mapCfg);
+              const updateMapping = (patch: Partial<OutputMappingConfig>) => {
+                const nextCfg = normalizeOutputMapping({ ...mapCfg, ...patch });
+                handleSaveSettings({ ...settings, outputMapping: nextCfg });
+              };
+              const updateCorner = (
+                corner: 'topLeft' | 'topRight' | 'bottomRight' | 'bottomLeft',
+                axis: 'x' | 'y',
+                raw: number
+              ) => {
+                updateMapping({
+                  [corner]: {
+                    ...mapCfg[corner],
+                    [axis]: raw,
+                  },
+                });
+              };
+              return (
+                <div className="mt-3 border-t border-vj-border pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowOutputMapping((v) => !v)}
+                    className="flex h-7 w-full items-center justify-between text-[11px] font-medium text-vj-text-secondary hover:text-vj-text cursor-pointer"
+                  >
+                    <span className="flex items-center">
+                      <span>Output Mapping</span>
+                      {mappingActive && (
+                        <span className="ml-1.5 text-[10px] font-normal text-vj-secondary-text">
+                          · Active
+                        </span>
+                      )}
+                    </span>
+                    {showOutputMapping ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  {showOutputMapping && (
+                    <div className="mt-2 space-y-2.5 text-[11px]">
+                      <div className="flex items-center justify-between">
+                        <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={mapCfg.enabled}
+                            onChange={(e) => updateMapping({ enabled: e.target.checked })}
+                            className="vj-check"
+                          />
+                          Corner-Pin Warp
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => updateMapping({ ...DEFAULT_OUTPUT_MAPPING })}
+                          disabled={!mapCfg.enabled && !mappingActive}
+                          className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-faint"
+                        >
+                          Reset
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { key: 'topLeft', label: 'TL' },
+                            { key: 'topRight', label: 'TR' },
+                            { key: 'bottomLeft', label: 'BL' },
+                            { key: 'bottomRight', label: 'BR' },
+                          ] as const
+                        ).map((c) => (
+                          <div
+                            key={c.key}
+                            className="rounded border border-vj-border/80 bg-vj-canvas/70 p-1.5"
+                          >
+                            <div className="mb-1 text-[10px] font-medium text-vj-text-muted">
+                              {c.label}
+                            </div>
+                            <div className="grid grid-cols-2 gap-1">
+                              <input
+                                type="number"
+                                step={0.01}
+                                min={-0.5}
+                                max={1.5}
+                                aria-label={`${c.label} X`}
+                                value={mapCfg[c.key].x}
+                                onChange={(e) =>
+                                  updateCorner(c.key, 'x', Number(e.target.value))
+                                }
+                                className="w-full rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                              />
+                              <input
+                                type="number"
+                                step={0.01}
+                                min={-0.5}
+                                max={1.5}
+                                aria-label={`${c.label} Y`}
+                                value={mapCfg[c.key].y}
+                                onChange={(e) =>
+                                  updateCorner(c.key, 'y', Number(e.target.value))
+                                }
+                                className="w-full rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { key: 'softEdgeLeft', label: 'Soft L' },
+                            { key: 'softEdgeRight', label: 'Soft R' },
+                            { key: 'softEdgeTop', label: 'Soft T' },
+                            { key: 'softEdgeBottom', label: 'Soft B' },
+                          ] as const
+                        ).map((eItem) => (
+                          <div key={eItem.key} className="flex items-center justify-between gap-1">
+                            <span className="text-[10px] text-vj-text-muted">{eItem.label}</span>
+                            <input
+                              type="number"
+                              step={0.01}
+                              min={0}
+                              max={0.4}
+                              aria-label={eItem.label}
+                              value={mapCfg[eItem.key]}
+                              onChange={(e) =>
+                                updateMapping({ [eItem.key]: Number(e.target.value) })
+                              }
+                              className="w-14 rounded border border-vj-border bg-vj-canvas px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
           </div>
         </aside>

@@ -253,12 +253,96 @@ pub const fn is_native_d3d11_active() -> bool {
     false
 }
 
-/// Vertex shader for fullscreen/aspect-fitted video quads with optional horizontal mirror.
+/// 48-byte, 16-byte-aligned constant buffer for `COMPOSITE_LAYER_VS_HLSL`.
+///
+/// Supports aspect-preserving per-layer 2D pivot transforms (`scale_xy`,
+/// `rotation_rad`, `offset_xy`) plus horizontal UV mirroring.
+/// Defaults (`scale = (1,1)`, `rotation_rad = 0`, `offset = (0,0)`) are exact no-ops.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerTransformConstants {
+    /// Aspect-fitted quad in Direct3D NDC: `(x0, y0, width, height)`.
+    pub rect_ndc: [f32; 4],
+    /// `(mirror_sign, scale_x, scale_y, rotation_rad)`.
+    pub mirror_scale_rot: [f32; 4],
+    /// `(offset_x_ndc, offset_y_ndc, viewport_width_px, viewport_height_px)`.
+    pub offset_viewport: [f32; 4],
+}
+
+impl Default for LayerTransformConstants {
+    fn default() -> Self {
+        Self {
+            rect_ndc: [-1.0, 1.0, 2.0, -2.0],
+            mirror_scale_rot: [1.0, 1.0, 1.0, 0.0],
+            offset_viewport: [0.0, 0.0, 1920.0, 1080.0],
+        }
+    }
+}
+
+/// Evaluates the exact same 2D pivot transform as `COMPOSITE_LAYER_VS_HLSL` on CPU
+/// for cross-platform unit verification.
+pub fn transform_quad_point_ndc(p: [f32; 2], c: LayerTransformConstants) -> [f32; 2] {
+    let base_x = c.rect_ndc[0] + p[0] * c.rect_ndc[2];
+    let base_y = c.rect_ndc[1] + p[1] * c.rect_ndc[3];
+    let center_x = c.rect_ndc[0] + 0.5 * c.rect_ndc[2];
+    let center_y = c.rect_ndc[1] + 0.5 * c.rect_ndc[3];
+
+    let half_vp_x = (c.offset_viewport[2] * 0.5).max(1.0);
+    let half_vp_y = (c.offset_viewport[3] * 0.5).max(1.0);
+
+    let local_px_x = (base_x - center_x) * half_vp_x * c.mirror_scale_rot[1];
+    let local_px_y = (base_y - center_y) * half_vp_y * c.mirror_scale_rot[2];
+
+    let rot = c.mirror_scale_rot[3];
+    let (s, cs) = rot.sin_cos();
+    let rot_px_x = local_px_x * cs - local_px_y * s;
+    let rot_px_y = local_px_x * s + local_px_y * cs;
+
+    [
+        center_x + rot_px_x / half_vp_x + c.offset_viewport[0],
+        center_y + rot_px_y / half_vp_y + c.offset_viewport[1],
+    ]
+}
+
+/// 32-byte, 16-byte-aligned constant buffer for premultiplied-alpha GPU effects.
+///
+/// Defaults (`opacity = 1`, `brightness = 1`, `contrast = 1`, `saturation = 1`,
+/// `invert_flag = 0`, `hue_shift_rad = 0`, `vignette = 0`, `rgb_split = 0`)
+/// are exact mathematical no-ops.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerEffectsConstants {
+    pub opacity: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub invert_flag: f32,
+    pub hue_shift_rad: f32,
+    pub vignette: f32,
+    pub rgb_split: f32,
+}
+
+impl Default for LayerEffectsConstants {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            invert_flag: 0.0,
+            hue_shift_rad: 0.0,
+            vignette: 0.0,
+            rgb_split: 0.0,
+        }
+    }
+}
+
+/// Vertex shader for aspect-fitted video/image quads with 2D pivot transform & mirror.
 pub const COMPOSITE_LAYER_VS_HLSL: &str = r#"
 cbuffer LayerTransform : register(b0) {
-    float4 rect_ndc;   // xy = offset, zw = size
-    float2 mirror_uv;  // x = 1.0 normal, -1.0 mirror
-    float2 _pad;
+    float4 rect_ndc;         // xy = offset, zw = size
+    float4 mirror_scale_rot; // x = mirror (1/-1), y = scale_x, z = scale_y, w = rotation_rad
+    float4 offset_viewport;  // x = offset_x_ndc, y = offset_y_ndc, z = vp_w, w = vp_h
 };
 
 struct VSOut {
@@ -274,15 +358,27 @@ VSOut main(uint vid : SV_VertexID) {
         float2(1.0, 1.0),
     };
     float2 p = quad[vid];
+    float2 base = rect_ndc.xy + p * rect_ndc.zw;
+    float2 center = rect_ndc.xy + 0.5 * rect_ndc.zw;
+    float2 half_vp = max(offset_viewport.zw * 0.5, float2(1.0, 1.0));
+    float2 local_px = (base - center) * half_vp * mirror_scale_rot.yz;
+    float s = sin(mirror_scale_rot.w);
+    float c = cos(mirror_scale_rot.w);
+    float2 rot_px = float2(
+        local_px.x * c - local_px.y * s,
+        local_px.x * s + local_px.y * c
+    );
+    float2 final_ndc = center + (rot_px / half_vp) + offset_viewport.xy;
     VSOut o;
-    o.pos = float4(rect_ndc.xy + p * rect_ndc.zw, 0.0, 1.0);
-    float u = (mirror_uv.x < 0.0) ? (1.0 - p.x) : p.x;
+    o.pos = float4(final_ndc, 0.0, 1.0);
+    float u = (mirror_scale_rot.x < 0.0) ? (1.0 - p.x) : p.x;
     o.uv = float2(u, p.y);
     return o;
 }
 "#;
 
-/// Pixel shader converting NV12 (BT.709 limited range) directly on the GPU with basic effects.
+/// Pixel shader converting NV12 (BT.709 limited range) directly on the GPU with
+/// premultiplied-alpha Resolume-style effects (defaults are exact no-ops).
 pub const NV12_EFFECTS_PS_HLSL: &str = r#"
 Texture2D<float>  tex_y  : register(t0);
 Texture2D<float2> tex_uv : register(t1);
@@ -294,27 +390,50 @@ cbuffer LayerEffects : register(b0) {
     float contrast;
     float saturation;
     float invert_flag;
-    float3 _pad;
+    float hue_shift_rad;
+    float vignette;
+    float rgb_split;
 };
 
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+float3 sample_nv12_rgb(float2 uv) {
     float y  = (tex_y.Sample(samp, uv) - (16.0 / 255.0)) * (255.0 / 219.0);
     float2 c = tex_uv.Sample(samp, uv) - (128.0 / 255.0);
     float u  = c.x * (255.0 / 224.0);
     float v  = c.y * (255.0 / 224.0);
-
-    // BT.709 YCbCr -> linear-ish sRGB
-    float3 rgb = float3(
+    return saturate(float3(
         y + 1.5748 * v,
         y - 0.1873 * u - 0.4681 * v,
         y + 1.8556 * u
-    );
-    rgb = saturate(rgb);
+    ));
+}
+
+float3 apply_hue_shift(float3 color, float angle) {
+    float cos_a = cos(angle);
+    float sin_a = sin(angle);
+    float3 k = float3(0.57735027, 0.57735027, 0.57735027);
+    return color * cos_a + cross(k, color) * sin_a + k * dot(k, color) * (1.0 - cos_a);
+}
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+    float3 rgb = sample_nv12_rgb(uv);
+    if (rgb_split > 0.0001) {
+        float2 d = float2(rgb_split, 0.0);
+        rgb.r = sample_nv12_rgb(saturate(uv + d)).r;
+        rgb.b = sample_nv12_rgb(saturate(uv - d)).b;
+    }
     rgb *= brightness;
     rgb = (rgb - 0.5) * contrast + 0.5;
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = lerp(float3(luma, luma, luma), rgb, saturation);
+    if (abs(hue_shift_rad) > 0.0001) {
+        rgb = apply_hue_shift(rgb, hue_shift_rad);
+    }
     rgb = lerp(rgb, 1.0 - rgb, invert_flag);
+    if (vignette > 0.0001) {
+        float dist = length((uv - 0.5) * 2.0);
+        float vig = 1.0 - saturate(vignette) * smoothstep(0.4, 1.414, dist);
+        rgb *= vig;
+    }
     float a = saturate(opacity);
     return float4(saturate(rgb) * a, a);
 }
@@ -567,5 +686,48 @@ mod tests {
         assert_eq!(blend_mode_shader_id("add"), 2);
         assert_eq!(blend_mode_shader_id("multiply"), 3);
         assert!(BLEND_COMPOSITE_PS_HLSL.contains("BlendParams"));
+    }
+
+    #[test]
+    fn constant_buffers_are_16_byte_aligned_and_default_transform_is_identity() {
+        let tx_size = std::mem::size_of::<LayerTransformConstants>();
+        let fx_size = std::mem::size_of::<LayerEffectsConstants>();
+        assert_eq!(tx_size, 48);
+        assert_eq!(tx_size % 16, 0);
+        assert_eq!(fx_size, 32);
+        assert_eq!(fx_size % 16, 0);
+
+        let def_tx = LayerTransformConstants::default();
+        assert_eq!(transform_quad_point_ndc([0.0, 0.0], def_tx), [-1.0, 1.0]);
+        assert_eq!(transform_quad_point_ndc([1.0, 1.0], def_tx), [1.0, -1.0]);
+        assert_eq!(transform_quad_point_ndc([0.5, 0.5], def_tx), [0.0, 0.0]);
+
+        // Offset + 90-degree aspect-preserving pivot check.
+        let mut rot_tx = LayerTransformConstants {
+            rect_ndc: [-0.5, 0.5, 1.0, -1.0],
+            mirror_scale_rot: [1.0, 1.0, 1.0, std::f32::consts::FRAC_PI_2],
+            offset_viewport: [0.25, -0.1, 1000.0, 1000.0],
+        };
+        let rotated_center = transform_quad_point_ndc([0.5, 0.5], rot_tx);
+        assert!((rotated_center[0] - 0.25).abs() < 1e-5);
+        assert!((rotated_center[1] - (-0.1)).abs() < 1e-5);
+
+        rot_tx.offset_viewport = [0.0, 0.0, 1000.0, 1000.0];
+        let rotated_right = transform_quad_point_ndc([1.0, 0.5], rot_tx);
+        assert!(rotated_right[0].abs() < 1e-5);
+        assert!((rotated_right[1] - 0.5).abs() < 1e-5);
+
+        // Shader invariants for expanded effects.
+        for marker in ["mirror_scale_rot", "offset_viewport", "SV_VertexID"] {
+            assert!(COMPOSITE_LAYER_VS_HLSL.contains(marker), "VS missing {marker}");
+        }
+        for marker in [
+            "hue_shift_rad",
+            "vignette",
+            "rgb_split",
+            "saturate(rgb) * a, a",
+        ] {
+            assert!(NV12_EFFECTS_PS_HLSL.contains(marker), "NV12 PS missing {marker}");
+        }
     }
 }

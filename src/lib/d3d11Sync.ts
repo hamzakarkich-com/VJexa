@@ -1,4 +1,12 @@
-import type { BlendMode } from '../types';
+import type { BlendMode, LayerState, VisualizerSyncFrame } from '../types';
+import {
+  computeAudioModulatedParams,
+  hasActiveAudioMod,
+  normalizeLayerEffects,
+  normalizeVisualizerConfig,
+  type AudioModSignalFrame,
+} from './media';
+import type { NativeMultiLayerState, NativeVisualizerLayerPayload } from './tauriBridge';
 
 export interface D3d11EffectsPayload {
   opacity: number;
@@ -8,6 +16,14 @@ export interface D3d11EffectsPayload {
   invert: boolean;
   mirrorX: boolean;
   blendMode: BlendMode;
+  hueShiftRad?: number;
+  vignette?: number;
+  rgbSplit?: number;
+  offsetX?: number;
+  offsetY?: number;
+  scaleX?: number;
+  scaleY?: number;
+  rotationRad?: number;
 }
 
 export interface D3d11MediaSnapshot {
@@ -89,7 +105,15 @@ export function effectsEqual(a: D3d11EffectsPayload | null, b: D3d11EffectsPaylo
     approxEqual(a.saturation, b.saturation) &&
     a.invert === b.invert &&
     a.mirrorX === b.mirrorX &&
-    a.blendMode === b.blendMode
+    a.blendMode === b.blendMode &&
+    approxEqual(a.hueShiftRad ?? 0, b.hueShiftRad ?? 0) &&
+    approxEqual(a.vignette ?? 0, b.vignette ?? 0) &&
+    approxEqual(a.rgbSplit ?? 0, b.rgbSplit ?? 0) &&
+    approxEqual(a.offsetX ?? 0, b.offsetX ?? 0) &&
+    approxEqual(a.offsetY ?? 0, b.offsetY ?? 0) &&
+    approxEqual(a.scaleX ?? 1, b.scaleX ?? 1) &&
+    approxEqual(a.scaleY ?? 1, b.scaleY ?? 1) &&
+    approxEqual(a.rotationRad ?? 0, b.rotationRad ?? 0)
   );
 }
 
@@ -325,3 +349,207 @@ export class D3d11IpcQueue {
   }
 }
 
+export const VISUALIZER_SYNC_INTERVAL_MS = 33;
+export const VISUALIZER_SYNC_INTERVAL_LOW_END_MS = 40;
+
+const SILENT_VISUALIZER_FRAME: {
+  bins: number[];
+  wave: number[];
+  bass: number;
+  mid: number;
+  high: number;
+} = {
+  bins: [],
+  wave: [],
+  bass: 0,
+  mid: 0,
+  high: 0,
+};
+
+export function shouldSendVisualizerSync(
+  lastSentAtMs: number,
+  nowMs: number,
+  lowEndTier: boolean
+): boolean {
+  if (lastSentAtMs <= 0) return true;
+  const interval = lowEndTier
+    ? VISUALIZER_SYNC_INTERVAL_LOW_END_MS
+    : VISUALIZER_SYNC_INTERVAL_MS;
+  return nowMs - lastSentAtMs >= interval;
+}
+
+/**
+ * Builds compact `snake_case` visualizer layer payloads matching Rust
+ * `NativeVisualizerLayerState` for direct D3D11 instanced rendering.
+ * Returns an empty array when blackout is active or no visible audio layers exist.
+ */
+export function buildNativeVisualizerPayloads(
+  layers: ReadonlyArray<
+    Pick<LayerState, 'id' | 'mediaType' | 'enabled' | 'zIndex' | 'opacity' | 'fadeFactor' | 'blendMode' | 'visualizerConfig'>
+  >,
+  frames: Record<string, VisualizerSyncFrame> | undefined,
+  opts: { blackout: boolean; masterOpacity: number }
+): NativeVisualizerLayerPayload[] {
+  if (opts.blackout) return [];
+  const masterOp = Number.isFinite(opts.masterOpacity)
+    ? Math.max(0, Math.min(100, opts.masterOpacity)) / 100
+    : 0;
+  if (masterOp <= 0.001) return [];
+
+  let out: NativeVisualizerLayerPayload[] | null = null;
+  for (const layer of layers) {
+    if (!layer.enabled || layer.mediaType !== 'audio') continue;
+    const rawOp = Number.isFinite(layer.opacity) ? Math.max(0, Math.min(100, layer.opacity)) / 100 : 0;
+    const rawFade = Number.isFinite(layer.fadeFactor) ? Math.max(0, Math.min(1, layer.fadeFactor)) : 0;
+    const effOpacity = Math.max(0, Math.min(1, rawOp * masterOp * rawFade));
+    if (effOpacity <= 0.001) continue;
+
+    const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
+    const frame = frames?.[layer.id];
+    const bins = frame && Array.isArray(frame.bins) ? frame.bins : SILENT_VISUALIZER_FRAME.bins;
+    const wave = frame && Array.isArray(frame.wave) ? frame.wave : SILENT_VISUALIZER_FRAME.wave;
+    const payload: NativeVisualizerLayerPayload = {
+      layer_id: layer.id,
+      z_index: layer.zIndex,
+      opacity: effOpacity,
+      blend_mode: layer.blendMode,
+      config: {
+        mode: cfg.mode,
+        primary_color: cfg.primaryColor,
+        secondary_color: cfg.secondaryColor,
+        sensitivity: cfg.sensitivity,
+        smoothing: cfg.smoothing,
+        thickness: cfg.thickness,
+        glow: cfg.glow,
+        offset_x: typeof cfg.offsetX === 'number' && Number.isFinite(cfg.offsetX) ? cfg.offsetX : 0,
+        offset_y: typeof cfg.offsetY === 'number' && Number.isFinite(cfg.offsetY) ? cfg.offsetY : 0,
+        scale: typeof cfg.scale === 'number' && Number.isFinite(cfg.scale) ? cfg.scale : 1,
+      },
+      frame: {
+        bins,
+        wave,
+        bass: typeof frame?.bass === 'number' && Number.isFinite(frame.bass) ? frame.bass : 0,
+        mid: typeof frame?.mid === 'number' && Number.isFinite(frame.mid) ? frame.mid : 0,
+        high: typeof frame?.high === 'number' && Number.isFinite(frame.high) ? frame.high : 0,
+      },
+    };
+    if (!out) out = [];
+    out.push(payload);
+  }
+  if (!out) return [];
+  out.sort((a, b) => a.z_index - b.z_index || a.layer_id.localeCompare(b.layer_id));
+  return out;
+}
+
+/**
+ * Converts layer effects into the single-layer D3D11 shader payload.
+ * NDC Y points up while UI Y points down, so `offsetY` and `rotationDeg` are negated
+ * to match Canvas2D and WebGL visually.
+ */
+export function buildD3d11EffectsPayload(
+  layer: Pick<LayerState, 'effects' | 'blendMode' | 'audioMod'> | null | undefined,
+  effOpacity: number,
+  audioFrame?: AudioModSignalFrame | null
+): D3d11EffectsPayload {
+  const fx = normalizeLayerEffects(layer?.effects);
+  const safeOp = Number.isFinite(effOpacity) ? Math.max(0, Math.min(1, effOpacity)) : 0;
+  const modulated =
+    audioFrame && hasActiveAudioMod(layer?.audioMod)
+      ? computeAudioModulatedParams(
+          {
+            opacity: safeOp * 100,
+            scaleX: fx.scaleX ?? 1,
+            scaleY: fx.scaleY ?? 1,
+            rotationDeg: fx.rotationDeg ?? 0,
+            hueShiftDeg: fx.hueShiftDeg ?? 0,
+            rgbSplit: fx.rgbSplit ?? 0,
+          },
+          layer?.audioMod,
+          audioFrame
+        )
+      : null;
+  const finalOpacity = modulated ? Math.max(0, Math.min(1, modulated.opacity / 100)) : safeOp;
+  const finalScaleX = modulated ? modulated.scaleX : (fx.scaleX ?? 1);
+  const finalScaleY = modulated ? modulated.scaleY : (fx.scaleY ?? 1);
+  const finalRotationDeg = modulated ? modulated.rotationDeg : (fx.rotationDeg ?? 0);
+  const finalHueShiftDeg = modulated ? modulated.hueShiftDeg : (fx.hueShiftDeg ?? 0);
+  const finalRgbSplit = modulated ? modulated.rgbSplit : (fx.rgbSplit ?? 0);
+  const totalHueDeg = Math.max(-360, Math.min(360, fx.hue + finalHueShiftDeg));
+  return {
+    opacity: finalOpacity,
+    brightness: fx.brightness / 100,
+    contrast: fx.contrast / 100,
+    saturation: fx.saturation / 100,
+    invert: fx.invert,
+    mirrorX: fx.mirror,
+    blendMode: layer?.blendMode ?? 'normal',
+    hueShiftRad: (totalHueDeg * Math.PI) / 180,
+    vignette: Math.max(0, Math.min(1, (fx.vignette ?? 0) / 100)),
+    rgbSplit: Math.max(0, Math.min(1, finalRgbSplit / 100)) * 0.05,
+    offsetX: ((fx.offsetX ?? 0) / 100) * 2,
+    offsetY: -((fx.offsetY ?? 0) / 100) * 2,
+    scaleX: finalScaleX,
+    scaleY: finalScaleY,
+    rotationRad: -(finalRotationDeg * Math.PI) / 180,
+  };
+}
+
+/**
+ * Converts a `LayerState` into the multi-layer D3D11 IPC payload (`NativeLayerState`).
+ */
+export function buildNativeMultiLayerState(
+  layer: LayerState,
+  audioFrame?: AudioModSignalFrame | null
+): NativeMultiLayerState {
+  const fx = normalizeLayerEffects(layer.effects);
+  const modulated =
+    audioFrame && hasActiveAudioMod(layer.audioMod)
+      ? computeAudioModulatedParams(
+          {
+            opacity: layer.opacity,
+            scaleX: fx.scaleX ?? 1,
+            scaleY: fx.scaleY ?? 1,
+            rotationDeg: fx.rotationDeg ?? 0,
+            hueShiftDeg: fx.hueShiftDeg ?? 0,
+            rgbSplit: fx.rgbSplit ?? 0,
+          },
+          layer.audioMod,
+          audioFrame
+        )
+      : null;
+  const finalOpacity = modulated ? modulated.opacity : layer.opacity;
+  const finalScaleX = modulated ? modulated.scaleX : (fx.scaleX ?? 1);
+  const finalScaleY = modulated ? modulated.scaleY : (fx.scaleY ?? 1);
+  const finalRotationDeg = modulated ? modulated.rotationDeg : (fx.rotationDeg ?? 0);
+  const finalHueShiftDeg = modulated ? modulated.hueShiftDeg : (fx.hueShiftDeg ?? 0);
+  const finalRgbSplit = modulated ? modulated.rgbSplit : (fx.rgbSplit ?? 0);
+  const totalHueDeg = Math.max(-360, Math.min(360, fx.hue + finalHueShiftDeg));
+  return {
+    id: layer.id,
+    name: layer.name,
+    media_type: layer.mediaType,
+    path: layer.path,
+    z_index: layer.zIndex,
+    enabled: layer.enabled,
+    playing: layer.playing,
+    opacity: finalOpacity,
+    fade_factor: layer.fadeFactor,
+    blend_mode: layer.blendMode,
+    volume: layer.volume,
+    mute: layer.mute,
+    loop_enabled: layer.loop,
+    offset_x: fx.offsetX ?? 0,
+    offset_y: fx.offsetY ?? 0,
+    scale_x: finalScaleX,
+    scale_y: finalScaleY,
+    rotation_deg: finalRotationDeg,
+    brightness: fx.brightness,
+    contrast: fx.contrast,
+    saturation: fx.saturation,
+    hue_shift_deg: totalHueDeg,
+    vignette: fx.vignette ?? 0,
+    rgb_split: finalRgbSplit,
+    invert: fx.invert,
+    mirror_x: fx.mirror,
+  };
+}

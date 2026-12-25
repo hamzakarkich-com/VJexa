@@ -4,9 +4,16 @@ import {
   D3D11_DRIFT_SEEK_COOLDOWN_MS,
   D3D11_DRIFT_SEEK_THRESHOLD_MS,
   D3D11_DRIFT_SUSTAINED_MS,
+  VISUALIZER_SYNC_INTERVAL_LOW_END_MS,
+  VISUALIZER_SYNC_INTERVAL_MS,
+  buildD3d11EffectsPayload,
+  buildNativeMultiLayerState,
+  buildNativeVisualizerPayloads,
   createD3d11SyncCache,
+  effectsEqual,
   evaluateSustainedDriftSeek,
   planD3d11Sync,
+  shouldSendVisualizerSync,
   type D3d11EffectsPayload,
   type D3d11MediaSnapshot,
 } from '../src/lib/d3d11Sync';
@@ -222,5 +229,325 @@ describe('evaluateSustainedDriftSeek', () => {
     expect(s3.shouldSeek).toBe(true);
     expect(s3.nextSustainedSinceMs).toBeNull();
     expect(s3.nextLastSeekAtMs).toBe(2000 + D3D11_DRIFT_SEEK_COOLDOWN_MS);
+  });
+});
+
+describe('native visualizer sync contract', () => {
+  it('throttles sends to 33 ms standard and 40 ms on low-end GPUs', () => {
+    expect(shouldSendVisualizerSync(0, 100, false)).toBe(true);
+    expect(shouldSendVisualizerSync(1000, 1000 + VISUALIZER_SYNC_INTERVAL_MS - 1, false)).toBe(false);
+    expect(shouldSendVisualizerSync(1000, 1000 + VISUALIZER_SYNC_INTERVAL_MS, false)).toBe(true);
+    expect(
+      shouldSendVisualizerSync(1000, 1000 + VISUALIZER_SYNC_INTERVAL_LOW_END_MS - 1, true)
+    ).toBe(false);
+    expect(shouldSendVisualizerSync(1000, 1000 + VISUALIZER_SYNC_INTERVAL_LOW_END_MS, true)).toBe(
+      true
+    );
+  });
+
+  it('emits snake_case Rust payloads sorted by z_index with accurate opacity and fallback frames', () => {
+    const payloads = buildNativeVisualizerPayloads(
+      [
+        {
+          id: 'vid-1',
+          mediaType: 'video',
+          enabled: true,
+          zIndex: 0,
+          opacity: 100,
+          fadeFactor: 1,
+          blendMode: 'normal',
+        },
+        {
+          id: 'aud-disabled',
+          mediaType: 'audio',
+          enabled: false,
+          zIndex: 1,
+          opacity: 100,
+          fadeFactor: 1,
+          blendMode: 'normal',
+        },
+        {
+          id: 'aud-top',
+          mediaType: 'audio',
+          enabled: true,
+          zIndex: 3,
+          opacity: 50,
+          fadeFactor: 0.5,
+          blendMode: 'screen',
+          visualizerConfig: {
+            mode: 'mirror-bars',
+            source: 'layer',
+            primaryColor: '#11aaee',
+            secondaryColor: '#ffaa00',
+            sensitivity: 1.5,
+            smoothing: 0.65,
+            thickness: 4,
+            glow: true,
+            offsetX: 10,
+            offsetY: -5,
+            scale: 1.25,
+          },
+        },
+        {
+          id: 'aud-low',
+          mediaType: 'audio',
+          enabled: true,
+          zIndex: 1,
+          opacity: 100,
+          fadeFactor: 1,
+          blendMode: 'add',
+        },
+      ],
+      {
+        'aud-top': {
+          bins: [10, 120, 255],
+          wave: [128, 180, 76],
+          bass: 0.8,
+          mid: 0.5,
+          high: 0.25,
+        },
+      },
+      { blackout: false, masterOpacity: 80 }
+    );
+
+    expect(payloads).toHaveLength(2);
+    expect(payloads[0].layer_id).toBe('aud-low');
+    expect(payloads[0].z_index).toBe(1);
+    expect(payloads[0].opacity).toBeCloseTo(0.8, 5);
+    expect(payloads[0].frame).toEqual({ bins: [], wave: [], bass: 0, mid: 0, high: 0 });
+
+    expect(payloads[1]).toEqual({
+      layer_id: 'aud-top',
+      z_index: 3,
+      opacity: 0.2,
+      blend_mode: 'screen',
+      config: {
+        mode: 'mirror-bars',
+        primary_color: '#11aaee',
+        secondary_color: '#ffaa00',
+        sensitivity: 1.5,
+        smoothing: 0.65,
+        thickness: 4,
+        glow: true,
+        offset_x: 10,
+        offset_y: -5,
+        scale: 1.25,
+      },
+      frame: {
+        bins: [10, 120, 255],
+        wave: [128, 180, 76],
+        bass: 0.8,
+        mid: 0.5,
+        high: 0.25,
+      },
+    });
+  });
+
+  it('returns an empty list during blackout or zero master opacity', () => {
+    const layers = [
+      {
+        id: 'aud-1',
+        mediaType: 'audio' as const,
+        enabled: true,
+        zIndex: 1,
+        opacity: 100,
+        fadeFactor: 1,
+        blendMode: 'normal' as const,
+      },
+    ];
+    expect(buildNativeVisualizerPayloads(layers, undefined, { blackout: true, masterOpacity: 100 })).toEqual(
+      []
+    );
+    expect(buildNativeVisualizerPayloads(layers, undefined, { blackout: false, masterOpacity: 0 })).toEqual(
+      []
+    );
+  });
+});
+
+describe('D3D11 transform and extended effect payload mapping', () => {
+  it('converts UI degrees, percentages, and ranges into D3D11 shader units with exact NDC signs', () => {
+    const payload = buildD3d11EffectsPayload(
+      {
+        blendMode: 'screen',
+        effects: {
+          brightness: 150,
+          contrast: 80,
+          saturation: 120,
+          hue: 30,
+          hueShiftDeg: -120,
+          blur: 0,
+          invert: true,
+          mirror: true,
+          offsetX: 25,
+          offsetY: 50,
+          scaleX: 1.5,
+          scaleY: 0.75,
+          rotationDeg: 90,
+          vignette: 60,
+          rgbSplit: 50,
+        },
+      },
+      0.7
+    );
+
+    expect(payload.opacity).toBeCloseTo(0.7, 5);
+    expect(payload.brightness).toBeCloseTo(1.5, 5);
+    expect(payload.contrast).toBeCloseTo(0.8, 5);
+    expect(payload.saturation).toBeCloseTo(1.2, 5);
+    expect(payload.invert).toBe(true);
+    expect(payload.mirrorX).toBe(true);
+    expect(payload.blendMode).toBe('screen');
+    expect(payload.offsetX).toBeCloseTo(0.5, 5);
+    expect(payload.offsetY).toBeCloseTo(-1.0, 5);
+    expect(payload.scaleX).toBeCloseTo(1.5, 5);
+    expect(payload.scaleY).toBeCloseTo(0.75, 5);
+    expect(payload.rotationRad).toBeCloseTo(-Math.PI / 2, 5);
+    expect(payload.hueShiftRad).toBeCloseTo(-Math.PI / 2, 5);
+    expect(payload.vignette).toBeCloseTo(0.6, 5);
+    expect(payload.rgbSplit).toBeCloseTo(0.025, 5);
+  });
+
+  it('detects changes to transform and extended effect fields in effectsEqual and planD3d11Sync', () => {
+    expect(effectsEqual(BASE_EFFECTS, { ...BASE_EFFECTS, hueShiftRad: 0, vignette: 0, rgbSplit: 0, offsetX: 0, offsetY: 0, scaleX: 1, scaleY: 1, rotationRad: 0 })).toBe(true);
+    expect(effectsEqual(BASE_EFFECTS, { ...BASE_EFFECTS, offsetX: 0.2 })).toBe(false);
+    expect(effectsEqual(BASE_EFFECTS, { ...BASE_EFFECTS, vignette: 0.5 })).toBe(false);
+    expect(effectsEqual(BASE_EFFECTS, { ...BASE_EFFECTS, rgbSplit: 0.01 })).toBe(false);
+
+    const cache = planD3d11Sync(
+      createD3d11SyncCache(),
+      { blackout: false, fitCover: false, effects: BASE_EFFECTS, topVideo: BASE_VIDEO },
+      1000
+    ).nextCache;
+
+    const updated = planD3d11Sync(
+      cache,
+      {
+        blackout: false,
+        fitCover: false,
+        effects: { ...BASE_EFFECTS, rotationRad: -0.5 },
+        topVideo: BASE_VIDEO,
+      },
+      1050
+    );
+    expect(updated.setEffects?.rotationRad).toBeCloseTo(-0.5, 5);
+  });
+
+  it('maps LayerState into NativeMultiLayerState preserving combined hue shift and defaults', () => {
+    const mapped = buildNativeMultiLayerState({
+      id: 'vid-1',
+      name: 'Main',
+      clipId: null,
+      assetId: null,
+      path: 'C:\\media\\main.mp4',
+      mediaType: 'video',
+      sourceUrl: '',
+      zIndex: 2,
+      enabled: true,
+      playing: true,
+      fadeFactor: 1,
+      loop: true,
+      mute: false,
+      speed: 1,
+      volume: 80,
+      opacity: 90,
+      blendMode: 'add',
+      positionMs: 0,
+      durationMs: 10000,
+      effects: {
+        brightness: 120,
+        contrast: 100,
+        saturation: 110,
+        hue: 15,
+        hueShiftDeg: 30,
+        blur: 0,
+        invert: false,
+        mirror: true,
+        offsetX: -10,
+        offsetY: 15,
+        scaleX: 1.25,
+        scaleY: 0.9,
+        rotationDeg: -45,
+        vignette: 40,
+        rgbSplit: 20,
+      },
+    });
+
+    expect(mapped.hue_shift_deg).toBe(45);
+    expect(mapped.offset_x).toBe(-10);
+    expect(mapped.offset_y).toBe(15);
+    expect(mapped.scale_x).toBe(1.25);
+    expect(mapped.scale_y).toBe(0.9);
+    expect(mapped.rotation_deg).toBe(-45);
+    expect(mapped.vignette).toBe(40);
+    expect(mapped.rgb_split).toBe(20);
+    expect(mapped.invert).toBe(false);
+    expect(mapped.mirror_x).toBe(true);
+  });
+
+  it('applies live audioMod frames in D3D11 single- and multi-layer payloads', () => {
+    const baseLayer = {
+      id: 'layer-mod',
+      name: 'Reactive Video',
+      clipId: null,
+      assetId: null,
+      path: 'C:\\media\\main.mp4',
+      mediaType: 'video' as const,
+      sourceUrl: '',
+      zIndex: 1,
+      enabled: true,
+      playing: true,
+      fadeFactor: 1,
+      loop: true,
+      mute: false,
+      speed: 1,
+      volume: 100,
+      opacity: 100,
+      blendMode: 'normal' as const,
+      positionMs: 0,
+      durationMs: 10000,
+      effects: {
+        brightness: 100,
+        contrast: 100,
+        saturation: 100,
+        hue: 0,
+        hueShiftDeg: 0,
+        blur: 0,
+        invert: false,
+        mirror: false,
+        offsetX: 0,
+        offsetY: 0,
+        scaleX: 1,
+        scaleY: 1,
+        rotationDeg: 0,
+        vignette: 0,
+        rgbSplit: 0,
+      },
+      audioMod: {
+        enabled: true,
+        source: 'bass' as const,
+        opacityAmount: 0,
+        scaleAmount: 1,
+        rotationDegAmount: 30,
+        hueShiftDegAmount: 60,
+        rgbSplitAmount: 0.5,
+      },
+    };
+
+    const unmodulated = buildD3d11EffectsPayload(baseLayer, 1);
+    expect(unmodulated.scaleX).toBe(1);
+    expect(unmodulated.rgbSplit).toBe(0);
+
+    const frame = { bins: [], wave: [], bass: 1.0, mid: 0, high: 0 };
+    const single = buildD3d11EffectsPayload(baseLayer, 1, frame);
+    expect(single.scaleX).toBeCloseTo(1.5, 4);
+    expect(single.rotationRad).toBeCloseTo(-(30 * Math.PI) / 180, 4);
+    expect(single.hueShiftRad).toBeCloseTo((60 * Math.PI) / 180, 4);
+    expect(single.rgbSplit).toBeCloseTo(0.025, 4);
+
+    const multi = buildNativeMultiLayerState(baseLayer, frame);
+    expect(multi.scale_x).toBeCloseTo(1.5, 4);
+    expect(multi.rotation_deg).toBeCloseTo(30, 4);
+    expect(multi.hue_shift_deg).toBeCloseTo(60, 4);
+    expect(multi.rgb_split).toBeCloseTo(50, 4);
   });
 });
