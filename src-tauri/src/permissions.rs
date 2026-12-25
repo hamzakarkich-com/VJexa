@@ -130,6 +130,7 @@ impl MediaPermissionState {
         }
     }
 
+    #[cfg(test)]
     pub fn reset_all(&self) {
         if let Ok(mut p) = self.policies.lock() {
             p.camera = PermissionPolicy::Ask;
