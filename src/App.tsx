@@ -71,12 +71,10 @@ import type {
   RemoteAnnouncement,
   RemoteConfig,
   ShortcutActionName,
-  TextLayerConfig,
   TransitionType,
   UpdatePreferences,
   UpdateStatus,
   UpdaterStatusInfo,
-  VisualizerConfig,
 } from './types';
 import {
   ACCEPT_MEDIA_ATTR,
@@ -84,6 +82,8 @@ import {
   APP_VERSION,
   BLEND_MODES,
   DEFAULT_LAYER_EFFECTS,
+  DEFAULT_TEXT_CONFIG,
+  DEFAULT_VISUALIZER_CONFIG,
   PROJECT_TEMPLATES,
   TRANSITION_TYPES,
   assetToClip,
@@ -93,6 +93,7 @@ import {
   detectMediaType,
   downloadJsonFile,
   formatBytes,
+  formatProjectDisplayName,
   formatTimeMs,
   formatTimeSec,
   getExtension,
@@ -106,6 +107,8 @@ import {
   normalizeLayerEffects,
   normalizePermissions,
   normalizeSpeed,
+  normalizeTextConfig,
+  normalizeVisualizerConfig,
   parseProjectJson,
   probeAndThumbnail,
   removeRecentProject,
@@ -176,14 +179,20 @@ import { SceneCanvas } from './components/SceneCanvas';
 import { DeckClipCard, MediaLibraryRow } from './components/StudioListItems';
 import { RemoteOutputWindow } from './components/RemoteOutputWindow';
 import { SettingsDialog } from './components/SettingsDialog';
-import { ContextMenu } from './components/ContextMenu';
+import {
+  ContextMenu,
+  DeckTabContextMenu,
+  GlobalTextContextMenuHost,
+  MediaItemContextMenu,
+  WorkspaceContextMenu,
+} from './components/ContextMenu';
 import { ConfirmDialog, TemplatesDialog, TextInputDialog } from './components/Dialogs';
 import { AnnouncementBar } from './components/UpdateCenter';
 import {
   CameraLayerDialog,
   MidiDialog,
-  TextLayerDialog,
-  VisualizerLayerDialog,
+  TextInspectorControls,
+  VisualizerInspectorControls,
 } from './components/StudioPanels';
 import {
   PermissionDialog,
@@ -334,11 +343,9 @@ function VJexaStudio() {
     warningMessage: string | null;
   } | null>(null);
   const [showEffects, setShowEffects] = useState(false);
-  const [textDialogOpen, setTextDialogOpen] = useState(false);
-  const [editingTextLayerId, setEditingTextLayerId] = useState<string | null>(null);
+  const [showTextSettings, setShowTextSettings] = useState(true);
+  const [showVisualizerSettings, setShowVisualizerSettings] = useState(true);
   const [cameraDialogOpen, setCameraDialogOpen] = useState(false);
-  const [visualizerDialogOpen, setVisualizerDialogOpen] = useState(false);
-  const [editingVisualizerLayerId, setEditingVisualizerLayerId] = useState<string | null>(null);
   const [pendingPermission, setPendingPermission] = useState<{
     kind: MediaPermissionKind;
     resolve: (allowed: boolean) => void;
@@ -378,6 +385,19 @@ function VJexaStudio() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<'output' | 'shortcuts' | 'preferences' | 'engine' | 'updates'>('output');
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [workspaceContextMenu, setWorkspaceContextMenu] = useState<{ x: number; y: number } | null>(
+    null
+  );
+  const [mediaContextMenu, setMediaContextMenu] = useState<{
+    x: number;
+    y: number;
+    asset: MediaAsset;
+  } | null>(null);
+  const [deckContextMenu, setDeckContextMenu] = useState<{
+    x: number;
+    y: number;
+    deck: Deck;
+  } | null>(null);
   const [dialog, setDialog] = useState<PendingDialog>(null);
   const [internalDrag, setInternalDrag] = useState<{
     kind: 'asset' | 'clip';
@@ -746,6 +766,37 @@ function VJexaStudio() {
     setBpm(next);
     if (next > 0) showStatus(`BPM: ${next}`, 2000);
   }, [showStatus]);
+
+  const addLiveTextLayer = useCallback(() => {
+    const name = 'Text Overlay';
+    const config = normalizeTextConfig(DEFAULT_TEXT_CONFIG);
+    const created = engine.addTextLayer(name, config);
+    setSelectedLayerId(created.id);
+    setShowInspector(true);
+    setShowTextSettings(true);
+    showStatus(`Added live text layer "${name}"`, 2200);
+  }, [engine, showStatus]);
+
+  const addLiveVisualizer = useCallback(() => {
+    const name = 'Live Audio Waves';
+    const config = normalizeVisualizerConfig({ ...DEFAULT_VISUALIZER_CONFIG, source: 'mic' });
+    const created = engine.addVisualizerLayer(name, config);
+    setSelectedLayerId(created.id);
+    setShowInspector(true);
+    setShowVisualizerSettings(true);
+    if (!audioReactOn) {
+      void startMicAudioReact().then((started) => {
+        if (!started) {
+          showStatus(
+            `Added visualizer "${name}" — allow microphone to animate live input`,
+            5000
+          );
+        }
+      });
+    } else {
+      showStatus(`Added live visualizer "${name}"`, 2500);
+    }
+  }, [audioReactOn, engine, showStatus, startMicAudioReact]);
 
   // Clean up audio, MIDI, and pending native update handle on unmount
   useEffect(() => {
@@ -1850,36 +1901,45 @@ function VJexaStudio() {
     });
   }, []);
 
-  const deleteDeck = useCallback(() => {
-    if (decks.length < 2) {
-      showStatus('At least one deck must remain', 3000);
-      return;
-    }
-    const remove = () => {
-      const target = decks.find((d) => d.id === activeDeckId);
-      target?.clips.forEach((c) => engine.stopByClipId(c.id));
-      setDecks((prev) => {
-        const idx = prev.findIndex((d) => d.id === activeDeckId);
-        const remaining = prev.filter((d) => d.id !== activeDeckId);
-        const nextActive = remaining[Math.max(0, idx - 1)] ?? remaining[0];
-        if (nextActive) setActiveDeckId(nextActive.id);
-        return remaining;
-      });
-    };
+  const deleteDeckById = useCallback(
+    (targetDeckId: string) => {
+      if (decks.length < 2) {
+        showStatus('At least one deck must remain', 3000);
+        return;
+      }
+      const remove = () => {
+        const target = decks.find((d) => d.id === targetDeckId);
+        target?.clips.forEach((c) => engine.stopByClipId(c.id));
+        setDecks((prev) => {
+          const idx = prev.findIndex((d) => d.id === targetDeckId);
+          const remaining = prev.filter((d) => d.id !== targetDeckId);
+          if (activeDeckId === targetDeckId) {
+            const nextActive = remaining[Math.max(0, idx - 1)] ?? remaining[0];
+            if (nextActive) setActiveDeckId(nextActive.id);
+          }
+          return remaining;
+        });
+      };
 
-    if (settings.confirmDeletes) {
-      setDialog({
-        kind: 'confirm',
-        title: 'Delete deck',
-        message: 'Remove this deck and all its clip slots? Imported media files stay in the library.',
-        confirmLabel: 'Delete',
-        danger: true,
-        onConfirm: remove,
-      });
-    } else {
-      remove();
-    }
-  }, [decks, activeDeckId, engine, settings.confirmDeletes, showStatus]);
+      if (settings.confirmDeletes) {
+        setDialog({
+          kind: 'confirm',
+          title: 'Delete deck',
+          message: 'Remove this deck and all its clip slots? Imported media files stay in the library.',
+          confirmLabel: 'Delete',
+          danger: true,
+          onConfirm: remove,
+        });
+      } else {
+        remove();
+      }
+    },
+    [decks, activeDeckId, engine, settings.confirmDeletes, showStatus]
+  );
+
+  const deleteDeck = useCallback(() => {
+    deleteDeckById(activeDeckId);
+  }, [deleteDeckById, activeDeckId]);
 
   const removeClip = useCallback(
     (deckId: string, clipId: string) => {
@@ -2162,7 +2222,9 @@ function VJexaStudio() {
   const saveProject = useCallback(
     (askName = false) => {
       const finalizeSave = async (fileName: string, targetPath?: string) => {
-        const safeName = fileName.endsWith('.json') ? fileName : `${fileName}.json`;
+        const safeName = /\.json$/i.test(fileName.trim())
+          ? fileName.trim()
+          : `${fileName.trim() || 'Untitled Show'}.json`;
         const data = serializeProject(
           safeName,
           media,
@@ -2220,7 +2282,7 @@ function VJexaStudio() {
             clipCount: decks.reduce((acc, d) => acc + d.clips.length, 0),
           })
         );
-        showStatus(`Saved ${displayName}`, 3500);
+        showStatus(`Saved ${formatProjectDisplayName(displayName)}`, 3500);
       };
 
       if (isTauriRuntime()) {
@@ -2232,8 +2294,8 @@ function VJexaStudio() {
         setDialog({
           kind: 'input',
           title: 'Save project as',
-          label: 'Project filename',
-          initialValue: projectName,
+          label: 'Project name',
+          initialValue: formatProjectDisplayName(projectName),
           onConfirm: (name) => void finalizeSave(name),
         });
       } else {
@@ -2661,9 +2723,7 @@ function VJexaStudio() {
         settingsOpen ||
         templatesOpen ||
         midiDialogOpen ||
-        textDialogOpen ||
         cameraDialogOpen ||
-        visualizerDialogOpen ||
         Boolean(pendingPermission) ||
         Boolean(audioInputPrompt)
       ) {
@@ -2734,9 +2794,7 @@ function VJexaStudio() {
     settingsOpen,
     templatesOpen,
     midiDialogOpen,
-    textDialogOpen,
     cameraDialogOpen,
-    visualizerDialogOpen,
     pendingPermission,
     audioInputPrompt,
     dialog,
@@ -3166,6 +3224,10 @@ function VJexaStudio() {
   const handleContextMenuClip = useCallback(
     (e: MouseEvent, clip: Clip, deckId: string) => {
       e.preventDefault();
+      e.stopPropagation();
+      setWorkspaceContextMenu(null);
+      setMediaContextMenu(null);
+      setDeckContextMenu(null);
       setSelectedClipId(clip.id);
       setContextMenu({
         x: e.clientX,
@@ -3176,6 +3238,35 @@ function VJexaStudio() {
     },
     []
   );
+
+  const handleContextMenuWorkspace = useCallback((e: MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-clip-id]')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu(null);
+    setMediaContextMenu(null);
+    setDeckContextMenu(null);
+    setWorkspaceContextMenu({ x: e.clientX, y: e.clientY });
+  }, []);
+
+  const handleContextMenuAsset = useCallback((e: MouseEvent, asset: MediaAsset) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu(null);
+    setWorkspaceContextMenu(null);
+    setDeckContextMenu(null);
+    setMediaContextMenu({ x: e.clientX, y: e.clientY, asset });
+  }, []);
+
+  const handleContextMenuDeck = useCallback((e: MouseEvent, deck: Deck) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu(null);
+    setWorkspaceContextMenu(null);
+    setMediaContextMenu(null);
+    setDeckContextMenu({ x: e.clientX, y: e.clientY, deck });
+  }, []);
 
   const handlePointerStartAsset = useCallback((e: ReactPointerEvent, asset: MediaAsset) => {
     internalDragStartRef.current = {
@@ -3311,7 +3402,7 @@ function VJexaStudio() {
           className="flex shrink-0 items-center justify-between gap-3 border-b border-vj-secondary-border bg-vj-secondary-soft px-4 py-1.5 text-[12px] text-vj-warning-pale"
         >
           <span className="min-w-0 truncate">
-            Recovered unsaved session: <strong className="font-semibold text-vj-text">{recoveryCandidate.projectName}</strong>{' '}
+            Recovered unsaved session: <strong className="font-semibold text-vj-text">{formatProjectDisplayName(recoveryCandidate.projectName)}</strong>{' '}
             <span className="font-mono text-[11px] tabular-nums text-vj-secondary-text">
               · {new Date(recoveryCandidate.savedAt).toLocaleString()}
             </span>
@@ -3344,11 +3435,11 @@ function VJexaStudio() {
       )}
 
       {/* Top Toolbar */}
-      <header className="relative flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-vj-border bg-vj-surface-dim px-3 sm:gap-4 sm:px-4">
+      <header className="relative flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-vj-border bg-vj-surface-dim px-3 sm:grid sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:gap-4 sm:px-4">
         <div className="vj-brand-line pointer-events-none absolute inset-x-0 top-0 h-[2px] opacity-90" />
 
         {/* Brand + Project Name */}
-        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+        <div className="flex min-w-0 items-center gap-2 sm:justify-self-start sm:gap-2.5">
           <button
             type="button"
             onClick={() => setShowLibrary((v) => !v)}
@@ -3379,22 +3470,26 @@ function VJexaStudio() {
                 kind: 'input',
                 title: 'Rename project',
                 label: 'Project name',
-                initialValue: projectName,
-                onConfirm: (v) => setProjectName(v.endsWith('.json') ? v : `${v}.json`),
+                initialValue: formatProjectDisplayName(projectName),
+                onConfirm: (v) => {
+                  const clean = v.trim();
+                  if (!clean) return;
+                  setProjectName(/\.json$/i.test(clean) ? clean : `${clean}.json`);
+                },
               })
             }
             className="hidden h-8 min-w-0 max-w-[148px] items-center truncate rounded-md px-2 text-[13px] font-medium text-vj-text-secondary transition-colors hover:bg-vj-surface-elevated hover:text-vj-text sm:inline-flex lg:max-w-[240px] cursor-pointer"
             title="Click to rename project"
           >
             <span className="truncate">
-              {projectName}
+              {formatProjectDisplayName(projectName)}
               {isDirty ? ' *' : ''}
             </span>
           </button>
         </div>
 
         {/* Center Actions — grouped with hairline dividers */}
-        <nav aria-label="Project controls" className="flex shrink-0 items-center gap-1">
+        <nav aria-label="Project controls" className="flex shrink-0 items-center gap-1 sm:justify-self-center">
           <div className="hidden items-center gap-0.5 sm:flex">
             <button
               type="button"
@@ -3467,7 +3562,7 @@ function VJexaStudio() {
         </nav>
 
         {/* Right Primary Output Control */}
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2 sm:justify-self-end">
           <button
             type="button"
             aria-pressed={outputOpen}
@@ -3528,10 +3623,7 @@ function VJexaStudio() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setEditingTextLayerId(null);
-                  setTextDialogOpen(true);
-                }}
+                onClick={addLiveTextLayer}
                 className="vj-btn vj-btn-secondary w-full hover:border-vj-primary hover:bg-vj-primary-soft"
               >
                 <Type className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
@@ -3547,10 +3639,7 @@ function VJexaStudio() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setEditingVisualizerLayerId(null);
-                  setVisualizerDialogOpen(true);
-                }}
+                onClick={addLiveVisualizer}
                 className="vj-btn vj-btn-secondary col-span-2 w-full hover:border-vj-primary hover:bg-vj-primary-soft"
               >
                 <Activity className="h-3.5 w-3.5 shrink-0 text-vj-primary" />
@@ -3682,6 +3771,7 @@ function VJexaStudio() {
                     onAddToDeck={addAssetToDeck}
                     onPromptRelink={promptRelink}
                     onPointerStartAsset={handlePointerStartAsset}
+                    onContextMenuAsset={handleContextMenuAsset}
                   />
                 ))}
                 </div>
@@ -3704,6 +3794,7 @@ function VJexaStudio() {
                     role="tab"
                     aria-selected={active}
                     onClick={() => setActiveDeckId(d.id)}
+                    onContextMenu={(e) => handleContextMenuDeck(e, d)}
                     onDoubleClick={() =>
                       setDialog({
                         kind: 'input',
@@ -3771,6 +3862,7 @@ function VJexaStudio() {
           {/* Clip Grid Surface */}
           <div
             ref={deckGridRef}
+            onContextMenu={handleContextMenuWorkspace}
             className={`min-h-0 flex-1 overflow-y-auto p-4 transition-colors ${
               isDraggingFiles || (internalDrag?.kind === 'asset' && internalDrag.overDeck)
                 ? 'bg-vj-primary-soft/50 ring-1 ring-inset ring-vj-primary'
@@ -4643,31 +4735,79 @@ function VJexaStudio() {
                 )}
 
                 {selectedLayer.mediaType === 'text' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingTextLayerId(selectedLayer.id);
-                      setTextDialogOpen(true);
-                    }}
-                    className="vj-btn vj-btn-secondary w-full hover:border-vj-primary"
-                  >
-                    <Type className="h-3.5 w-3.5 text-vj-primary" />
-                    Edit text overlay
-                  </button>
+                  <div className="border-t border-vj-border pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowTextSettings((v) => !v)}
+                      className="flex h-7 w-full items-center justify-between text-[11px] font-medium text-vj-text-secondary hover:text-vj-text cursor-pointer"
+                    >
+                      <span className="flex items-center">
+                        <span>Text Settings</span>
+                        <span className="ml-1.5 text-[10px] font-normal text-vj-primary-text">
+                          · Live
+                        </span>
+                      </span>
+                      {showTextSettings ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    {showTextSettings && (
+                      <TextInspectorControls
+                        layerName={selectedLayer.name}
+                        config={selectedLayer.textConfig}
+                        onChangeName={(name) => engine.updateLayer(selectedLayer.id, { name })}
+                        onChangeConfig={(textConfig) =>
+                          engine.updateLayer(selectedLayer.id, { textConfig })
+                        }
+                      />
+                    )}
+                  </div>
                 )}
 
                 {selectedLayer.mediaType === 'audio' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingVisualizerLayerId(selectedLayer.id);
-                      setVisualizerDialogOpen(true);
-                    }}
-                    className="vj-btn vj-btn-secondary w-full hover:border-vj-primary"
-                  >
-                    <Activity className="h-3.5 w-3.5 text-vj-primary" />
-                    Edit visualizer style
-                  </button>
+                  <div className="border-t border-vj-border pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowVisualizerSettings((v) => !v)}
+                      className="flex h-7 w-full items-center justify-between text-[11px] font-medium text-vj-text-secondary hover:text-vj-text cursor-pointer"
+                    >
+                      <span className="flex items-center">
+                        <span>Visualizer Settings</span>
+                        <span className="ml-1.5 text-[10px] font-normal text-vj-primary-text">
+                          · {selectedLayer.visualizerConfig?.source === 'mic' ? 'Live' : 'Clip'}
+                        </span>
+                      </span>
+                      {showVisualizerSettings ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    {showVisualizerSettings && (
+                      <VisualizerInspectorControls
+                        layerName={selectedLayer.name}
+                        config={selectedLayer.visualizerConfig}
+                        onChangeName={(name) => engine.updateLayer(selectedLayer.id, { name })}
+                        onChangeConfig={(config) => {
+                          engine.updateLayer(selectedLayer.id, { visualizerConfig: config });
+                          if (selectedLayer.clipId) {
+                            setDecks((prev) =>
+                              prev.map((d) => ({
+                                ...d,
+                                clips: d.clips.map((c) =>
+                                  c.id === selectedLayer.clipId
+                                    ? { ...c, visualizerConfig: config }
+                                    : c
+                                ),
+                              }))
+                            );
+                          }
+                        }}
+                      />
+                    )}
+                  </div>
                 )}
 
                 {selectedLayer.mediaType !== 'text' && (
@@ -4929,34 +5069,101 @@ function VJexaStudio() {
         />
       )}
 
-      {/* Live Text Overlay Dialog */}
-      {textDialogOpen && (
-        <TextLayerDialog
-          title={editingTextLayerId ? 'Edit Live Text Layer' : 'Add Live Text Layer'}
-          initialName={
-            editingTextLayerId
-              ? layers.find((l) => l.id === editingTextLayerId)?.name ?? 'Text Overlay'
-              : 'Text Overlay'
-          }
-          initialConfig={
-            editingTextLayerId
-              ? layers.find((l) => l.id === editingTextLayerId)?.textConfig
-              : undefined
-          }
-          onConfirm={(name: string, config: TextLayerConfig) => {
-            if (editingTextLayerId) {
-              engine.updateLayer(editingTextLayerId, { name, textConfig: config });
-              showStatus(`Updated text layer "${name}"`, 2200);
-            } else {
-              const created = engine.addTextLayer(name, config);
-              setSelectedLayerId(created.id);
-              showStatus(`Added live text layer "${name}"`, 2500);
-            }
+      {/* Workspace Context Menu */}
+      {workspaceContextMenu && (
+        <WorkspaceContextMenu
+          x={workspaceContextMenu.x}
+          y={workspaceContextMenu.y}
+          gridSize={settings.gridSize}
+          blackout={blackout}
+          hasActiveLayers={layers.length > 0}
+          onClose={() => setWorkspaceContextMenu(null)}
+          onImportMedia={() => void handleImportFilesClick()}
+          onImportFolder={() => void handleImportFolderClick()}
+          onAddText={addLiveTextLayer}
+          onAddCamera={() => setCameraDialogOpen(true)}
+          onAddVisualizer={addLiveVisualizer}
+          onNewDeck={() => addDeck()}
+          onCycleGridSize={cycleGridSize}
+          onToggleBlackout={() => {
+            const next = !blackout;
+            engine.setBlackout(next);
+            showStatus(next ? 'Blackout active' : 'Output restored', next ? 0 : 2500);
           }}
-          onClose={() => {
-            setTextDialogOpen(false);
-            setEditingTextLayerId(null);
+          onStopAll={() => engine.stopAll()}
+        />
+      )}
+
+      {/* Media Library Item Context Menu */}
+      {mediaContextMenu && (
+        <MediaItemContextMenu
+          x={mediaContextMenu.x}
+          y={mediaContextMenu.y}
+          asset={mediaContextMenu.asset}
+          activeDeckName={activeDeck.name}
+          onClose={() => setMediaContextMenu(null)}
+          onAddToDeck={() => addAssetToDeck(mediaContextMenu.asset)}
+          onToggleFav={() => {
+            const { asset } = mediaContextMenu;
+            const nextFav = !asset.fav;
+            setMedia((prev) =>
+              prev.map((m) => (m.id === asset.id ? { ...m, fav: nextFav } : m))
+            );
+            setDecks((prev) =>
+              prev.map((d) => ({
+                ...d,
+                clips: d.clips.map((c) => (c.path === asset.path ? { ...c, fav: nextFav } : c)),
+              }))
+            );
           }}
+          onRelink={() => promptRelink(mediaContextMenu.asset.path)}
+          onCopyName={() => {
+            const text = mediaContextMenu.asset.name;
+            void navigator.clipboard?.writeText(text).catch(() => {});
+            showStatus(`Copied "${text}"`, 1800);
+          }}
+          onRemoveFromLibrary={() => {
+            const { asset } = mediaContextMenu;
+            setMedia((prev) => prev.filter((m) => m.id !== asset.id));
+            showStatus(`Removed "${asset.name}" from library`, 2200);
+          }}
+        />
+      )}
+
+      {/* Deck Tab Context Menu */}
+      {deckContextMenu && (
+        <DeckTabContextMenu
+          x={deckContextMenu.x}
+          y={deckContextMenu.y}
+          deck={deckContextMenu.deck}
+          canDelete={decks.length > 1}
+          onClose={() => setDeckContextMenu(null)}
+          onRename={() => {
+            const targetDeck = deckContextMenu.deck;
+            setDialog({
+              kind: 'input',
+              title: 'Rename deck',
+              label: 'Deck name',
+              initialValue: targetDeck.name,
+              onConfirm: (v) =>
+                setDecks((prev) =>
+                  prev.map((item) => (item.id === targetDeck.id ? { ...item, name: v } : item))
+                ),
+            });
+          }}
+          onDuplicate={() => {
+            const source = deckContextMenu.deck;
+            const copy: Deck = {
+              id: uid(),
+              name: `${source.name} Copy`,
+              clips: source.clips.map((c) => ({ ...c, id: uid() })),
+            };
+            setDecks((prev) => [...prev, copy]);
+            setActiveDeckId(copy.id);
+            showStatus(`Duplicated "${source.name}"`, 2000);
+          }}
+          onNewDeck={() => addDeck()}
+          onDelete={() => deleteDeckById(deckContextMenu.deck.id)}
         />
       )}
 
@@ -4977,59 +5184,6 @@ function VJexaStudio() {
             }
           }}
           onClose={() => setCameraDialogOpen(false)}
-        />
-      )}
-
-      {/* Real-Time Audio Visualizer Dialog */}
-      {visualizerDialogOpen && (
-        <VisualizerLayerDialog
-          title={editingVisualizerLayerId ? 'Edit Audio Visualizer' : 'Add Live Audio Visualizer'}
-          initialName={
-            editingVisualizerLayerId
-              ? layers.find((l) => l.id === editingVisualizerLayerId)?.name ?? 'Audio Visualizer'
-              : 'Live Audio Waves'
-          }
-          initialConfig={
-            editingVisualizerLayerId
-              ? layers.find((l) => l.id === editingVisualizerLayerId)?.visualizerConfig
-              : undefined
-          }
-          onConfirm={(name: string, config: VisualizerConfig) => {
-            if (editingVisualizerLayerId) {
-              const target = layers.find((l) => l.id === editingVisualizerLayerId);
-              engine.updateLayer(editingVisualizerLayerId, { name, visualizerConfig: config });
-              if (target?.clipId) {
-                setDecks((prev) =>
-                  prev.map((d) => ({
-                    ...d,
-                    clips: d.clips.map((c) =>
-                      c.id === target.clipId ? { ...c, visualizerConfig: config } : c
-                    ),
-                  }))
-                );
-              }
-              showStatus(`Updated visualizer "${name}"`, 2200);
-            } else {
-              const created = engine.addVisualizerLayer(name, config);
-              setSelectedLayerId(created.id);
-              if (config.source === 'mic' && !audioReactOn) {
-                void startMicAudioReact().then((started) => {
-                  if (!started) {
-                    showStatus(
-                      `Added visualizer "${name}" — allow microphone to animate live input`,
-                      5000
-                    );
-                  }
-                });
-              } else {
-                showStatus(`Added live visualizer "${name}"`, 2500);
-              }
-            }
-          }}
-          onClose={() => {
-            setVisualizerDialogOpen(false);
-            setEditingVisualizerLayerId(null);
-          }}
         />
       )}
 
@@ -5229,11 +5383,12 @@ function VJexaStudio() {
 export function App() {
   const outputMode = useMemo(() => isOutputWindow(), []);
 
-  if (outputMode) {
-    return <RemoteOutputWindow />;
-  }
-
-  return <VJexaStudio />;
+  return (
+    <>
+      {outputMode ? <RemoteOutputWindow /> : <VJexaStudio />}
+      <GlobalTextContextMenuHost />
+    </>
+  );
 }
 
 export default App;

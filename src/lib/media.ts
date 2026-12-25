@@ -21,6 +21,7 @@ import type {
   VisualizerMode,
   VisualizerSource,
 } from '../types';
+import { VJEXA_THEME } from './theme';
 
 export const APP_VERSION = '0.2.2';
 
@@ -109,8 +110,8 @@ export const DEFAULT_TEXT_CONFIG: TextLayerConfig = {
 export const DEFAULT_VISUALIZER_CONFIG: VisualizerConfig = {
   mode: 'bars',
   source: 'clip',
-  primaryColor: '#2fc4d9',
-  secondaryColor: '#a78bfa',
+  primaryColor: VJEXA_THEME.primary,
+  secondaryColor: VJEXA_THEME.secondary,
   sensitivity: 1.0,
   smoothing: 0.72,
   thickness: 3,
@@ -531,6 +532,12 @@ export function getFolderName(pathOrName: string): string {
 export function stripExtension(fileName: string): string {
   const idx = fileName.lastIndexOf('.');
   return idx > 0 ? fileName.slice(0, idx) : fileName;
+}
+
+export function formatProjectDisplayName(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return 'Untitled Show';
+  return trimmed.replace(/\.(json|vjexa)$/i, '') || trimmed;
 }
 
 export function detectMediaType(pathOrName: string): MediaType | null {

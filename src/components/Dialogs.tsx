@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Clock, Layers, Trash2 } from 'lucide-react';
 import type { ProjectTemplate, RecentProject } from '../types';
 import { DialogFrame } from './ui/DialogFrame';
+import { formatProjectDisplayName } from '../lib/media';
 
 interface ConfirmDialogProps {
   title: string;
@@ -238,7 +239,7 @@ export function TemplatesDialog({
                     className="min-w-0 flex-1 text-left cursor-pointer"
                   >
                     <div className="truncate text-[12px] font-medium text-vj-text">
-                      {recent.name}
+                      {formatProjectDisplayName(recent.name)}
                     </div>
                     <div className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-vj-text-muted">
                       {recent.path || 'Browser download'} · {recent.deckCount} deck{recent.deckCount === 1 ? '' : 's'} · {recent.clipCount} clip{recent.clipCount === 1 ? '' : 's'}
@@ -248,7 +249,7 @@ export function TemplatesDialog({
                     type="button"
                     onClick={() => onRemoveRecent(recent)}
                     title="Remove from recent list"
-                    aria-label={`Remove ${recent.name} from recent list`}
+                    aria-label={`Remove ${formatProjectDisplayName(recent.name)} from recent list`}
                     className="vj-icon-btn vj-icon-btn-sm hover:bg-vj-danger-soft hover:text-vj-danger-text"
                   >
                     <Trash2 className="h-3.5 w-3.5" />

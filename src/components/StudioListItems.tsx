@@ -16,6 +16,7 @@ export interface MediaLibraryRowProps {
   onAddToDeck: (asset: MediaAsset) => void;
   onPromptRelink: (path: string) => void;
   onPointerStartAsset?: (e: React.PointerEvent, asset: MediaAsset) => void;
+  onContextMenuAsset?: (e: React.MouseEvent, asset: MediaAsset) => void;
 }
 
 export const MediaLibraryRow = React.memo(function MediaLibraryRow({
@@ -24,11 +25,13 @@ export const MediaLibraryRow = React.memo(function MediaLibraryRow({
   onAddToDeck,
   onPromptRelink,
   onPointerStartAsset,
+  onContextMenuAsset,
 }: MediaLibraryRowProps) {
   return (
     <div
       data-asset-id={asset.id}
       onDragStart={(e) => e.preventDefault()}
+      onContextMenu={(e) => onContextMenuAsset?.(e, asset)}
       onPointerDown={(e) => {
         if (!asset.available) return;
         if (e.button !== 0) return;

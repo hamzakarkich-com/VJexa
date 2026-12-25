@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Sliders, Trash2, Type, Video } from 'lucide-react';
-import type { TextLayerConfig, VisualizerConfig, VisualizerMode, VisualizerSource } from '../types';
+import { Sliders, Trash2, Video } from 'lucide-react';
+import type { TextLayerConfig, VisualizerConfig, VisualizerMode } from '../types';
 import {
   DEFAULT_TEXT_CONFIG,
   DEFAULT_VISUALIZER_CONFIG,
@@ -18,205 +18,147 @@ import { DialogFrame } from './ui/DialogFrame';
 import { formatMediaAccessError } from './PermissionDialog';
 
 /* ============================================================================
- * Live Text & Lower-Third Overlay Dialog
+ * Live Text & Lower-Third Overlay Inline Inspector Controls
  * ========================================================================== */
 
-interface TextLayerDialogProps {
-  title?: string;
-  initialName?: string;
-  initialConfig?: Partial<TextLayerConfig>;
-  onConfirm: (name: string, config: TextLayerConfig) => void;
-  onClose: () => void;
+interface TextInspectorControlsProps {
+  layerName: string;
+  config?: Partial<TextLayerConfig>;
+  onChangeName: (name: string) => void;
+  onChangeConfig: (config: TextLayerConfig) => void;
 }
 
-export function TextLayerDialog({
-  title = 'Add Live Text Layer',
-  initialName = 'Text Overlay',
-  initialConfig,
-  onConfirm,
-  onClose,
-}: TextLayerDialogProps) {
-  const [name, setName] = useState(initialName);
-  const [cfg, setCfg] = useState<TextLayerConfig>(() =>
-    normalizeTextConfig(initialConfig ?? DEFAULT_TEXT_CONFIG)
-  );
+export function TextInspectorControls({
+  layerName,
+  config,
+  onChangeName,
+  onChangeConfig,
+}: TextInspectorControlsProps) {
+  const cfg = normalizeTextConfig(config ?? DEFAULT_TEXT_CONFIG);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
-
-  const submit = () => {
-    if (!cfg.text.trim()) return;
-    onConfirm(name.trim() || 'Text Overlay', normalizeTextConfig(cfg));
-    onClose();
+  const patchCfg = (patch: Partial<TextLayerConfig>) => {
+    onChangeConfig(normalizeTextConfig({ ...cfg, ...patch }));
   };
 
   return (
-    <DialogFrame
-      title={title}
-      titleId="text-layer-dialog-title"
-      widthClass="w-[468px]"
-      icon={<Type className="h-4 w-4 text-vj-primary" />}
-      onClose={onClose}
-      footer={
-        <>
-          <span className="text-[11px] text-vj-text-muted">Synced to preview and output</span>
-          <div className="flex items-center gap-2">
-            <button type="button" onClick={onClose} className="vj-btn vj-btn-secondary vj-btn-lg">
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={!cfg.text.trim()}
-              onClick={submit}
-              className="vj-btn vj-btn-primary vj-btn-lg"
-            >
-              Apply
-            </button>
-          </div>
-        </>
-      }
-    >
-      <div className="space-y-4 text-[12px]">
+    <div className="mt-2 space-y-2.5 text-[11px]">
+      <div>
+        <label htmlFor="text-inline-name" className="mb-1 block text-vj-text-secondary">
+          Layer label
+        </label>
+        <input
+          id="text-inline-name"
+          type="text"
+          value={layerName}
+          onChange={(e) => onChangeName(e.target.value)}
+          className="vj-input h-8 text-[12px]"
+        />
+      </div>
+
+      <div>
+        <label htmlFor="text-inline-content" className="mb-1 block text-vj-text-secondary">
+          Text content
+        </label>
+        <textarea
+          id="text-inline-content"
+          rows={2}
+          value={cfg.text}
+          onChange={(e) => patchCfg({ text: e.target.value })}
+          placeholder="Artist Name · Event Title"
+          className="vj-textarea py-1.5 px-2.5 text-[12px]"
+        />
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="text-inline-size">Font size</label>
+          <span className="font-mono tabular-nums text-vj-text">{cfg.fontSize} px</span>
+        </div>
+        <input
+          id="text-inline-size"
+          type="range"
+          min={20}
+          max={180}
+          value={cfg.fontSize}
+          onChange={(e) => patchCfg({ fontSize: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="text-inline-bg-op">Backdrop opacity</label>
+          <span className="font-mono tabular-nums text-vj-text">{cfg.bgOpacity}%</span>
+        </div>
+        <input
+          id="text-inline-bg-op"
+          type="range"
+          min={0}
+          max={100}
+          value={cfg.bgOpacity}
+          onChange={(e) => patchCfg({ bgOpacity: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
         <div>
-          <label htmlFor="text-layer-name" className="mb-1.5 block font-medium text-vj-text-secondary">
-            Layer label
+          <label htmlFor="text-inline-align" className="mb-1 block text-vj-text-secondary">
+            Align
           </label>
-          <input
-            id="text-layer-name"
-            type="text"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="vj-input vj-input-lg"
-          />
+          <select
+            id="text-inline-align"
+            value={cfg.align}
+            onChange={(e) => patchCfg({ align: e.target.value as TextLayerConfig['align'] })}
+            className="vj-select h-8 text-[12px]"
+          >
+            <option value="left">Left</option>
+            <option value="center">Center</option>
+            <option value="right">Right</option>
+          </select>
         </div>
-
         <div>
-          <label htmlFor="text-layer-content" className="mb-1.5 block font-medium text-vj-text-secondary">
-            Text content
+          <label htmlFor="text-inline-pos" className="mb-1 block text-vj-text-secondary">
+            Position
           </label>
-          <textarea
-            id="text-layer-content"
-            rows={3}
-            value={cfg.text}
-            onChange={(e) => setCfg((prev) => ({ ...prev, text: e.target.value }))}
-            placeholder="Artist Name · Event Title"
-            className="vj-textarea"
-          />
-        </div>
-
-        <div className="grid grid-cols-2 gap-4">
-          <div>
-            <label htmlFor="text-layer-size" className="mb-2 flex items-center justify-between text-vj-text-secondary">
-              <span>Font size</span>
-              <span className="font-mono text-[11px] tabular-nums text-vj-text">{cfg.fontSize} px</span>
-            </label>
-            <input
-              id="text-layer-size"
-              type="range"
-              min={20}
-              max={180}
-              value={cfg.fontSize}
-              onChange={(e) => setCfg((prev) => ({ ...prev, fontSize: Number(e.target.value) }))}
-              className="vj-slider"
-            />
-          </div>
-          <div>
-            <label htmlFor="text-layer-bg-op" className="mb-2 flex items-center justify-between text-vj-text-secondary">
-              <span>Backdrop opacity</span>
-              <span className="font-mono text-[11px] tabular-nums text-vj-text">{cfg.bgOpacity}%</span>
-            </label>
-            <input
-              id="text-layer-bg-op"
-              type="range"
-              min={0}
-              max={100}
-              value={cfg.bgOpacity}
-              onChange={(e) => setCfg((prev) => ({ ...prev, bgOpacity: Number(e.target.value) }))}
-              className="vj-slider"
-            />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label htmlFor="text-layer-align" className="mb-1.5 block font-medium text-vj-text-secondary">
-              Horizontal align
-            </label>
-            <select
-              id="text-layer-align"
-              value={cfg.align}
-              onChange={(e) =>
-                setCfg((prev) => ({
-                  ...prev,
-                  align: e.target.value as TextLayerConfig['align'],
-                }))
-              }
-              className="vj-select vj-select-lg"
-            >
-              <option value="left">Left</option>
-              <option value="center">Center</option>
-              <option value="right">Right</option>
-            </select>
-          </div>
-          <div>
-            <label htmlFor="text-layer-pos" className="mb-1.5 block font-medium text-vj-text-secondary">
-              Vertical position
-            </label>
-            <select
-              id="text-layer-pos"
-              value={cfg.position}
-              onChange={(e) =>
-                setCfg((prev) => ({
-                  ...prev,
-                  position: e.target.value as TextLayerConfig['position'],
-                }))
-              }
-              className="vj-select vj-select-lg"
-            >
-              <option value="top">Top</option>
-              <option value="center">Center</option>
-              <option value="bottom">Bottom (Lower-third)</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label className="flex h-9 items-center justify-between gap-2 rounded-md border border-vj-border bg-vj-canvas px-3 text-vj-text-secondary transition-colors hover:border-vj-border-strong cursor-pointer">
-            <span>Text color</span>
-            <span className="flex items-center gap-2">
-              <span className="font-mono text-[11px] uppercase tabular-nums text-vj-text-muted">
-                {cfg.color}
-              </span>
-              <input
-                type="color"
-                value={cfg.color}
-                onChange={(e) => setCfg((prev) => ({ ...prev, color: e.target.value }))}
-                className="vj-color-input"
-              />
-            </span>
-          </label>
-          <label className="flex h-9 items-center justify-between gap-2 rounded-md border border-vj-border bg-vj-canvas px-3 text-vj-text-secondary transition-colors hover:border-vj-border-strong cursor-pointer">
-            <span>Backdrop color</span>
-            <span className="flex items-center gap-2">
-              <span className="font-mono text-[11px] uppercase tabular-nums text-vj-text-muted">
-                {cfg.bgColor}
-              </span>
-              <input
-                type="color"
-                value={cfg.bgColor}
-                onChange={(e) => setCfg((prev) => ({ ...prev, bgColor: e.target.value }))}
-                className="vj-color-input"
-              />
-            </span>
-          </label>
+          <select
+            id="text-inline-pos"
+            value={cfg.position}
+            onChange={(e) => patchCfg({ position: e.target.value as TextLayerConfig['position'] })}
+            className="vj-select h-8 text-[12px]"
+          >
+            <option value="top">Top</option>
+            <option value="center">Center</option>
+            <option value="bottom">Bottom</option>
+          </select>
         </div>
       </div>
-    </DialogFrame>
+
+      <div className="grid grid-cols-2 gap-2">
+        <label className="flex h-8 items-center justify-between gap-1.5 rounded-md border border-vj-border bg-vj-canvas px-2 text-vj-text-secondary cursor-pointer hover:border-vj-border-strong">
+          <span className="truncate">Text</span>
+          <input
+            type="color"
+            aria-label="Text color"
+            title={cfg.color}
+            value={cfg.color}
+            onChange={(e) => patchCfg({ color: e.target.value })}
+            className="vj-color-input shrink-0"
+          />
+        </label>
+        <label className="flex h-8 items-center justify-between gap-1.5 rounded-md border border-vj-border bg-vj-canvas px-2 text-vj-text-secondary cursor-pointer hover:border-vj-border-strong">
+          <span className="truncate">Backdrop</span>
+          <input
+            type="color"
+            aria-label="Backdrop color"
+            title={cfg.bgColor}
+            value={cfg.bgColor}
+            onChange={(e) => patchCfg({ bgColor: e.target.value })}
+            className="vj-color-input shrink-0"
+          />
+        </label>
+      </div>
+    </div>
   );
 }
 
@@ -557,17 +499,8 @@ export function MidiDialog({
 }
 
 /* ============================================================================
- * Real-Time Audio Visualizer Dialog
+ * Real-Time Audio Visualizer Inline Inspector Controls
  * ========================================================================== */
-
-interface VisualizerLayerDialogProps {
-  title?: string;
-  initialName?: string;
-  initialConfig?: Partial<VisualizerConfig>;
-  allowSourceSwitch?: boolean;
-  onConfirm: (name: string, config: VisualizerConfig) => void;
-  onClose: () => void;
-}
 
 const VISUALIZER_MODES: Array<{ value: VisualizerMode; label: string }> = [
   { value: 'bars', label: 'Spectrum Bars' },
@@ -576,308 +509,218 @@ const VISUALIZER_MODES: Array<{ value: VisualizerMode; label: string }> = [
   { value: 'circle', label: 'Radial Circle' },
 ];
 
-export function VisualizerLayerDialog({
-  title = 'Add Audio Visualizer',
-  initialName = 'Live Audio Waves',
-  initialConfig,
-  allowSourceSwitch = false,
-  onConfirm,
-  onClose,
-}: VisualizerLayerDialogProps) {
-  const [name, setName] = useState(initialName);
-  const [cfg, setCfg] = useState<VisualizerConfig>(() =>
-    normalizeVisualizerConfig(initialConfig ?? { ...DEFAULT_VISUALIZER_CONFIG, source: 'mic' })
+interface VisualizerInspectorControlsProps {
+  layerName: string;
+  config?: Partial<VisualizerConfig>;
+  onChangeName: (name: string) => void;
+  onChangeConfig: (config: VisualizerConfig) => void;
+}
+
+export function VisualizerInspectorControls({
+  layerName,
+  config,
+  onChangeName,
+  onChangeConfig,
+}: VisualizerInspectorControlsProps) {
+  const cfg = normalizeVisualizerConfig(
+    config ?? { ...DEFAULT_VISUALIZER_CONFIG, source: 'mic' }
   );
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
-
-  const submit = () => {
-    const normalized = normalizeVisualizerConfig(cfg);
-    onConfirm(name.trim() || 'Audio Visualizer', normalized);
-    onClose();
+  const patchCfg = (patch: Partial<VisualizerConfig>) => {
+    onChangeConfig(normalizeVisualizerConfig({ ...cfg, ...patch }));
   };
 
   return (
-    <DialogFrame
-      title={title}
-      titleId="visualizer-dialog-title"
-      widthClass="w-[460px]"
-      icon={<Activity className="h-4 w-4 text-vj-primary" />}
-      onClose={onClose}
-      footer={
-        <>
-          <span className="text-[11px] text-vj-text-muted">
-            {cfg.source === 'mic'
-              ? 'Uses live mic / line-in (never sent to speakers)'
-              : 'Synced directly to playing audio clip'}
-          </span>
-          <div className="flex items-center gap-2">
-            <button type="button" onClick={onClose} className="vj-btn vj-btn-secondary vj-btn-lg">
-              Cancel
-            </button>
-            <button type="button" onClick={submit} className="vj-btn vj-btn-primary vj-btn-lg">
-              {initialConfig ? 'Update' : 'Add Visualizer'}
-            </button>
-          </div>
-        </>
-      }
-    >
-      <div className="space-y-4 text-[12px]">
-        <div>
-          <label htmlFor="viz-layer-name" className="mb-1.5 block font-medium text-vj-text-secondary">
-            Layer name
-          </label>
-          <input
-            id="viz-layer-name"
-            type="text"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="vj-input vj-input-lg text-[13px]"
-          />
-        </div>
-
-        <div className={`grid grid-cols-1 gap-3 ${allowSourceSwitch ? 'sm:grid-cols-2' : ''}`}>
-          <div>
-            <label htmlFor="viz-layer-mode" className="mb-1.5 block font-medium text-vj-text-secondary">
-              Style
-            </label>
-            <select
-              id="viz-layer-mode"
-              value={cfg.mode}
-              onChange={(e) =>
-                setCfg((prev) => ({ ...prev, mode: e.target.value as VisualizerMode }))
-              }
-              className="vj-select vj-select-lg"
-            >
-              {VISUALIZER_MODES.map((m) => (
-                <option key={m.value} value={m.value}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-          </div>
-          {allowSourceSwitch && (
-            <div>
-              <label htmlFor="viz-layer-source" className="mb-1.5 block font-medium text-vj-text-secondary">
-                Input source
-              </label>
-              <select
-                id="viz-layer-source"
-                value={cfg.source}
-                onChange={(e) =>
-                  setCfg((prev) => ({ ...prev, source: e.target.value as VisualizerSource }))
-                }
-                className="vj-select vj-select-lg"
-              >
-                <option value="mic">Microphone / Line-In</option>
-                <option value="clip">Music Clip</option>
-              </select>
-            </div>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label className="flex h-9 items-center justify-between gap-2 rounded-md border border-vj-border bg-vj-canvas px-3 text-vj-text-secondary cursor-pointer hover:border-vj-border-strong">
-            <span>Primary color</span>
-            <span className="flex items-center gap-2">
-              <span className="font-mono text-[11px] uppercase tabular-nums text-vj-text-muted">
-                {cfg.primaryColor}
-              </span>
-              <input
-                type="color"
-                value={cfg.primaryColor}
-                onChange={(e) => setCfg((prev) => ({ ...prev, primaryColor: e.target.value }))}
-                className="vj-color-input"
-              />
-            </span>
-          </label>
-          <label className="flex h-9 items-center justify-between gap-2 rounded-md border border-vj-border bg-vj-canvas px-3 text-vj-text-secondary cursor-pointer hover:border-vj-border-strong">
-            <span>Secondary color</span>
-            <span className="flex items-center gap-2">
-              <span className="font-mono text-[11px] uppercase tabular-nums text-vj-text-muted">
-                {cfg.secondaryColor}
-              </span>
-              <input
-                type="color"
-                value={cfg.secondaryColor}
-                onChange={(e) => setCfg((prev) => ({ ...prev, secondaryColor: e.target.value }))}
-                className="vj-color-input"
-              />
-            </span>
-          </label>
-        </div>
-
-        <div className="space-y-3 rounded-lg border border-vj-border bg-vj-canvas p-3.5">
-          <div>
-            <div className="mb-1 flex items-center justify-between">
-              <label htmlFor="viz-sensitivity" className="text-vj-text-secondary">
-                Sensitivity
-              </label>
-              <span className="font-mono text-[11px] tabular-nums text-vj-text">
-                {cfg.sensitivity.toFixed(2)}×
-              </span>
-            </div>
-            <input
-              id="viz-sensitivity"
-              type="range"
-              min={0.2}
-              max={3.0}
-              step={0.05}
-              value={cfg.sensitivity}
-              onChange={(e) =>
-                setCfg((prev) => ({ ...prev, sensitivity: Number(e.target.value) }))
-              }
-              className="vj-slider"
-            />
-          </div>
-
-          <div>
-            <div className="mb-1 flex items-center justify-between">
-              <label htmlFor="viz-smoothing" className="text-vj-text-secondary">
-                Smoothing
-              </label>
-              <span className="font-mono text-[11px] tabular-nums text-vj-text">
-                {Math.round(cfg.smoothing * 100)}%
-              </span>
-            </div>
-            <input
-              id="viz-smoothing"
-              type="range"
-              min={0.1}
-              max={0.95}
-              step={0.01}
-              value={cfg.smoothing}
-              onChange={(e) =>
-                setCfg((prev) => ({ ...prev, smoothing: Number(e.target.value) }))
-              }
-              className="vj-slider"
-            />
-          </div>
-
-          <div>
-            <div className="mb-1 flex items-center justify-between">
-              <label htmlFor="viz-thickness" className="text-vj-text-secondary">
-                Thickness
-              </label>
-              <span className="font-mono text-[11px] tabular-nums text-vj-text">
-                {cfg.thickness} px
-              </span>
-            </div>
-            <input
-              id="viz-thickness"
-              type="range"
-              min={1}
-              max={8}
-              step={1}
-              value={cfg.thickness}
-              onChange={(e) =>
-                setCfg((prev) => ({ ...prev, thickness: Number(e.target.value) }))
-              }
-              className="vj-slider"
-            />
-          </div>
-
-          <label className="flex items-center gap-2.5 pt-1 text-vj-text cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={cfg.glow}
-              onChange={(e) => setCfg((prev) => ({ ...prev, glow: e.target.checked }))}
-              className="vj-check shrink-0"
-            />
-            <span>Enable neon glow effect</span>
-          </label>
-        </div>
-
-        <div className="space-y-3 rounded-lg border border-vj-border bg-vj-canvas p-3.5">
-          <div className="flex items-center justify-between">
-            <span className="font-medium text-vj-text-secondary">Position &amp; size</span>
-            <button
-              type="button"
-              onClick={() => setCfg((prev) => ({ ...prev, offsetX: 0, offsetY: 0, scale: 1 }))}
-              className="text-[11px] font-medium text-vj-primary hover:underline cursor-pointer"
-            >
-              Reset
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <div className="mb-1 flex items-center justify-between">
-                <label htmlFor="viz-offset-x" className="text-vj-text-secondary">
-                  Position X
-                </label>
-                <span className="font-mono text-[11px] tabular-nums text-vj-text">
-                  {(cfg.offsetX ?? 0) > 0 ? `+${cfg.offsetX}` : (cfg.offsetX ?? 0)}%
-                </span>
-              </div>
-              <input
-                id="viz-offset-x"
-                type="range"
-                min={-100}
-                max={100}
-                step={1}
-                value={cfg.offsetX ?? 0}
-                onChange={(e) =>
-                  setCfg((prev) => ({ ...prev, offsetX: Number(e.target.value) }))
-                }
-                className="vj-slider"
-              />
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between">
-                <label htmlFor="viz-offset-y" className="text-vj-text-secondary">
-                  Position Y
-                </label>
-                <span className="font-mono text-[11px] tabular-nums text-vj-text">
-                  {(cfg.offsetY ?? 0) > 0 ? `+${cfg.offsetY}` : (cfg.offsetY ?? 0)}%
-                </span>
-              </div>
-              <input
-                id="viz-offset-y"
-                type="range"
-                min={-100}
-                max={100}
-                step={1}
-                value={cfg.offsetY ?? 0}
-                onChange={(e) =>
-                  setCfg((prev) => ({ ...prev, offsetY: Number(e.target.value) }))
-                }
-                className="vj-slider"
-              />
-            </div>
-          </div>
-
-          <div>
-            <div className="mb-1 flex items-center justify-between">
-              <label htmlFor="viz-scale" className="text-vj-text-secondary">
-                Size / Scale
-              </label>
-              <span className="font-mono text-[11px] tabular-nums text-vj-text">
-                {Math.round((cfg.scale ?? 1) * 100)}%
-              </span>
-            </div>
-            <input
-              id="viz-scale"
-              type="range"
-              min={0.2}
-              max={2.5}
-              step={0.05}
-              value={cfg.scale ?? 1}
-              onChange={(e) =>
-                setCfg((prev) => ({ ...prev, scale: Number(e.target.value) }))
-              }
-              className="vj-slider"
-            />
-          </div>
-        </div>
+    <div className="mt-2 space-y-2.5 text-[11px]">
+      <div>
+        <label htmlFor="viz-inline-name" className="mb-1 block text-vj-text-secondary">
+          Layer name
+        </label>
+        <input
+          id="viz-inline-name"
+          type="text"
+          value={layerName}
+          onChange={(e) => onChangeName(e.target.value)}
+          className="vj-input h-8 text-[12px]"
+        />
       </div>
-    </DialogFrame>
+
+      <div>
+        <label htmlFor="viz-inline-mode" className="mb-1 block text-vj-text-secondary">
+          Style
+        </label>
+        <select
+          id="viz-inline-mode"
+          value={cfg.mode}
+          onChange={(e) => patchCfg({ mode: e.target.value as VisualizerMode })}
+          className="vj-select h-8 text-[12px]"
+        >
+          {VISUALIZER_MODES.map((m) => (
+            <option key={m.value} value={m.value}>
+              {m.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <label className="flex h-8 items-center justify-between gap-1.5 rounded-md border border-vj-border bg-vj-canvas px-2 text-vj-text-secondary cursor-pointer hover:border-vj-border-strong">
+          <span className="truncate">Primary</span>
+          <input
+            type="color"
+            aria-label="Primary color"
+            title={cfg.primaryColor}
+            value={cfg.primaryColor}
+            onChange={(e) => patchCfg({ primaryColor: e.target.value })}
+            className="vj-color-input shrink-0"
+          />
+        </label>
+        <label className="flex h-8 items-center justify-between gap-1.5 rounded-md border border-vj-border bg-vj-canvas px-2 text-vj-text-secondary cursor-pointer hover:border-vj-border-strong">
+          <span className="truncate">Secondary</span>
+          <input
+            type="color"
+            aria-label="Secondary color"
+            title={cfg.secondaryColor}
+            value={cfg.secondaryColor}
+            onChange={(e) => patchCfg({ secondaryColor: e.target.value })}
+            className="vj-color-input shrink-0"
+          />
+        </label>
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="viz-inline-sensitivity">Sensitivity</label>
+          <span className="font-mono tabular-nums text-vj-text">
+            {cfg.sensitivity.toFixed(2)}×
+          </span>
+        </div>
+        <input
+          id="viz-inline-sensitivity"
+          type="range"
+          min={0.2}
+          max={3.0}
+          step={0.05}
+          value={cfg.sensitivity}
+          onChange={(e) => patchCfg({ sensitivity: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="viz-inline-smoothing">Smoothing</label>
+          <span className="font-mono tabular-nums text-vj-text">
+            {Math.round(cfg.smoothing * 100)}%
+          </span>
+        </div>
+        <input
+          id="viz-inline-smoothing"
+          type="range"
+          min={0.1}
+          max={0.95}
+          step={0.01}
+          value={cfg.smoothing}
+          onChange={(e) => patchCfg({ smoothing: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="viz-inline-thickness">Thickness</label>
+          <span className="font-mono tabular-nums text-vj-text">
+            {cfg.thickness} px
+          </span>
+        </div>
+        <input
+          id="viz-inline-thickness"
+          type="range"
+          min={1}
+          max={8}
+          step={1}
+          value={cfg.thickness}
+          onChange={(e) => patchCfg({ thickness: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="viz-inline-offset-x">Position X</label>
+          <span className="font-mono tabular-nums text-vj-text">
+            {(cfg.offsetX ?? 0) > 0 ? `+${cfg.offsetX}` : (cfg.offsetX ?? 0)}%
+          </span>
+        </div>
+        <input
+          id="viz-inline-offset-x"
+          type="range"
+          min={-100}
+          max={100}
+          step={1}
+          value={cfg.offsetX ?? 0}
+          onChange={(e) => patchCfg({ offsetX: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="viz-inline-offset-y">Position Y</label>
+          <span className="font-mono tabular-nums text-vj-text">
+            {(cfg.offsetY ?? 0) > 0 ? `+${cfg.offsetY}` : (cfg.offsetY ?? 0)}%
+          </span>
+        </div>
+        <input
+          id="viz-inline-offset-y"
+          type="range"
+          min={-100}
+          max={100}
+          step={1}
+          value={cfg.offsetY ?? 0}
+          onChange={(e) => patchCfg({ offsetY: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between text-vj-text-secondary">
+          <label htmlFor="viz-inline-scale">Size / Scale</label>
+          <span className="font-mono tabular-nums text-vj-text">
+            {Math.round((cfg.scale ?? 1) * 100)}%
+          </span>
+        </div>
+        <input
+          id="viz-inline-scale"
+          type="range"
+          min={0.2}
+          max={2.5}
+          step={0.05}
+          value={cfg.scale ?? 1}
+          onChange={(e) => patchCfg({ scale: Number(e.target.value) })}
+          className="vj-slider"
+        />
+      </div>
+
+      <div className="flex items-center justify-between pt-1">
+        <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+          <input
+            type="checkbox"
+            checked={cfg.glow}
+            onChange={(e) => patchCfg({ glow: e.target.checked })}
+            className="vj-check"
+          />
+          Neon glow
+        </label>
+        <button
+          type="button"
+          onClick={() => patchCfg({ offsetX: 0, offsetY: 0, scale: 1 })}
+          disabled={(cfg.offsetX ?? 0) === 0 && (cfg.offsetY ?? 0) === 0 && (cfg.scale ?? 1) === 1}
+          className="vj-btn vj-btn-ghost vj-btn-sm text-vj-primary-text hover:text-vj-primary-text disabled:text-vj-text-disabled"
+        >
+          Reset pos
+        </button>
+      </div>
+    </div>
   );
 }

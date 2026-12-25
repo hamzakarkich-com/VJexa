@@ -330,7 +330,8 @@ describe('deep audit regression checks', () => {
       app.indexOf('const onKeyDown = (e: KeyboardEvent)'),
       app.indexOf('window.addEventListener(\'keydown\', onKeyDown)')
     );
-    expect(keySection).toContain('visualizerDialogOpen');
+    expect(keySection).toContain('midiDialogOpen');
+    expect(keySection).toContain('cameraDialogOpen');
     expect(keySection).toContain('pendingPermission');
     expect(keySection).toContain('audioInputPrompt');
 
