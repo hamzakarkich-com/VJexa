@@ -304,7 +304,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
     delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
 
-  function enableMockTauriRuntime(configured: boolean) {
+  function enableMockTauriRuntime(configured: boolean, currentVersion = APP_VERSION) {
     (window as unknown as { __TAURI_INTERNALS__: { invoke: ReturnType<typeof vi.fn> } }).__TAURI_INTERNALS__ = {
       invoke: vi.fn(async (cmd: string) => {
         if (cmd === 'get_updater_status') {
@@ -313,7 +313,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             endpoint: configured
               ? 'https://github.com/hamzakarkich-com/VJexa/releases/latest/download/latest.json'
               : null,
-            current_version: APP_VERSION,
+            current_version: currentVersion,
             reason: configured ? null : 'Update signing public key is not configured for this build.',
           };
         }
@@ -538,5 +538,81 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
     const res = await checkForUpdates();
     expect(res.status).toBe('up-to-date');
     expect(res.availableUpdate).toBeNull();
+  });
+
+  it('notifies on newer rolling stable build versions even when prerelease is false', async () => {
+    enableMockTauriRuntime(true, '0.2.52');
+    mockTauriCheck.mockResolvedValue(null);
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.includes('vjexa-config.json')) {
+        return new Response(JSON.stringify(makeSampleConfig()), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'stable',
+            name: 'VJexa 0.2.53 (Stable)',
+            prerelease: false,
+            draft: false,
+            body: 'Automatic Windows build from main (#53)',
+            published_at: '2026-12-25T12:00:00Z',
+            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/stable',
+          },
+        ]),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const res = await checkForUpdates();
+    expect(res.status).toBe('available');
+    expect(res.availableUpdate?.version).toBe('0.2.53');
+    expect(res.availableUpdate?.currentVersion).toBe('0.2.52');
+    expect(res.message).toContain('0.2.53');
+  });
+
+  it('reports up-to-date with the installed build version when rolling stable matches it', async () => {
+    enableMockTauriRuntime(true, '0.2.52');
+    mockTauriCheck.mockResolvedValue(null);
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.includes('vjexa-config.json')) {
+        return new Response(JSON.stringify(makeSampleConfig()), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'stable',
+            name: 'VJexa 0.2.52 (Stable)',
+            prerelease: false,
+            draft: false,
+            published_at: '2026-12-25T12:00:00Z',
+            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/stable',
+          },
+        ]),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const res = await checkForUpdates();
+    expect(res.status).toBe('up-to-date');
+    expect(res.message).toBe('You are running the latest version (v0.2.52).');
+  });
+
+  it('ignores signed updater payloads that are not newer than the installed build version', async () => {
+    enableMockTauriRuntime(true, '0.2.52');
+    globalThis.fetch = vi.fn(
+      async () => new Response(JSON.stringify(makeSampleConfig()), { status: 200 })
+    ) as typeof fetch;
+    mockTauriCheck.mockResolvedValue({
+      version: '0.2.52',
+      currentVersion: '0.2.2',
+      body: 'Same build',
+    });
+
+    const res = await checkForUpdates();
+    expect(res.status).toBe('up-to-date');
+    expect(res.availableUpdate).toBeNull();
+    expect(res.message).toBe('You are running the latest version (v0.2.52).');
   });
 });

@@ -727,12 +727,21 @@ export class PreScaledImageCache {
       return img;
     }
     const ctx = canvas.getContext?.('2d');
-    if (ctx) {
-      ctx.imageSmoothingEnabled = true;
-      if ('imageSmoothingQuality' in ctx) {
-        ctx.imageSmoothingQuality = this.smoothingQuality;
-      }
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return img;
+    }
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) {
+      ctx.imageSmoothingQuality = this.smoothingQuality;
+    }
+    try {
       ctx.drawImage(img, 0, 0, scaled.w, scaled.h);
+    } catch {
+      canvas.width = 0;
+      canvas.height = 0;
+      return img;
     }
     const byteSize = estimateRgbaBytes(scaled.w, scaled.h);
     const entry: CacheEntry = {

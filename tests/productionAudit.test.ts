@@ -3,6 +3,8 @@ import { DEFAULT_VISUALIZER_CONFIG } from '../src/lib/media';
 import { computeVisualizerFrameSignature } from '../src/lib/visualizerRenderer';
 import { WebGLCompositor } from '../src/lib/webglCompositor';
 import { MidiController } from '../src/lib/midi';
+import { AudioReactiveEngine } from '../src/lib/audioReactive';
+import { PreScaledImageCache } from '../src/lib/imageOutput';
 
 function createMockWebGLContext(options?: { failTexImage2D?: () => boolean }) {
   let textureId = 1;
@@ -280,5 +282,83 @@ describe('Production audit regressions', () => {
         delete (navigator as unknown as Record<string, unknown>).requestMIDIAccess;
       }
     }
+  });
+
+  it('stops retrying getUserMedia fallback candidates after AudioReactiveEngine.stop()', async () => {
+    let rejectFirst!: (err: unknown) => void;
+    const getUserMedia = vi.fn(
+      () =>
+        new Promise<MediaStream>((_resolve, reject) => {
+          rejectFirst = reject;
+        })
+    );
+    const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    try {
+      const engine = new AudioReactiveEngine();
+      const pending = engine.start({ deviceId: 'missing-mic-id' });
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      engine.stop();
+      const err = new Error('Device not found');
+      err.name = 'NotFoundError';
+      rejectFirst(err);
+
+      const res = await pending;
+      expect(res).toEqual({ deviceId: '', label: '', usedFallback: false });
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalMediaDevices) {
+        Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).mediaDevices;
+      }
+    }
+  });
+
+  it('falls back to original image and releases temp canvas when drawImage throws or 2D context is null', () => {
+    const fakeImg = { complete: true, naturalWidth: 3840, naturalHeight: 2160 } as HTMLImageElement;
+
+    const throwingCanvas = {
+      width: 1920,
+      height: 1080,
+      getContext: () => ({
+        imageSmoothingEnabled: false,
+        imageSmoothingQuality: 'low',
+        drawImage: () => {
+          throw new Error('corrupt image buffer');
+        },
+      }),
+    };
+    const throwingCache = new PreScaledImageCache({
+      createCanvas: () => throwingCanvas as unknown as HTMLCanvasElement,
+    });
+
+    expect(
+      throwingCache.getDrawSource('img-bad', 'file://bad.jpg', fakeImg, 1920, 1080, 'contain')
+    ).toBe(fakeImg);
+    expect(throwingCanvas.width).toBe(0);
+    expect(throwingCanvas.height).toBe(0);
+    expect(throwingCache.size).toBe(0);
+
+    const nullCtxCanvas = {
+      width: 1920,
+      height: 1080,
+      getContext: () => null,
+    };
+    const nullCtxCache = new PreScaledImageCache({
+      createCanvas: () => nullCtxCanvas as unknown as HTMLCanvasElement,
+    });
+
+    expect(
+      nullCtxCache.getDrawSource('img-noctx', 'file://noctx.jpg', fakeImg, 1920, 1080, 'contain')
+    ).toBe(fakeImg);
+    expect(nullCtxCanvas.width).toBe(0);
+    expect(nullCtxCanvas.height).toBe(0);
+    expect(nullCtxCache.size).toBe(0);
   });
 });

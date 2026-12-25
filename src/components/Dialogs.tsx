@@ -85,6 +85,14 @@ export function TextInputDialog({
     inputRef.current?.select();
   }, []);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onCancel]);
+
   const submit = () => {
     const trimmed = value.trim();
     if (trimmed) onConfirm(trimmed);
@@ -127,7 +135,6 @@ export function TextInputDialog({
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') submit();
-            if (e.key === 'Escape') onCancel();
           }}
           className="vj-input vj-input-lg text-[13px]"
         />

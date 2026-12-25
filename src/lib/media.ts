@@ -648,6 +648,7 @@ export function probeAndThumbnail(
         img.onload = null;
         img.onerror = null;
         if (!ok || img.naturalWidth === 0) {
+          img.removeAttribute('src');
           resolve({
             thumbnail: url,
             duration: 'Still',
@@ -712,7 +713,6 @@ export function probeAndThumbnail(
     if (isCrossOriginHttpUrl(url)) {
       video.crossOrigin = 'anonymous';
     }
-    video.src = url;
 
     let settled = false;
     let sought = false;
@@ -784,6 +784,8 @@ export function probeAndThumbnail(
       const dur = Number.isFinite(video.duration) ? video.duration : 0;
       captureNow(dur);
     };
+
+    video.src = url;
   });
 }
 

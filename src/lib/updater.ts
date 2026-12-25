@@ -8,7 +8,7 @@ import type {
   UpdateStatus,
   UpdaterStatusInfo,
 } from '../types';
-import { APP_VERSION } from './media';
+import { APP_DISPLAY_VERSION, APP_VERSION } from './media';
 import {
   DEFAULT_GITHUB_RELEASES_LIST_API,
   DEFAULT_GITHUB_RELEASES_PAGE,
@@ -208,6 +208,20 @@ interface GitHubReleaseItem {
   draft?: boolean;
 }
 
+function resolveInstalledVersion(nativeVersion?: string | null): string {
+  const base = nativeVersion || APP_VERSION;
+  if (APP_DISPLAY_VERSION !== APP_VERSION && compareSemver(APP_DISPLAY_VERSION, base) > 0) {
+    return APP_DISPLAY_VERSION;
+  }
+  return base;
+}
+
+function resolveStableVersionLabel(release: GitHubReleaseItem): string | null {
+  const match = release.name?.match(/(?<![0-9A-Za-z.-])v?(\d+\.\d+\.\d+)(?![0-9A-Za-z.-])/);
+  if (!match?.[1]) return null;
+  return parseSemver(match[1]) ? match[1] : null;
+}
+
 function resolveNightlyVersionLabel(release: GitHubReleaseItem, fallbackBase: string): string {
   const fromName = release.name?.match(
     /(\d+\.\d+\.\d+-(?:build|nightly|alpha|beta|rc)[0-9A-Za-z.-]*)/i
@@ -226,7 +240,7 @@ function pickBestReleaseUpdate(
   payload: unknown,
   currentVersion: string,
   config: RemoteConfig | null
-): { blocked: boolean; info: AvailableUpdateInfo; isNightly: boolean } | null {
+): { blocked: boolean; info: AvailableUpdateInfo; isNightly: boolean; isRollingStable?: boolean } | null {
   const list: GitHubReleaseItem[] = Array.isArray(payload)
     ? (payload as GitHubReleaseItem[])
     : payload && typeof payload === 'object' && 'tag_name' in payload
@@ -260,7 +274,25 @@ function pickBestReleaseUpdate(
     return { blocked, info, isNightly: false };
   }
 
-  // 2) Otherwise surface the most recent rolling Nightly / non-semver pre-release
+  // 2) Check the rolling `stable` release when its title advertises a newer 0.x.<build> version
+  const stableRelease = published.find((rel) => rel.tag_name === 'stable');
+  if (stableRelease) {
+    const stableVersion = resolveStableVersionLabel(stableRelease);
+    if (stableVersion && compareSemver(stableVersion, currentVersion) > 0) {
+      const { blocked, info } = applyUpdatePolicy(
+        stableVersion,
+        currentVersion,
+        stableRelease.body || stableRelease.name || 'New stable build available on GitHub Releases.',
+        config,
+        stableRelease.published_at,
+        false,
+        stableRelease.html_url
+      );
+      return { blocked, info, isNightly: false, isRollingStable: true };
+    }
+  }
+
+  // 3) Otherwise surface the most recent rolling Nightly / non-semver pre-release
   const rolling = published
     .filter((rel) => {
       const cleanTag = (rel.tag_name || '').replace(/^v/, '');
@@ -315,7 +347,7 @@ async function fetchGitHubReleasesRaw(): Promise<Response> {
 async function fetchAllReleasesUpdate(
   currentVersion: string,
   config: RemoteConfig | null
-): Promise<{ blocked: boolean; info: AvailableUpdateInfo; isNightly: boolean } | null> {
+): Promise<{ blocked: boolean; info: AvailableUpdateInfo; isNightly: boolean; isRollingStable?: boolean } | null> {
   const res = await fetchGitHubReleasesRaw();
   if (!res.ok) return null;
   const payload: unknown = await res.json();
@@ -335,6 +367,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
   });
 
   const updaterStatus = await getNativeUpdaterStatus();
+  const installedVersion = resolveInstalledVersion(updaterStatus.currentVersion);
   const remoteResult = await fetchRemoteConfig();
   const remoteConfig = remoteResult.config;
 
@@ -343,9 +376,9 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     try {
       const update = await tauriCheck({ timeout: 15000 });
       if (!update) {
-        // Signed stable updater returned no update; still surface newer pre-release or nightly builds read-only.
+        // Signed stable updater returned no update; still surface newer rolling stable, pre-release, or nightly builds read-only.
         const fallbackUpdate = await fetchAllReleasesUpdate(
-          updaterStatus.currentVersion || APP_VERSION,
+          installedVersion,
           remoteConfig
         ).catch(() => null);
         if (fallbackUpdate) {
@@ -359,6 +392,8 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
               ? `Version ${fallbackUpdate.info.version} has been disabled by the maintainer.`
               : fallbackUpdate.isNightly
               ? `New nightly build (${fallbackUpdate.info.version}) is available on GitHub Releases.`
+              : fallbackUpdate.isRollingStable
+              ? `Version ${fallbackUpdate.info.version} is available on GitHub Releases.`
               : `Pre-release ${fallbackUpdate.info.version} is available on GitHub Releases.`,
             rawUpdate: null,
           };
@@ -369,14 +404,33 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
           remoteConfig,
           updaterStatus,
           checkedAt,
-          message: `You are running the latest version (v${updaterStatus.currentVersion}).`,
+          message: `You are running the latest version (v${installedVersion}).`,
+          rawUpdate: null,
+        };
+      }
+
+      const rawUpdateCurrent = update.currentVersion
+        ? resolveInstalledVersion(update.currentVersion)
+        : installedVersion;
+      const effectiveCurrent =
+        compareSemver(installedVersion, rawUpdateCurrent) >= 0
+          ? installedVersion
+          : rawUpdateCurrent;
+      if (compareSemver(update.version, effectiveCurrent) <= 0) {
+        return {
+          status: 'up-to-date',
+          availableUpdate: null,
+          remoteConfig,
+          updaterStatus,
+          checkedAt,
+          message: `You are running the latest version (v${effectiveCurrent}).`,
           rawUpdate: null,
         };
       }
 
       const { blocked, info } = applyUpdatePolicy(
         update.version,
-        update.currentVersion || updaterStatus.currentVersion,
+        effectiveCurrent,
         update.body || '',
         remoteConfig,
         update.date,
@@ -446,7 +500,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     const payload: unknown = await res.json();
     const candidate = pickBestReleaseUpdate(
       payload,
-      updaterStatus.currentVersion || APP_VERSION,
+      installedVersion,
       remoteConfig
     );
     if (candidate) {
@@ -474,7 +528,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       message:
         isTauriRuntime() && !updaterStatus.configured
           ? updaterStatus.reason || 'Update signing key not configured.'
-          : `VJexa v${APP_VERSION} is up to date.`,
+          : `VJexa v${installedVersion} is up to date.`,
       rawUpdate: null,
     };
   } catch (err) {

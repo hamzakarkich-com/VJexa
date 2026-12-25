@@ -318,7 +318,8 @@ export class PlaybackEngine {
             : Number.isFinite(el.duration) && el.duration > 0
             ? el.duration
             : 0;
-        if (rawOut > inSec + 0.1 && el.currentTime >= rawOut - 0.04) {
+        const hasCustomTrim = inSec > 0 || typeof layer.outPointSec === 'number';
+        if (hasCustomTrim && rawOut > inSec + 0.1 && el.currentTime >= rawOut - 0.04) {
           if (layer.loop) {
             try {
               el.currentTime = inSec;
@@ -1436,6 +1437,7 @@ export class PlaybackEngine {
       }
     }
     layer.positionMs = clampedMs;
+    this.videoProgress.delete(layerId);
     this.layerSeekSeq.set(layerId, (this.layerSeekSeq.get(layerId) ?? 0) + 1);
     if (layer.durationMs <= 0 || clampedMs < layer.durationMs - 50) {
       layer.ended = false;
@@ -1982,6 +1984,9 @@ export class PlaybackEngine {
     this.stopClock();
     this.stopAll();
     this.micVisualizerFrame = null;
+    this.capturedThumbPaths.clear();
+    this.onErrorCb = undefined;
+    this.onThumbnailCb = undefined;
     this.videoProgress.clear();
     this.reloadingLayerIds.clear();
     this.layerSeekSeq.clear();

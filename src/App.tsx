@@ -1288,7 +1288,7 @@ function VJexaStudio() {
   }, [availableUpdate, showStatus]);
 
   const activeAnnouncements = useMemo<RemoteAnnouncement[]>(
-    () => filterActiveAnnouncements(remoteConfig, APP_VERSION, dismissedAnnouncementIds),
+    () => filterActiveAnnouncements(remoteConfig, APP_DISPLAY_VERSION, dismissedAnnouncementIds),
     [remoteConfig, dismissedAnnouncementIds]
   );
 

@@ -443,12 +443,18 @@ export class AudioReactiveEngine {
     let lastError: unknown = null;
 
     for (let i = 0; i < constraintsCandidates.length; i += 1) {
+      if (token !== this.startToken) {
+        return { deviceId: '', label: '', usedFallback: false };
+      }
       try {
         stream = await navigator.mediaDevices.getUserMedia(constraintsCandidates[i]);
         usedFallback =
           requestedDeviceId !== DEFAULT_AUDIO_INPUT_DEVICE_ID && i > 0;
         break;
       } catch (err) {
+        if (token !== this.startToken) {
+          return { deviceId: '', label: '', usedFallback: false };
+        }
         lastError = err;
         const canRetry =
           i < constraintsCandidates.length - 1 && isDeviceFallbackError(err);
