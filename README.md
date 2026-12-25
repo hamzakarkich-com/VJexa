@@ -110,3 +110,11 @@ See [RELEASE.md](./RELEASE.md) for semantic versioning and tagged release steps 
 - Hardware-accelerated video decoding is not guaranteed or verified across GPUs/drivers.
 - In browser preview mode, `blob:` object URLs cannot persist across page reloads, so reopening a saved project in the browser requires relinking local media files (native Tauri desktop mode persists absolute paths).
 - Rust compilation, Windows installer generation, multi-monitor fullscreen placement, and sustained multi-video stress testing require a Windows environment / GitHub Actions runner.
+
+---
+
+## Code Signing & License
+
+- **License:** [MIT License](./LICENSE) (bundled static `ffmpeg.exe` / `ffprobe.exe` binaries in Windows installers are LGPL v2.1+ from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)).
+- **Code Signing Policy:** See [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md).
+- Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). *(Status: Pending approval.)*

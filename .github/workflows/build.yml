@@ -472,6 +472,156 @@ jobs:
           Write-Host "=== GitHub Release Assets ==="
           Get-ChildItem $publishDir -File | Sort-Object Name | Select-Object Name, Length
 
+      - name: Check SignPath Foundation signing configuration
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $isReleaseRef = ("${{ github.event_name }}" -eq "push" -and ("${{ github.ref }}" -eq "refs/heads/main" -or "${{ github.ref }}".StartsWith("refs/tags/v"))) -or ("${{ github.event_name }}" -eq "workflow_dispatch")
+          $hasToken = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)
+          $hasOrg   = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)
+
+          if ($isReleaseRef -and $hasToken -and $hasOrg) {
+            Write-Host "SignPath Foundation credentials detected — enabling Windows Authenticode signing."
+            "SIGNPATH_ENABLED=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          } else {
+            Write-Host "SignPath Foundation signing skipped (awaiting approval or missing SIGNPATH_API_TOKEN / SIGNPATH_ORGANIZATION_ID)."
+            "SIGNPATH_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          }
+
+      - name: Stage unsigned Windows packages for SignPath
+        if: env.SIGNPATH_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $unsignedDir = "release-unsigned"
+          if (Test-Path $unsignedDir) { Remove-Item $unsignedDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $unsignedDir | Out-Null
+
+          Copy-Item "release-output/VJexa-Setup/*.exe"    -Destination $unsignedDir -Force
+          Copy-Item "release-output/VJexa-MSI/*.msi"      -Destination $unsignedDir -Force
+          Copy-Item "release-output/VJexa-Portable/*.exe" -Destination $unsignedDir -Force
+
+          Get-ChildItem $unsignedDir -File | Sort-Object Name | Select-Object Name, Length
+
+      - name: Upload unsigned artifact for SignPath
+        id: upload-unsigned
+        if: env.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VJexa-Unsigned
+          path: release-unsigned/*
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Submit Windows signing request to SignPath Foundation
+        if: env.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'vjexa' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'default' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: release-signed
+
+      - name: Apply signed binaries, verify Authenticode & refresh checksums/updater
+        if: env.SIGNPATH_ENABLED == 'true'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $signedSetup    = Get-ChildItem "release-signed" -Recurse -Filter "VJexa-*-Setup.exe"    | Select-Object -First 1
+          $signedMsi      = Get-ChildItem "release-signed" -Recurse -Filter "VJexa-*.msi"          | Select-Object -First 1
+          $signedPortable = Get-ChildItem "release-signed" -Recurse -Filter "VJexa-*-Portable.exe" | Select-Object -First 1
+
+          if (-not $signedSetup -or -not $signedMsi -or -not $signedPortable) {
+            Write-Error "SignPath output did not contain all 3 expected packages (Setup.exe, .msi, Portable.exe)."
+            exit 1
+          }
+
+          # Verify Authenticode signatures before publishing
+          foreach ($file in @($signedSetup, $signedMsi, $signedPortable)) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            Write-Host "Signature [$($file.Name)]: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne "Valid") {
+              Write-Error "Authenticode signature validation failed for $($file.Name): $($sig.Status) ($($sig.StatusMessage))"
+              exit 1
+            }
+          }
+
+          # Replace staged output and publish copies with signed files
+          Copy-Item $signedSetup.FullName    -Destination (Join-Path "release-output/VJexa-Setup"    $signedSetup.Name)    -Force
+          Copy-Item $signedMsi.FullName      -Destination (Join-Path "release-output/VJexa-MSI"      $signedMsi.Name)      -Force
+          Copy-Item $signedPortable.FullName -Destination (Join-Path "release-output/VJexa-Portable" $signedPortable.Name) -Force
+
+          Copy-Item $signedSetup.FullName    -Destination (Join-Path "release-publish" $signedSetup.Name)    -Force
+          Copy-Item $signedMsi.FullName      -Destination (Join-Path "release-publish" $signedMsi.Name)      -Force
+          Copy-Item $signedPortable.FullName -Destination (Join-Path "release-publish" $signedPortable.Name) -Force
+
+          # Regenerate SHA256SUMS.txt from the signed installer/portable binaries
+          $checksumLines = @($signedSetup.Name, $signedMsi.Name, $signedPortable.Name) | Sort-Object | ForEach-Object {
+            $p = Join-Path "release-publish" $_
+            $hash = (Get-FileHash $p -Algorithm SHA256).Hash.ToLower()
+            "$hash  $_"
+          }
+          Set-Content -Path "release-output/VJexa-Updater/SHA256SUMS.txt" -Value $checksumLines -Encoding UTF8
+          Set-Content -Path "release-publish/SHA256SUMS.txt"              -Value $checksumLines -Encoding UTF8
+
+          # Re-generate Tauri minisign .sig and latest.json after Authenticode modifies bytes
+          if ($env:UPDATER_SIGNED -eq "true") {
+            $ver = (node -p "require('./package.json').version").Trim()
+            $isTagRelease = "${{ github.ref }}".StartsWith("refs/tags/v")
+            $isMainPush   = ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/main")
+
+            $signedSetupPath = Join-Path "release-publish" $signedSetup.Name
+            $signedMsiPath   = Join-Path "release-publish" $signedMsi.Name
+            npx @tauri-apps/cli@2 signer sign $signedSetupPath
+            npx @tauri-apps/cli@2 signer sign $signedMsiPath
+
+            $nsisSig = Get-Item "$signedSetupPath.sig" -ErrorAction SilentlyContinue
+            $msiSig  = Get-Item "$signedMsiPath.sig" -ErrorAction SilentlyContinue
+            if ($nsisSig) {
+              Copy-Item $nsisSig.FullName -Destination (Join-Path "release-output/VJexa-Updater" "$($signedSetup.Name).sig") -Force
+              Remove-Item $nsisSig.FullName -Force -ErrorAction SilentlyContinue
+            }
+            if ($msiSig) {
+              Copy-Item $msiSig.FullName -Destination (Join-Path "release-output/VJexa-Updater" "$($signedMsi.Name).sig") -Force
+              Remove-Item $msiSig.FullName -Force -ErrorAction SilentlyContinue
+            }
+
+            if ($isTagRelease -or $isMainPush) {
+              $preferredName = if (Test-Path (Join-Path "release-output/VJexa-Updater" "$($signedSetup.Name).sig")) { $signedSetup.Name } else { $signedMsi.Name }
+              $preferredSigPath = Join-Path "release-output/VJexa-Updater" "$preferredName.sig"
+              $sigContent = (Get-Content -Path $preferredSigPath -Raw).Trim()
+              $encodedAssetName = [uri]::EscapeDataString($preferredName)
+              $tagName = if ($isTagRelease) { "${{ github.ref_name }}" } else { "stable" }
+              $downloadUrl = "https://github.com/${{ github.repository }}/releases/download/$tagName/$encodedAssetName"
+              $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              $notes = if ($isTagRelease) { "VJexa $ver release. See CHANGELOG.md for full details." } else { "VJexa $env:BUILD_LABEL_VER (Stable) automatic release from main." }
+
+              $manifest = [ordered]@{
+                version   = $ver
+                notes     = $notes
+                pub_date  = $pubDate
+                platforms = [ordered]@{
+                  "windows-x86_64" = [ordered]@{
+                    signature = $sigContent
+                    url       = $downloadUrl
+                  }
+                }
+              } | ConvertTo-Json -Depth 5
+
+              Set-Content -Path "release-output/VJexa-Updater/latest.json" -Value $manifest -Encoding UTF8
+              Set-Content -Path "release-publish/latest.json"              -Value $manifest -Encoding UTF8
+              Write-Host "Re-signed Tauri updater manifest for signed package: $preferredName"
+            }
+          }
+
       - name: Upload VJexa Setup installer (.exe)
         uses: actions/upload-artifact@v4
         with:
