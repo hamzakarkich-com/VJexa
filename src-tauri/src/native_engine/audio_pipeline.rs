@@ -45,7 +45,7 @@ impl RingBufferAudioSource {
     }
 
     pub fn available_frames(&self) -> usize {
-        self.buffer.available_frames()
+        self.buffer.available_read_frames()
     }
 
     pub fn clear(&mut self) {
@@ -209,10 +209,11 @@ mod tests {
 
         let mut pipeline = NativeAudioVisualizerPipeline::new(SR, FFT_SIZE);
         let layer_audio = LayerAudioState {
+            media_type: "audio".to_string(),
+            enabled: true,
             volume: 100.0,
             mute: false,
             fade_factor: 1.0,
-            ..LayerAudioState::default()
         };
         let master_audio = MasterAudioState {
             volume: 100.0,
@@ -221,7 +222,7 @@ mod tests {
         };
 
         let beat = pipeline.tick(&mut source, &layer_audio, &master_audio);
-        assert!(beat.energy.is_finite());
+        assert!(beat.spectral_flux.is_finite());
         assert!(pipeline.current_frame().bass > 0.05);
 
         let cfg = VisualizerConfig::default();
@@ -229,7 +230,9 @@ mod tests {
         let instances = batch.all_instances();
         assert!(!instances.is_empty());
         for inst in &instances {
-            assert!(inst.rect_px.iter().all(|v| v.is_finite()));
+            assert!(inst.center_ndc.iter().all(|v| v.is_finite()));
+            assert!(inst.half_size_ndc.iter().all(|v| v.is_finite() && *v > 0.0));
+            assert!(inst.rotation_rad.is_finite());
             assert!(inst.color_rgba.iter().all(|v| v.is_finite()));
         }
     }
@@ -241,10 +244,11 @@ mod tests {
         source.push_interleaved(&interleaved);
         let mut pipeline = NativeAudioVisualizerPipeline::new(48_000, 256);
         let layer_audio = LayerAudioState {
+            media_type: "audio".to_string(),
+            enabled: true,
             volume: 100.0,
             mute: false,
             fade_factor: 1.0,
-            ..LayerAudioState::default()
         };
         let master_muted = MasterAudioState {
             volume: 100.0,
@@ -252,7 +256,7 @@ mod tests {
             blackout: false,
         };
         let beat = pipeline.tick(&mut source, &layer_audio, &master_muted);
-        assert!(beat.energy.abs() < 1e-6);
+        assert!(beat.spectral_flux.abs() < 1e-6);
         assert!(pipeline.current_frame().bass.abs() < 1e-6);
     }
 }
