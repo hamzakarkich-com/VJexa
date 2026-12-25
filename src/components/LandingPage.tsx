@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowUpRight,
   ChevronDown,
+  Coffee,
   Cpu,
   Download,
   ExternalLink,
@@ -27,6 +28,7 @@ const RELEASES_URL = 'https://github.com/hamzakarkich-com/VJexa/releases';
 const STABLE_RELEASE_URL = 'https://github.com/hamzakarkich-com/VJexa/releases/tag/stable';
 const REPO_URL = 'https://github.com/hamzakarkich-com/VJexa';
 const AUTHOR_URL = 'https://hamzakarkich.com';
+const KOFI_URL = 'https://ko-fi.com/hamzakarkich';
 
 interface LandingPageProps {
   onLaunchStudio: () => void;
@@ -742,15 +744,26 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     <RefreshCw className="h-3.5 w-3.5 text-vj-primary" />
                     Rolling stable releases on GitHub with signed HTTPS auto-updates when configured.
                   </span>
-                  <a
-                    href={RELEASES_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-vj-text-secondary transition-colors hover:text-vj-primary-text"
-                  >
-                    All releases &amp; SHA-256 checksums
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <a
+                      href={KOFI_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-medium text-vj-text-secondary transition-colors hover:text-vj-primary-text"
+                    >
+                      <Coffee className="h-3.5 w-3.5 text-vj-primary" />
+                      Support on Ko-fi
+                    </a>
+                    <a
+                      href={RELEASES_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-vj-text-secondary transition-colors hover:text-vj-primary-text"
+                    >
+                      All releases &amp; SHA-256 checksums
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
                 </div>
               </div>
             </div>
@@ -832,6 +845,15 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
               className="transition-colors hover:text-vj-primary-text"
             >
               GitHub
+            </a>
+            <a
+              href={KOFI_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 transition-colors hover:text-vj-primary-text"
+            >
+              <Coffee className="h-3.5 w-3.5 text-vj-primary" />
+              Ko-fi
             </a>
           </div>
         </div>

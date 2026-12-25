@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Coffee,
   Cpu,
   Download,
   Keyboard,
@@ -373,15 +374,30 @@ export function SettingsDialog({
       }
       footer={
         <>
-          <a
-            href="https://hamzakarkich.com"
-            target="_blank"
-            rel="noopener noreferrer"
-            title="hamzakarkich.com"
-            className="rounded-sm text-[11px] text-vj-text-muted transition-colors hover:text-vj-primary-text"
-          >
-            VJexa powered by <span className="font-medium text-vj-text-secondary">Hamza.</span>
-          </a>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <a
+              href="https://hamzakarkich.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="hamzakarkich.com"
+              className="rounded-sm text-[11px] text-vj-text-muted transition-colors hover:text-vj-primary-text"
+            >
+              VJexa powered by <span className="font-medium text-vj-text-secondary">Hamza.</span>
+            </a>
+            <span aria-hidden="true" className="text-[11px] text-vj-border-strong">
+              ·
+            </span>
+            <a
+              href="https://ko-fi.com/hamzakarkich"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Support VJexa on Ko-fi"
+              className="inline-flex items-center gap-1 rounded-sm text-[11px] text-vj-text-muted transition-colors hover:text-vj-primary-text"
+            >
+              <Coffee className="h-3 w-3 text-vj-primary" />
+              Support on Ko-fi
+            </a>
+          </div>
           <div className="flex items-center gap-2">
             <button type="button" onClick={onClose} className="vj-btn vj-btn-secondary vj-btn-lg">
               Cancel

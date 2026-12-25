@@ -122,3 +122,10 @@ See [RELEASE.md](./RELEASE.md) for semantic versioning and tagged release steps 
 - **License:** [MIT License](./LICENSE) (bundled static `ffmpeg.exe` / `ffprobe.exe` binaries in Windows installers are LGPL v2.1+ from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)).
 - **Code Signing Policy:** See [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md).
 - Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). *(Status: Pending approval.)*
+
+---
+
+## Support VJexa
+
+VJexa is free and open source. If it helps your live shows, you can support ongoing development on [Ko-fi](https://ko-fi.com/hamzakarkich).
+
