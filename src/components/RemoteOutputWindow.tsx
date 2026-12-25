@@ -269,8 +269,8 @@ export function RemoteOutputWindow() {
               }
               scheduleRenderRef.current();
             };
-            v.addEventListener('loadedmetadata', startPlayback, { once: true, signal: controller.signal });
-            v.addEventListener('loadeddata', resumeIfNeeded, { once: true, signal: controller.signal });
+            v.addEventListener('loadedmetadata', startPlayback, { signal: controller.signal });
+            v.addEventListener('loadeddata', resumeIfNeeded, { signal: controller.signal });
             v.addEventListener('canplay', resumeIfNeeded, { signal: controller.signal });
             v.addEventListener('seeked', () => scheduleRenderRef.current(), { signal: controller.signal });
             v.addEventListener(
@@ -475,11 +475,11 @@ export function RemoteOutputWindow() {
         const comp = new WebGLCompositor(cgl, {
           onContextLost: () => {
             setVisibleCanvas('canvas2d');
-            scheduler.markDirty();
+            scheduleRenderRef.current();
           },
           onContextRestored: () => {
             glDisabledRef.current = false;
-            scheduler.markDirty();
+            scheduleRenderRef.current();
           },
         });
         if (!comp.isAvailable()) {

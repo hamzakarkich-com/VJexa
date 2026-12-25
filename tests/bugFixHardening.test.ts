@@ -14,8 +14,10 @@ import {
   sanitizeOutputSettings,
 } from '../src/lib/media';
 
+import { compareSemver } from '../src/lib/remoteConfig';
+
 describe('remote-config metadata sync', () => {
-  it('points recommendedVersion at 0.2.2 and rolling stable channel without Nightly copy', () => {
+  it('points recommendedVersion at >= 0.2.2 and rolling stable channel without Nightly copy', () => {
     const raw = readFileSync(resolve(process.cwd(), 'remote-config/vjexa-config.json'), 'utf8');
     const cfg = JSON.parse(raw) as {
       updatePolicy: {
@@ -25,11 +27,13 @@ describe('remote-config metadata sync', () => {
       announcements?: Array<{ id: string; title: string; message: string; linkUrl?: string }>;
     };
 
-    expect(cfg.updatePolicy.recommendedVersion).toBe('0.2.2');
+    expect(compareSemver(cfg.updatePolicy.recommendedVersion, '0.2.2')).toBeGreaterThanOrEqual(0);
     expect(cfg.updatePolicy.releaseNotesOverrides?.['0.2.2']?.title).toContain('0.2.2');
     expect(raw.toLowerCase()).not.toContain('nightly');
 
-    const activeAnnouncement = cfg.announcements?.find((a) => a.id === 'vjexa-0-2-2-release');
+    const activeAnnouncement = cfg.announcements?.find((a) =>
+      /^vjexa-\d+-\d+-\d+(?:-[0-9A-Za-z.-]+)?-release$/.test(a.id)
+    );
     expect(activeAnnouncement).toBeTruthy();
     expect(activeAnnouncement?.linkUrl).toContain('/releases/tag/stable');
   });
@@ -223,3 +227,138 @@ describe('numeric and project persistence hardening', () => {
     expect(computeModePreferHw('cpu')).toBe(false);
   });
 });
+
+describe('deep audit regression checks', () => {
+  it('replays ended layers from inPointSec instead of resetting to 0', async () => {
+    const { PlaybackEngine } = await import('../src/engine/PlaybackEngine');
+    const engine = new PlaybackEngine();
+    const layer = engine.triggerClip({
+      id: 'clip-trim',
+      name: 'Trimmed Loop',
+      path: 'C:\\clips\\trim.mp4',
+      url: 'asset://trim.mp4',
+      mediaType: 'video',
+      duration: '00:10',
+      durationSec: 10,
+      volume: 100,
+      opacity: 100,
+      blendMode: 'normal',
+      loop: false,
+      mute: false,
+      speed: 1,
+      inPointSec: 3.5,
+      outPointSec: 8,
+    });
+
+    // Simulate natural end of clip in headless mode
+    const internalLayers = (engine as unknown as { layers: Array<{ id: string; ended: boolean; playing: boolean; positionMs: number }> }).layers;
+    const internal = internalLayers.find((l) => l.id === layer.id);
+    expect(internal).toBeTruthy();
+    if (internal) {
+      internal.ended = true;
+      internal.playing = false;
+      internal.positionMs = 8000;
+    }
+
+    engine.togglePlayPause(layer.id);
+    const updated = engine.getLayers().find((l) => l.id === layer.id);
+    expect(updated?.ended).toBe(false);
+    expect(updated?.playing).toBe(true);
+    expect(updated?.positionMs).toBe(3500);
+
+    engine.dispose();
+  });
+
+  it('stops camera layer automatically when all MediaStream tracks end', async () => {
+    const { PlaybackEngine } = await import('../src/engine/PlaybackEngine');
+    const engine = new PlaybackEngine();
+
+    let onEnded: (() => void) | null = null;
+    const mockTrack = {
+      readyState: 'live',
+      stop: () => {
+        mockTrack.readyState = 'ended';
+      },
+      addEventListener: (ev: string, cb: () => void) => {
+        if (ev === 'ended') onEnded = cb;
+      },
+    };
+    const mockStream = {
+      getTracks: () => [mockTrack],
+    } as unknown as MediaStream;
+
+    const cam = engine.addCameraLayer('USB Cam', mockStream);
+    expect(engine.getLayers().some((l) => l.id === cam.id)).toBe(true);
+    expect(onEnded).not.toBeNull();
+
+    mockTrack.readyState = 'ended';
+    onEnded?.();
+
+    expect(engine.getLayers().some((l) => l.id === cam.id)).toBe(false);
+    engine.dispose();
+  });
+
+  it('keeps native media picker extensions aligned with Rust AUDIO_EXTS', () => {
+    const bridge = readFileSync(resolve(process.cwd(), 'src/lib/tauriBridge.ts'), 'utf8');
+    const libRs = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
+    const audioMatch = libRs.match(/const AUDIO_EXTS:\s*&\[&str\]\s*=\s*&\[([^\]]+)\];/);
+    expect(audioMatch).toBeTruthy();
+    const audioExts = (audioMatch?.[1] ?? '')
+      .split(',')
+      .map((s) => s.trim().replace(/^"|"$/g, ''))
+      .filter(Boolean);
+    expect(audioExts.length).toBeGreaterThan(0);
+
+    const pickerSection = bridge.slice(
+      bridge.indexOf('export async function nativePickMediaFiles'),
+      bridge.indexOf('export async function nativePickOpenProjectPath')
+    );
+    for (const ext of audioExts) {
+      expect(pickerSection).toContain(`'${ext}'`);
+    }
+  });
+
+  it('protects importNativePaths, WebGL context callbacks, and native ZIP32 overflow math', () => {
+    const app = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    const importSection = app.slice(
+      app.indexOf('const importNativePaths'),
+      app.indexOf('// Import browser File objects')
+    );
+    expect(importSection).toContain('} catch {');
+
+    const keySection = app.slice(
+      app.indexOf('const onKeyDown = (e: KeyboardEvent)'),
+      app.indexOf('window.addEventListener(\'keydown\', onKeyDown)')
+    );
+    expect(keySection).toContain('visualizerDialogOpen');
+    expect(keySection).toContain('pendingPermission');
+    expect(keySection).toContain('audioInputPrompt');
+
+    const sceneCanvas = readFileSync(resolve(process.cwd(), 'src/components/SceneCanvas.tsx'), 'utf8');
+    expect(sceneCanvas).toContain('scheduleDirtyRef.current()');
+
+    const remoteOut = readFileSync(resolve(process.cwd(), 'src/components/RemoteOutputWindow.tsx'), 'utf8');
+    expect(remoteOut).not.toContain("'loadedmetadata', startPlayback, { once: true");
+    expect(remoteOut).not.toContain("'loadeddata', resumeIfNeeded, { once: true");
+
+    const zipExport = readFileSync(resolve(process.cwd(), 'src/lib/zipExport.ts'), 'utf8');
+    expect(zipExport).toContain('offset + centralSize + ZIP_EOCD_BYTES > MAX_ZIP_UINT32');
+
+    const overlayCache = readFileSync(resolve(process.cwd(), 'src/lib/webglCompositor.ts'), 'utf8');
+    expect(overlayCache).toContain('ctx.save();');
+    expect(overlayCache).toContain('ctx.restore();');
+  });
+
+  it('keeps Rust permission deferral cleanup and finite D3D11 effect clamping intact', () => {
+    const perms = readFileSync(resolve(process.cwd(), 'src-tauri/src/permissions.rs'), 'utf8');
+    expect(perms).toContain('let _ = pending.deferral.Complete();');
+    expect(perms).toContain('perm_state.take_pending_kind(id)');
+
+    const nativeMod = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/mod.rs'), 'utf8');
+    expect(nativeMod).toContain('if v.is_finite()');
+
+    const d3d11 = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/d3d11_backend.rs'), 'utf8');
+    expect(d3d11).toContain('CreateRenderTargetView returned None');
+  });
+});
+

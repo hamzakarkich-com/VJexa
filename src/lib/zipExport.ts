@@ -292,7 +292,7 @@ export function createZipBlob(entries: ZipEntryInput[], options: CreateZipOption
   for (const rec of centralRecords) {
     parts.push(rec as Uint8Array<ArrayBuffer>);
   }
-  if (offset + centralSize > MAX_ZIP_UINT32) {
+  if (offset + centralSize + ZIP_EOCD_BYTES > MAX_ZIP_UINT32) {
     throw new RangeError(
       'Show bundle exceeds the 4 GiB ZIP32 limit. Export fewer or smaller media files.'
     );

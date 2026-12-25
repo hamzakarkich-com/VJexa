@@ -379,13 +379,24 @@ mod win_impl {
                                         },
                                     );
                                 });
-                                let _ = app_cb.emit(
-                                    PERMISSION_REQUEST_EVENT,
-                                    PermissionRequestEventPayload {
-                                        id,
-                                        kind: kind.as_frontend_str(),
-                                    },
-                                );
+                                if app_cb
+                                    .emit(
+                                        PERMISSION_REQUEST_EVENT,
+                                        PermissionRequestEventPayload {
+                                            id,
+                                            kind: kind.as_frontend_str(),
+                                        },
+                                    )
+                                    .is_err()
+                                {
+                                    let _ = perm_state.take_pending_kind(id);
+                                    let entry = PENDING_WEBVIEW_PERMISSIONS
+                                        .with(|map| map.borrow_mut().remove(&id));
+                                    if let Some(pending) = entry {
+                                        apply_args_decision(&pending.args, false);
+                                        let _ = pending.deferral.Complete();
+                                    }
+                                }
                             }
                         }
                     }));

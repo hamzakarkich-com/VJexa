@@ -544,8 +544,12 @@ export async function nativePickMediaFiles(): Promise<string[] | null> {
         title: 'Import media files',
         filters: [
           {
-            name: 'Video & Image Media',
-            extensions: ['mp4', 'mov', 'avi', 'mkv', 'webm', 'wmv', 'm4v', 'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'],
+            name: 'Video, Image & Audio Media',
+            extensions: [
+              'mp4', 'mov', 'avi', 'mkv', 'webm', 'wmv', 'm4v',
+              'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif',
+              'mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac',
+            ],
           },
         ],
       },

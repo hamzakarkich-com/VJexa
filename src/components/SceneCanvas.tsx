@@ -39,6 +39,7 @@ export function SceneCanvas({
   const glCompositorRef = useRef<WebGLCompositor | null>(null);
   const glDisabledRef = useRef(false);
   const activeBackendRef = useRef<'webgl' | 'canvas2d'>('canvas2d');
+  const scheduleDirtyRef = useRef<() => void>(() => {});
 
   const safeW = Math.max(320, Math.min(Math.max(320, maxWidth), Math.round(width)));
   const safeH = Math.max(180, Math.min(Math.max(180, maxHeight), Math.round(height)));
@@ -79,11 +80,11 @@ export function SceneCanvas({
         const comp = new WebGLCompositor(cgl, {
           onContextLost: () => {
             setVisibleCanvas('canvas2d');
-            scheduler.markDirty();
+            scheduleDirtyRef.current();
           },
           onContextRestored: () => {
             glDisabledRef.current = false;
-            scheduler.markDirty();
+            scheduleDirtyRef.current();
           },
         });
         if (!comp.isAvailable()) {
@@ -156,6 +157,11 @@ export function SceneCanvas({
       }
     };
 
+    scheduleDirtyRef.current = () => {
+      if (!active || isHidden()) return;
+      scheduler.markDirty();
+    };
+
     // Initial paint + subscribe for state changes and visibility pauses
     if (!isHidden()) {
       scheduler.markDirty();
@@ -167,6 +173,7 @@ export function SceneCanvas({
 
     return () => {
       active = false;
+      scheduleDirtyRef.current = () => {};
       unsub();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);

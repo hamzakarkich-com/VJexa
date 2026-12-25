@@ -222,7 +222,7 @@ export class PlaybackEngine {
       }
       if (layer.mediaType === 'video' && layer.playing && !layer.ended) {
         const el = this.elements.get(layer.id);
-        if (el instanceof HTMLVideoElement) {
+        if (el instanceof HTMLVideoElement && el.readyState >= 2 && !el.paused) {
           targets.push(el);
         }
       }
@@ -935,12 +935,28 @@ export class PlaybackEngine {
           { signal }
         );
 
+        let appliedInitialInPoint = false;
         video.addEventListener(
           'loadedmetadata',
           () => {
             const cur = this.layers.find((l) => l.id === layerId);
             if (cur && Number.isFinite(video.duration)) {
               cur.durationMs = Math.floor(video.duration * 1000);
+              if (
+                !appliedInitialInPoint &&
+                typeof cur.inPointSec === 'number' &&
+                cur.inPointSec > 0 &&
+                video.duration > 0
+              ) {
+                appliedInitialInPoint = true;
+                const clampedIn = Math.min(cur.inPointSec, video.duration);
+                try {
+                  video.currentTime = clampedIn;
+                  cur.positionMs = Math.floor(clampedIn * 1000);
+                } catch {
+                  // Ignore seek errors before ready
+                }
+              }
               this.emit();
             }
           },
@@ -1078,12 +1094,28 @@ export class PlaybackEngine {
           },
           { signal }
         );
+        let appliedAudioInPoint = false;
         audio.addEventListener(
           'loadedmetadata',
           () => {
             const cur = this.layers.find((l) => l.id === layerId);
             if (cur && Number.isFinite(audio.duration)) {
               cur.durationMs = Math.floor(audio.duration * 1000);
+              if (
+                !appliedAudioInPoint &&
+                typeof cur.inPointSec === 'number' &&
+                cur.inPointSec > 0 &&
+                audio.duration > 0
+              ) {
+                appliedAudioInPoint = true;
+                const clampedIn = Math.min(cur.inPointSec, audio.duration);
+                try {
+                  audio.currentTime = clampedIn;
+                  cur.positionMs = Math.floor(clampedIn * 1000);
+                } catch {
+                  // Ignore seek errors before ready
+                }
+              }
               this.emit();
             }
           },
@@ -1276,6 +1308,25 @@ export class PlaybackEngine {
     }
     this.cameraStreams.set(layerId, stream);
     this.layers.push(layer);
+    const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : [];
+    if (tracks.length > 0 && typeof AbortController !== 'undefined') {
+      const controller = new AbortController();
+      this.abortControllers.set(layerId, controller);
+      for (const track of tracks) {
+        if (typeof track.addEventListener === 'function') {
+          track.addEventListener(
+            'ended',
+            () => {
+              const allEnded = tracks.every((t) => t.readyState === 'ended');
+              if (allEnded && this.cameraStreams.get(layerId) === stream) {
+                this.stopLayer(layerId);
+              }
+            },
+            { once: true, signal: controller.signal }
+          );
+        }
+      }
+    }
     this.emit();
     return { ...layer };
   }
@@ -1397,12 +1448,14 @@ export class PlaybackEngine {
     if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
       if (el.paused || el.ended || layer.ended) {
         if (el.ended || layer.ended) {
+          const restartSec =
+            typeof layer.inPointSec === 'number' && layer.inPointSec > 0 ? layer.inPointSec : 0;
           try {
-            el.currentTime = 0;
+            el.currentTime = restartSec;
           } catch {
             // Ignore seek errors before metadata is ready
           }
-          layer.positionMs = 0;
+          layer.positionMs = Math.floor(restartSec * 1000);
           layer.ended = false;
         }
         el.play?.()?.catch?.(() => {});
@@ -1413,7 +1466,9 @@ export class PlaybackEngine {
       }
     } else {
       if (layer.ended) {
-        layer.positionMs = 0;
+        const restartSec =
+          typeof layer.inPointSec === 'number' && layer.inPointSec > 0 ? layer.inPointSec : 0;
+        layer.positionMs = Math.floor(restartSec * 1000);
         layer.ended = false;
         layer.playing = true;
       } else {
@@ -1722,7 +1777,10 @@ export class PlaybackEngine {
           mediaWidth: el.videoWidth,
           mediaHeight: el.videoHeight,
           // Always upload on live camera streams (no advancing currentTime) or when video time changes.
-          frameToken: layer.mediaType === 'camera' ? performance.now() : el.currentTime,
+          frameToken:
+            layer.mediaType === 'camera'
+              ? (typeof performance !== 'undefined' ? performance.now() : Date.now())
+              : el.currentTime,
           opacity: alpha,
           blendMode,
           effects: layer.effects,

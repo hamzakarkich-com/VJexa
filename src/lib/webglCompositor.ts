@@ -588,7 +588,12 @@ export class OverlayCanvasCache {
     const ctx = existing.canvas.getContext('2d');
     if (!ctx) return null;
     ctx.clearRect(0, 0, cw, ch);
-    drawFn(ctx, cw, ch);
+    ctx.save();
+    try {
+      drawFn(ctx, cw, ch);
+    } finally {
+      ctx.restore();
+    }
     existing.key = fullKey;
     existing.version += 1;
     return { canvas: existing.canvas, version: existing.version };

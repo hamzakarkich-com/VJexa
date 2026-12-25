@@ -1015,7 +1015,9 @@ mod win_impl {
             let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
             unsafe { self.device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv_opt)) }
                 .map_err(|e| format!("CreateRenderTargetView failed: {}", e))?;
-            self.rtv = rtv_opt;
+            self.rtv = Some(
+                rtv_opt.ok_or_else(|| "CreateRenderTargetView returned None".to_string())?,
+            );
             Ok(())
         }
 
@@ -1682,6 +1684,15 @@ mod win_impl {
                                                         }
                                                     }
                                                 }
+                                            } else if let Ok(mut s) = status.lock() {
+                                                s.device_created = true;
+                                                s.swapchain_active = false;
+                                                s.output_hwnd_active = false;
+                                                s.adapter_name = Some(new_p.adapter_name.clone());
+                                                s.gpu_class = Some(new_p.gpu_class);
+                                                s.is_hardware_adapter = new_p.is_hardware;
+                                                s.nv12_srv_supported = new_p.nv12_srv_supported;
+                                                s.last_error = None;
                                             }
                                             pipeline = Some(new_p);
                                         }

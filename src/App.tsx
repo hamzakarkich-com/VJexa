@@ -1597,6 +1597,8 @@ function VJexaStudio() {
             codec,
             hasAudio,
           });
+        } catch {
+          // Keep initial asset entry if native probe/thumbnail fails for this file
         } finally {
           remaining -= 1;
           setPendingImports((n) => Math.max(0, n - 1));
@@ -2639,7 +2641,18 @@ function VJexaStudio() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen || templatesOpen || midiDialogOpen || textDialogOpen || cameraDialogOpen) return;
+      if (
+        settingsOpen ||
+        templatesOpen ||
+        midiDialogOpen ||
+        textDialogOpen ||
+        cameraDialogOpen ||
+        visualizerDialogOpen ||
+        Boolean(pendingPermission) ||
+        Boolean(audioInputPrompt)
+      ) {
+        return;
+      }
       const seq = eventToKeyString(e);
       if (!seq) return;
       const norm = normalizeKeyString(seq);
@@ -2707,6 +2720,9 @@ function VJexaStudio() {
     midiDialogOpen,
     textDialogOpen,
     cameraDialogOpen,
+    visualizerDialogOpen,
+    pendingPermission,
+    audioInputPrompt,
     dialog,
     selectedLayerId,
     selectedClipId,
@@ -3850,6 +3866,7 @@ function VJexaStudio() {
                 }}
                 onMouseUp={() => setSeekDraftMs(null)}
                 onTouchEnd={() => setSeekDraftMs(null)}
+                onBlur={() => setSeekDraftMs(null)}
                 className="vj-slider min-w-0 flex-1"
               />
               <span className="min-w-[82px] shrink-0 whitespace-nowrap text-right font-mono text-[11px] tabular-nums text-vj-text-secondary sm:min-w-[96px]">
@@ -4014,6 +4031,10 @@ function VJexaStudio() {
                   engine.setFlash(true);
                 }}
                 onTouchEnd={() => {
+                  setFlashActive(false);
+                  engine.setFlash(false);
+                }}
+                onTouchCancel={() => {
                   setFlashActive(false);
                   engine.setFlash(false);
                 }}

@@ -561,11 +561,18 @@ impl NativeEngineManager {
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         if let Some(presenter) = guard.presenter.as_ref() {
+            let clamp_finite = |v: f32, min: f32, max: f32, fallback: f32| {
+                if v.is_finite() {
+                    v.clamp(min, max)
+                } else {
+                    fallback
+                }
+            };
             presenter.send(PresenterCommand::SetEffects {
-                opacity: opacity.clamp(0.0, 1.0),
-                brightness: brightness.clamp(0.0, 4.0),
-                contrast: contrast.clamp(0.0, 4.0),
-                saturation: saturation.clamp(0.0, 4.0),
+                opacity: clamp_finite(opacity, 0.0, 1.0, 1.0),
+                brightness: clamp_finite(brightness, 0.0, 4.0, 1.0),
+                contrast: clamp_finite(contrast, 0.0, 4.0, 1.0),
+                saturation: clamp_finite(saturation, 0.0, 4.0, 1.0),
                 invert,
             })?;
             presenter.send(PresenterCommand::SetMirror(mirror_x))?;
