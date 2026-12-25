@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   Activity,
   Archive,
@@ -72,6 +80,7 @@ import type {
 } from './types';
 import {
   ACCEPT_MEDIA_ATTR,
+  APP_DISPLAY_VERSION,
   APP_VERSION,
   BLEND_MODES,
   DEFAULT_LAYER_EFFECTS,
@@ -136,6 +145,7 @@ import {
   nativePickSaveProjectPath,
   nativeProbeMedia,
   nativeRendererCloseOutput,
+  nativeExpandMediaPaths,
   nativeRendererOpenOutput,
   nativeRendererSetBlackout,
   nativeRendererSetEffects,
@@ -149,6 +159,7 @@ import {
   nativeSetMediaPermissionPolicy,
   resolveLocalMediaUrl,
   subscribeMediaPermissionRequests,
+  subscribeNativeFileDrop,
   subscribeSceneSync,
 } from './lib/tauriBridge';
 import {
@@ -368,7 +379,15 @@ function VJexaStudio() {
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [dialog, setDialog] = useState<PendingDialog>(null);
-  const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
+  const [internalDrag, setInternalDrag] = useState<{
+    kind: 'asset' | 'clip';
+    id: string;
+    label: string;
+    x: number;
+    y: number;
+    overDeck: boolean;
+    overClipId: string | null;
+  } | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [seekDraftMs, setSeekDraftMs] = useState<number | null>(null);
   const [showLibrary, setShowLibrary] = useState(() =>
@@ -1273,6 +1292,12 @@ function VJexaStudio() {
     [remoteConfig, dismissedAnnouncementIds]
   );
 
+  useEffect(() => {
+    if (APP_DISPLAY_VERSION !== APP_VERSION) {
+      document.title = `VJexa ${APP_DISPLAY_VERSION}`;
+    }
+  }, []);
+
   // Initial updater status + startup & periodic update checks
   useEffect(() => {
     let active = true;
@@ -1519,6 +1544,7 @@ function VJexaStudio() {
         prev.map((d) => (d.id === deckId ? { ...d, clips: [...d.clips, ...newClips] } : d))
       );
 
+      let remaining = addedAssets.length;
       setPendingImports((n) => n + addedAssets.length);
       showStatus(`Importing ${addedAssets.length} file(s)...`, 0);
 
@@ -1571,18 +1597,16 @@ function VJexaStudio() {
             hasAudio,
           });
         } finally {
-          setPendingImports((n) => {
-            const next = Math.max(0, n - 1);
-            if (next === 0) {
-              showStatus(
-                skipped > 0
-                  ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
-                  : `Imported ${addedAssets.length} file(s)`,
-                4500
-              );
-            }
-            return next;
-          });
+          remaining -= 1;
+          setPendingImports((n) => Math.max(0, n - 1));
+          if (remaining === 0) {
+            showStatus(
+              skipped > 0
+                ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
+                : `Imported ${addedAssets.length} file(s)`,
+              4500
+            );
+          }
         }
       }
     },
@@ -1650,12 +1674,22 @@ function VJexaStudio() {
           )
         );
 
+        let remaining = addedAssets.length;
         setPendingImports((n) => n + addedAssets.length);
         showStatus(`Importing ${addedAssets.length} file(s)...`, 0);
 
         for (const asset of addedAssets) {
           if (!asset.url) {
+            remaining -= 1;
             setPendingImports((n) => Math.max(0, n - 1));
+            if (remaining === 0) {
+              showStatus(
+                skipped > 0
+                  ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
+                  : `Imported ${addedAssets.length} file(s)`,
+                4500
+              );
+            }
             continue;
           }
           probeAndThumbnail(asset.url, asset.mediaType)
@@ -1665,20 +1699,18 @@ function VJexaStudio() {
             })
             .catch((err) => (err instanceof Error ? err.message : 'Failed to read media'))
             .then((errorMsg) => {
-              setPendingImports((n) => {
-                const next = Math.max(0, n - 1);
-                if (next === 0) {
-                  showStatus(
-                    errorMsg
-                      ? `Imported with warning: ${errorMsg}`
-                      : skipped > 0
-                      ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
-                      : `Imported ${addedAssets.length} file(s)`,
-                    4500
-                  );
-                }
-                return next;
-              });
+              remaining -= 1;
+              setPendingImports((n) => Math.max(0, n - 1));
+              if (remaining === 0) {
+                showStatus(
+                  errorMsg
+                    ? `Imported with warning: ${errorMsg}`
+                    : skipped > 0
+                    ? `Imported ${addedAssets.length} file(s) · skipped ${skipped} unsupported`
+                    : `Imported ${addedAssets.length} file(s)`,
+                  4500
+                );
+              }
             });
         }
       } else if (skipped > 0) {
@@ -2873,7 +2905,7 @@ function VJexaStudio() {
       const showJsonBytes = encoder.encode(JSON.stringify(baseData, null, 2));
       const readmeBytes = encoder.encode(
         `VJexa Show Bundle (${projectName})\n` +
-          `Generated with VJexa v${APP_VERSION}\n\n` +
+          `Generated with VJexa v${APP_DISPLAY_VERSION}\n\n` +
           `Extract this ZIP on any Windows PC, open show.json in VJexa, and relink any file inside ./media if prompted.\n`
       );
       entries.unshift({ name: 'show.json', data: showJsonBytes });
@@ -2959,11 +2991,139 @@ function VJexaStudio() {
       ? 15
       : perfProfile.previewFpsCap;
 
-  const draggedClipIdRef = useRef<string | null>(null);
-  draggedClipIdRef.current = draggedClipId;
+  const deckGridRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const suppressNextClickRef = useRef(false);
+  const internalDragStartRef = useRef<{
+    kind: 'asset' | 'clip';
+    id: string;
+    label: string;
+    startX: number;
+    startY: number;
+    pointerId: number;
+    active: boolean;
+  } | null>(null);
+  const mediaRef = useRef(media);
+  mediaRef.current = media;
+  const addAssetToDeckRef = useRef(addAssetToDeck);
+  addAssetToDeckRef.current = addAssetToDeck;
+  const reorderClipInDeckRef = useRef(reorderClipInDeck);
+  reorderClipInDeckRef.current = reorderClipInDeck;
+  const importNativePathsRef = useRef(importNativePaths);
+  importNativePathsRef.current = importNativePaths;
+
+  // Native Windows Tauri v2 OS file & folder drag-and-drop (`tauri://drag-*`)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    return subscribeNativeFileDrop({
+      onEnter: () => setIsDraggingFiles(true),
+      onLeave: () => setIsDraggingFiles(false),
+      onDrop: (paths) => {
+        setIsDraggingFiles(false);
+        void nativeExpandMediaPaths(paths).then((expanded) => {
+          if (expanded.length === 0) {
+            showStatus('No supported media files found in dropped item(s)', 4500);
+            return;
+          }
+          void importNativePathsRef.current(expanded);
+        });
+      },
+    });
+  }, [showStatus]);
+
+  // Pointer-based internal drag-and-drop (works seamlessly in Tauri v2 WebView2 & browsers)
+  useEffect(() => {
+    const isInsideDeck = (x: number, y: number): boolean => {
+      const rect = deckGridRef.current?.getBoundingClientRect();
+      if (!rect) return false;
+      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    };
+
+    const getClipIdAt = (x: number, y: number): string | null => {
+      const el = document.elementFromPoint(x, y) as HTMLElement | null;
+      return el?.closest?.('[data-clip-id]')?.getAttribute('data-clip-id') ?? null;
+    };
+
+    const cancelDrag = () => {
+      internalDragStartRef.current = null;
+      setInternalDrag(null);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const st = internalDragStartRef.current;
+      if (!st || e.pointerId !== st.pointerId) return;
+      if (!st.active) {
+        const dx = e.clientX - st.startX;
+        const dy = e.clientY - st.startY;
+        if (Math.hypot(dx, dy) < 6) return;
+        st.active = true;
+      }
+      const overDeck = isInsideDeck(e.clientX, e.clientY);
+      const overClipId = st.kind === 'clip' ? getClipIdAt(e.clientX, e.clientY) : null;
+      setInternalDrag({
+        kind: st.kind,
+        id: st.id,
+        label: st.label,
+        x: e.clientX,
+        y: e.clientY,
+        overDeck,
+        overClipId: overClipId && overClipId !== st.id ? overClipId : null,
+      });
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      const st = internalDragStartRef.current;
+      if (!st || e.pointerId !== st.pointerId) return;
+      internalDragStartRef.current = null;
+      if (!st.active) {
+        setInternalDrag(null);
+        return;
+      }
+
+      // Suppress the synthetic click event fired right after releasing a drag
+      suppressNextClickRef.current = true;
+      window.setTimeout(() => {
+        suppressNextClickRef.current = false;
+      }, 0);
+
+      if (st.kind === 'asset' && isInsideDeck(e.clientX, e.clientY)) {
+        const asset = mediaRef.current.find((m) => m.id === st.id);
+        if (asset) addAssetToDeckRef.current(asset);
+      } else if (st.kind === 'clip') {
+        const targetClipId = getClipIdAt(e.clientX, e.clientY);
+        if (targetClipId && targetClipId !== st.id) {
+          reorderClipInDeckRef.current(st.id, targetClipId);
+        }
+      }
+      setInternalDrag(null);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && internalDragStartRef.current) {
+        cancelDrag();
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', cancelDrag);
+    window.addEventListener('blur', cancelDrag);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', cancelDrag);
+      window.removeEventListener('blur', cancelDrag);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
 
   const handleSelectAndTriggerClip = useCallback(
     (clip: Clip) => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
       setSelectedClipId(clip.id);
       triggerClip(clip);
     },
@@ -2984,27 +3144,29 @@ function VJexaStudio() {
     []
   );
 
-  const handleDragStartClip = useCallback((clipId: string) => {
-    draggedClipIdRef.current = clipId;
-    setDraggedClipId(clipId);
+  const handlePointerStartAsset = useCallback((e: ReactPointerEvent, asset: MediaAsset) => {
+    internalDragStartRef.current = {
+      kind: 'asset',
+      id: asset.id,
+      label: asset.name,
+      startX: e.clientX,
+      startY: e.clientY,
+      pointerId: e.pointerId,
+      active: false,
+    };
   }, []);
 
-  const handleDragEndClip = useCallback(() => {
-    draggedClipIdRef.current = null;
-    setDraggedClipId(null);
+  const handlePointerStartClip = useCallback((e: ReactPointerEvent, clip: Clip) => {
+    internalDragStartRef.current = {
+      kind: 'clip',
+      id: clip.id,
+      label: clip.name,
+      startX: e.clientX,
+      startY: e.clientY,
+      pointerId: e.pointerId,
+      active: false,
+    };
   }, []);
-
-  const handleDropOnClip = useCallback(
-    (targetClipId: string) => {
-      const sourceId = draggedClipIdRef.current;
-      if (sourceId && sourceId !== targetClipId) {
-        reorderClipInDeck(sourceId, targetClipId);
-        draggedClipIdRef.current = null;
-        setDraggedClipId(null);
-      }
-    },
-    [reorderClipInDeck]
-  );
 
   const seekDisplayMs = seekDraftMs ?? selectedLayer?.positionMs ?? 0;
   const seekMaxMs = selectedLayer?.durationMs ?? 0;
@@ -3012,17 +3174,30 @@ function VJexaStudio() {
   return (
     <div
       className={`flex h-screen w-screen flex-col bg-vj-canvas text-vj-text overflow-hidden select-none${perfProfile.disableHeavyCss ? ' vj-perf-low' : ''}`}
-      onDragOver={(e) => {
-        if (e.dataTransfer.types.includes('Files')) {
+      onDragEnter={(e) => {
+        if (!isTauriRuntime() && e.dataTransfer.types.includes('Files')) {
           e.preventDefault();
+          dragDepthRef.current += 1;
+          setIsDraggingFiles(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (!isTauriRuntime() && e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
           if (!isDraggingFiles) setIsDraggingFiles(true);
         }
       }}
-      onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setIsDraggingFiles(false);
+      onDragLeave={() => {
+        if (!isTauriRuntime() && dragDepthRef.current > 0) {
+          dragDepthRef.current -= 1;
+          if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+        }
       }}
       onDrop={(e) => {
+        if (isTauriRuntime()) return;
         e.preventDefault();
+        dragDepthRef.current = 0;
         setIsDraggingFiles(false);
         if (e.dataTransfer.files?.length > 0) {
           importFiles(Array.from(e.dataTransfer.files));
@@ -3470,8 +3645,10 @@ function VJexaStudio() {
                   <MediaLibraryRow
                     key={asset.id}
                     asset={asset}
+                    isDragging={internalDrag?.kind === 'asset' && internalDrag.id === asset.id}
                     onAddToDeck={addAssetToDeck}
                     onPromptRelink={promptRelink}
+                    onPointerStartAsset={handlePointerStartAsset}
                   />
                 ))}
                 </div>
@@ -3560,22 +3737,11 @@ function VJexaStudio() {
 
           {/* Clip Grid Surface */}
           <div
-            onDragOver={(e) => {
-              if (e.dataTransfer.types.includes('application/x-vjexa-asset')) {
-                e.preventDefault();
-              }
-            }}
-            onDrop={(e) => {
-              const assetId = e.dataTransfer.getData('application/x-vjexa-asset');
-              if (assetId) {
-                e.preventDefault();
-                e.stopPropagation();
-                const asset = media.find((m) => m.id === assetId);
-                if (asset) addAssetToDeck(asset);
-              }
-            }}
+            ref={deckGridRef}
             className={`min-h-0 flex-1 overflow-y-auto p-4 transition-colors ${
-              isDraggingFiles ? 'bg-vj-primary-soft/50 ring-1 ring-inset ring-vj-primary' : ''
+              isDraggingFiles || (internalDrag?.kind === 'asset' && internalDrag.overDeck)
+                ? 'bg-vj-primary-soft/50 ring-1 ring-inset ring-vj-primary'
+                : ''
             }`}
           >
             {activeDeck.clips.length === 0 ? (
@@ -3643,13 +3809,13 @@ function VJexaStudio() {
                       isPlayingOrImage={Boolean(
                         activeLayer && (activeLayer.playing || clip.mediaType === 'image')
                       )}
+                      isDragging={internalDrag?.kind === 'clip' && internalDrag.id === clip.id}
+                      isDropTarget={internalDrag?.kind === 'clip' && internalDrag.overClipId === clip.id}
                       stateText={stateText}
                       onSelectAndTrigger={handleSelectAndTriggerClip}
                       onContextMenuClip={handleContextMenuClip}
                       onPromptRelink={promptRelink}
-                      onDragStartClip={handleDragStartClip}
-                      onDragEndClip={handleDragEndClip}
-                      onDropOnClip={handleDropOnClip}
+                      onPointerStartClip={handlePointerStartClip}
                     />
                   );
                 })}
@@ -5005,6 +5171,18 @@ function VJexaStudio() {
           }}
           onCancel={() => setDialog(null)}
         />
+      )}
+      {internalDrag && (
+        <div
+          aria-hidden="true"
+          style={{
+            transform: `translate(${internalDrag.x + 12}px, ${internalDrag.y + 12}px)`,
+          }}
+          className="pointer-events-none fixed left-0 top-0 z-[9999] max-w-[220px] truncate rounded-md border border-vj-primary bg-vj-surface-elevated px-2.5 py-1.5 text-[12px] font-medium text-vj-text shadow-xl"
+        >
+          {internalDrag.kind === 'asset' ? '+ ' : ''}
+          {internalDrag.label}
+        </div>
       )}
     </div>
   );

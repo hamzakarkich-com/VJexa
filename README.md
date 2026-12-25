@@ -1,4 +1,8 @@
-# VJexa
+<p align="center">
+  <img src="./src-tauri/icons/icon.png" width="96" height="96" alt="VJexa logo" />
+</p>
+
+<h1 align="center">VJexa</h1>
 
 **Current version:** `0.2.1` (Pre-1.0 development release)
 

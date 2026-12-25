@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -14,7 +14,11 @@ import {
   RefreshCw,
   Sliders,
 } from 'lucide-react';
-import { APP_VERSION } from '../lib/media';
+import {
+  APP_BUILD_NUMBER,
+  APP_DISPLAY_VERSION,
+  extractReleaseDisplayVersion,
+} from '../lib/media';
 import heroStageImg from '../assets/images/vjexa_hero_stage_1797975064207.webp';
 import multilayerDeskImg from '../assets/images/vjexa_multilayer_visual_1797975064520.webp';
 import projectionOutputImg from '../assets/images/vjexa_projection_output_1797975065453.webp';
@@ -78,7 +82,7 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
 
 const SPECS: Array<{ label: string; value: string }> = [
   { label: 'Operating system', value: 'Windows 10 / Windows 11 (x64)' },
-  { label: 'Current release', value: `v${APP_VERSION} (Pre-1.0 development)` },
+  { label: 'Current release', value: `v${APP_DISPLAY_VERSION} (Pre-1.0 development)` },
   { label: 'Video formats', value: 'MP4, MOV, AVI, MKV, WebM, WMV, M4V' },
   { label: 'Image formats', value: 'JPG, JPEG, PNG (alpha), WebP, BMP, GIF' },
   { label: 'Audio formats', value: 'MP3, WAV, FLAC, OGG, M4A, AAC' },
@@ -141,6 +145,27 @@ function ResilientImage({
 }
 
 export function LandingPage({ onLaunchStudio }: LandingPageProps) {
+  const [displayVersion, setDisplayVersion] = useState(APP_DISPLAY_VERSION);
+
+  useEffect(() => {
+    if (APP_BUILD_NUMBER) return;
+    const controller = new AbortController();
+    fetch('https://api.github.com/repos/hamzakarkich-com/VJexa/releases/tags/stable', {
+      signal: controller.signal,
+      headers: { Accept: 'application/vnd.github+json' },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { name?: string } | null) => {
+        if (!data?.name) return;
+        const resolved = extractReleaseDisplayVersion(data.name, APP_DISPLAY_VERSION);
+        setDisplayVersion(resolved);
+      })
+      .catch(() => {
+        // Ignore offline/rate-limit errors; keep baked APP_DISPLAY_VERSION.
+      });
+    return () => controller.abort();
+  }, []);
+
   return (
     <div className="min-h-screen w-full bg-vj-canvas text-vj-text antialiased selection:bg-vj-primary/30 selection:text-vj-text">
       {/* Top Bar Contract: Brand — 4-5 nav links — 1 primary CTA */}
@@ -196,7 +221,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
               <div className="mb-4 flex flex-wrap items-center gap-2 text-[13px] text-vj-text-muted">
                 <span>Windows 10 / 11 x64</span>
                 <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums text-vj-primary-text">v{APP_VERSION}</span>
+                <span className="font-mono tabular-nums text-vj-primary-text">v{displayVersion}</span>
                 <span aria-hidden="true">·</span>
                 <span>Free &amp; open source</span>
               </div>
@@ -534,7 +559,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 </h2>
                 <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
                   Built for smooth, predictable live performance on modern rigs and older laptops
-                  alike. Honest about what ships today in v{APP_VERSION}.
+                  alike. Honest about what ships today in v{displayVersion}.
                 </p>
               </div>
 
@@ -551,7 +576,9 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                             {row.label}
                           </th>
                           <td className="px-5 py-3.5 font-mono text-[13px] tabular-nums text-vj-text">
-                            {row.value}
+                            {row.label === 'Current release'
+                              ? `v${displayVersion} (Pre-1.0 development)`
+                              : row.value}
                           </td>
                         </tr>
                       ))}
@@ -574,7 +601,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     <div className="mb-2 flex items-center gap-2 text-[13px] text-vj-text-muted">
                       <span>Windows x64</span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums text-vj-primary-text">v{APP_VERSION}</span>
+                      <span className="font-mono tabular-nums text-vj-primary-text">v{displayVersion}</span>
                       <span aria-hidden="true">·</span>
                       <span>Direct GitHub Releases</span>
                     </div>
@@ -586,8 +613,26 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                       or standalone portable executable. Every package ships with SHA-256 checksums.
                     </p>
                     <p className="mt-2.5 text-[12px] leading-relaxed text-vj-text-muted">
-                      Windows SmartScreen note: because free open-source builds are not yet EV code-signed,
-                      Windows may display &ldquo;Unknown publisher&rdquo;. Verify your download against{' '}
+                      Free code signing provided by{' '}
+                      <a
+                        href="https://signpath.io/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-vj-text-secondary underline decoration-vj-border-strong underline-offset-2 transition-colors hover:text-vj-primary-text"
+                      >
+                        SignPath.io
+                      </a>
+                      , certificate by{' '}
+                      <a
+                        href="https://signpath.org/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-vj-text-secondary underline decoration-vj-border-strong underline-offset-2 transition-colors hover:text-vj-primary-text"
+                      >
+                        SignPath Foundation
+                      </a>{' '}
+                      (approval pending). Until production signing is active, Windows may display
+                      &ldquo;Unknown publisher&rdquo; &mdash; verify your download against{' '}
                       <span className="font-mono text-vj-text-secondary">SHA256SUMS.txt</span> on the
                       release page, then click <strong>More info &rarr; Run anyway</strong>.
                     </p>
@@ -771,6 +816,14 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
             </a>
             <a href="#faq" className="transition-colors hover:text-vj-text">
               FAQ
+            </a>
+            <a
+              href={`${REPO_URL}/blob/main/CODE_SIGNING_POLICY.md`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="transition-colors hover:text-vj-primary-text"
+            >
+              Code Signing
             </a>
             <a
               href={REPO_URL}

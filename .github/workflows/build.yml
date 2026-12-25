@@ -58,7 +58,14 @@ jobs:
         run: npm test
 
       - name: Build web frontend
-        run: npm run build
+        env:
+          BUILD_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            npm run build
+          else
+            VITE_APP_BUILD_NUMBER="${BUILD_RUN_NUMBER}" npm run build
+          fi
 
       - name: Upload web dist artifact
         uses: actions/upload-artifact@v4
@@ -339,9 +346,31 @@ jobs:
             $resourceList += "resources/ffmpeg/LICENSE.txt"
           }
 
+          $ver = (node -p "require('./package.json').version").Trim()
+          $isTagRelease = "${{ github.ref }}".StartsWith("refs/tags/v")
+          $verParts = $ver.Split('.')
+          $majorMinor = if ($verParts.Count -ge 2) { "$($verParts[0]).$($verParts[1])" } else { $ver }
+          $buildVer = if ($isTagRelease) { $ver } else { "$majorMinor.${{ github.run_number }}" }
+          "BUILD_LABEL_VER=$buildVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          if (-not $isTagRelease) {
+            $env:VITE_APP_BUILD_NUMBER = "${{ github.run_number }}"
+          } else {
+            Remove-Item Env:VITE_APP_BUILD_NUMBER -ErrorAction SilentlyContinue
+          }
+
+          $tauriBase = Get-Content -Path "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $windowsCopy = @($tauriBase.app.windows)
+          if ($windowsCopy.Count -gt 0) {
+            $windowsCopy[0].title = "VJexa $buildVer"
+          }
+          $windowOverride = @{
+            windows = $windowsCopy
+          }
+
           if ($hasPrivateKey -and $hasPublicKey) {
             Write-Host "Signing secrets detected — enabling Tauri v2 updater artifacts and bundled LGPL FFmpeg resources."
             $override = @{
+              app = $windowOverride
               bundle = @{
                 createUpdaterArtifacts = $true
                 resources = $resourceList
@@ -362,6 +391,7 @@ jobs:
           } else {
             Write-Warning "TAURI_SIGNING_PRIVATE_KEY and/or TAURI_UPDATER_PUBKEY secrets are not configured. Building standard unsigned installers with bundled LGPL FFmpeg resources."
             $override = @{
+              app = $windowOverride
               bundle = @{
                 resources = $resourceList
               }

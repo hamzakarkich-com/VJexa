@@ -115,6 +115,7 @@ export function isWebMidiSupported(): boolean {
 
 export class MidiController {
   private access: MIDIAccess | null = null;
+  private connectSeq = 0;
   private onMessageCb?: (ev: MidiEventPayload) => void;
   private onDevicesCb?: (inputs: MidiInputInfo[]) => void;
 
@@ -143,16 +144,31 @@ export class MidiController {
     if (!isWebMidiSupported()) {
       throw new Error('Web MIDI API is not supported in this browser or WebView.');
     }
+    const seq = ++this.connectSeq;
+    this.unbindAccess();
     const access = await navigator.requestMIDIAccess({ sysex: false });
+    if (seq !== this.connectSeq) {
+      return [];
+    }
     this.access = access;
     this.bindAllInputs();
     access.onstatechange = () => {
+      if (this.access !== access) return;
       this.bindAllInputs();
       this.onDevicesCb?.(this.getInputs());
     };
     const inputs = this.getInputs();
     this.onDevicesCb?.(inputs);
     return inputs;
+  }
+
+  private unbindAccess(): void {
+    if (!this.access) return;
+    this.access.inputs.forEach((inp) => {
+      inp.onmidimessage = null;
+    });
+    this.access.onstatechange = null;
+    this.access = null;
   }
 
   private bindAllInputs(): void {
@@ -163,8 +179,8 @@ export class MidiController {
         if (!data || data.length < 3) return;
         const status = data[0] & 0xf0;
         const channel = (data[0] & 0x0f) + 1;
-        const number = data[1];
-        const val = data[2];
+        const number = data[1] & 0x7f;
+        const val = data[2] & 0x7f;
 
         if (status === 0x90) {
           this.onMessageCb?.({
@@ -196,12 +212,9 @@ export class MidiController {
   }
 
   public disconnect(): void {
+    this.connectSeq += 1;
     if (!this.access) return;
-    this.access.inputs.forEach((inp) => {
-      inp.onmidimessage = null;
-    });
-    this.access.onstatechange = null;
-    this.access = null;
+    this.unbindAccess();
     this.onDevicesCb?.([]);
   }
 }

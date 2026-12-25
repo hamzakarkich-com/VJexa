@@ -500,6 +500,9 @@ export class WebGLCompositor {
 
     if (flashActive) {
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      if (u.u_wipeX) gl.uniform1f(u.u_wipeX, 1);
+      if (u.u_mirror) gl.uniform1f(u.u_mirror, 0);
+      if (u.u_isMultiply) gl.uniform1f(u.u_isMultiply, 0);
       if (u.u_flashAlpha) gl.uniform1f(u.u_flashAlpha, 0.92);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       if (u.u_flashAlpha) gl.uniform1f(u.u_flashAlpha, 0);

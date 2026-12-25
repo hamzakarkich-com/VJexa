@@ -19,7 +19,7 @@ import type {
   UpdaterStatusInfo,
 } from '../types';
 import type { DownloadProgress } from '../lib/updater';
-import { APP_VERSION, formatBytes } from '../lib/media';
+import { APP_DISPLAY_VERSION, APP_VERSION, formatBytes } from '../lib/media';
 import { isAllowedUpdateManifestUrl, isSafeHttpsUrl } from '../lib/remoteConfig';
 
 function formatSafeDateTime(raw: string | null | undefined): string {
@@ -294,7 +294,7 @@ export function UpdateCenterTab({
             <div className="text-[11px] font-medium text-vj-text-muted">Installed version</div>
             <div className="mt-0.5 flex flex-wrap items-center gap-2">
               <span className="font-mono text-[16px] font-semibold tabular-nums text-vj-text">
-                v{updaterStatus?.currentVersion || APP_VERSION}
+                v{APP_DISPLAY_VERSION !== APP_VERSION ? APP_DISPLAY_VERSION : updaterStatus?.currentVersion || APP_VERSION}
               </span>
               {status === 'up-to-date' && (
                 <span className="flex items-center gap-1 text-[11px] font-medium text-vj-success-text">

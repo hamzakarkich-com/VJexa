@@ -24,6 +24,38 @@ import type {
 
 export const APP_VERSION = '0.2.2';
 
+export function formatDisplayVersion(
+  baseVersion: string,
+  buildNumber?: string | number | null
+): string {
+  const raw = String(buildNumber ?? '').trim();
+  if (!/^\d+$/.test(raw)) return baseVersion;
+  const parts = baseVersion.split('.');
+  if (parts.length < 2) return baseVersion;
+  return `${parts[0]}.${parts[1]}.${raw}`;
+}
+
+export const APP_BUILD_NUMBER: string | null = (() => {
+  try {
+    const raw = (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_APP_BUILD_NUMBER;
+    return raw && /^\d+$/.test(raw.trim()) ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+})();
+
+export const APP_DISPLAY_VERSION = formatDisplayVersion(APP_VERSION, APP_BUILD_NUMBER);
+
+export function extractReleaseDisplayVersion(
+  releaseName: string | null | undefined,
+  fallback: string = APP_DISPLAY_VERSION
+): string {
+  if (!releaseName) return fallback;
+  const match = releaseName.match(/\b(\d+\.\d+\.\d+)\b/);
+  return match ? match[1] : fallback;
+}
+
 export const VIDEO_EXTS = new Set(['.mp4', '.mov', '.avi', '.mkv', '.webm', '.wmv', '.m4v']);
 export const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif']);
 export const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac']);

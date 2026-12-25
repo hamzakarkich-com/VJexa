@@ -12,22 +12,34 @@ import { COLOR_TAGS } from '../lib/media';
 
 export interface MediaLibraryRowProps {
   asset: MediaAsset;
+  isDragging?: boolean;
   onAddToDeck: (asset: MediaAsset) => void;
   onPromptRelink: (path: string) => void;
+  onPointerStartAsset?: (e: React.PointerEvent, asset: MediaAsset) => void;
 }
 
 export const MediaLibraryRow = React.memo(function MediaLibraryRow({
   asset,
+  isDragging = false,
   onAddToDeck,
   onPromptRelink,
+  onPointerStartAsset,
 }: MediaLibraryRowProps) {
   return (
     <div
-      draggable
-      onDragStart={(e) => {
-        e.dataTransfer.setData('application/x-vjexa-asset', asset.id);
+      data-asset-id={asset.id}
+      onDragStart={(e) => e.preventDefault()}
+      onPointerDown={(e) => {
+        if (!asset.available) return;
+        if (e.button !== 0) return;
+        if ((e.target as HTMLElement)?.closest('button')) return;
+        onPointerStartAsset?.(e, asset);
       }}
-      className="group flex items-center gap-2.5 rounded-md p-1.5 transition-colors hover:bg-vj-surface-elevated"
+      className={`group flex items-center gap-2.5 rounded-md p-1.5 transition-colors ${
+        asset.available ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
+      } ${
+        isDragging ? 'bg-vj-primary-soft opacity-60 ring-1 ring-vj-primary' : 'hover:bg-vj-surface-elevated'
+      }`}
     >
       <div className="flex h-[36px] w-[56px] shrink-0 items-center justify-center overflow-hidden rounded border border-vj-border/60 bg-vj-canvas">
         {asset.thumbnail ? (
@@ -36,6 +48,7 @@ export const MediaLibraryRow = React.memo(function MediaLibraryRow({
             alt={asset.name}
             loading="lazy"
             decoding="async"
+            draggable={false}
             referrerPolicy="no-referrer"
             className="h-full w-full object-cover"
           />
@@ -94,13 +107,13 @@ export interface DeckClipCardProps {
   isSelected: boolean;
   isActive: boolean;
   isPlayingOrImage: boolean;
+  isDragging?: boolean;
+  isDropTarget?: boolean;
   stateText: string;
   onSelectAndTrigger: (clip: Clip) => void;
   onContextMenuClip: (e: React.MouseEvent, clip: Clip, deckId: string) => void;
   onPromptRelink: (path: string) => void;
-  onDragStartClip: (clipId: string) => void;
-  onDragEndClip: () => void;
-  onDropOnClip: (targetClipId: string) => void;
+  onPointerStartClip?: (e: React.PointerEvent, clip: Clip) => void;
 }
 
 export const DeckClipCard = React.memo(function DeckClipCard({
@@ -113,29 +126,25 @@ export const DeckClipCard = React.memo(function DeckClipCard({
   isSelected,
   isActive,
   isPlayingOrImage,
+  isDragging = false,
+  isDropTarget = false,
   stateText,
   onSelectAndTrigger,
   onContextMenuClip,
   onPromptRelink,
-  onDragStartClip,
-  onDragEndClip,
-  onDropOnClip,
+  onPointerStartClip,
 }: DeckClipCardProps) {
   return (
     <div
       role="button"
       tabIndex={0}
-      draggable
+      data-clip-id={clip.id}
       aria-label={`${clip.name}, ${clip.mediaType}, ${stateText}`}
-      onDragStart={() => onDragStartClip(clip.id)}
-      onDragEnd={onDragEndClip}
-      onDragOver={(e) => {
-        e.preventDefault();
-      }}
-      onDrop={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        onDropOnClip(clip.id);
+      onDragStart={(e) => e.preventDefault()}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        if ((e.target as HTMLElement)?.closest('button')) return;
+        onPointerStartClip?.(e, clip);
       }}
       onClick={() => onSelectAndTrigger(clip)}
       onKeyDown={(e) => {
@@ -146,7 +155,11 @@ export const DeckClipCard = React.memo(function DeckClipCard({
       }}
       onContextMenu={(e) => onContextMenuClip(e, clip, deckId)}
       className={`group flex cursor-pointer flex-col overflow-hidden rounded-md border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-vj-primary ${
-        isActive
+        isDropTarget
+          ? 'border-vj-primary ring-2 ring-vj-primary bg-vj-primary-soft'
+          : isDragging
+          ? 'border-vj-primary/60 opacity-50'
+          : isActive
           ? 'border-vj-primary bg-vj-primary-soft'
           : isSelected
           ? 'border-vj-secondary bg-vj-secondary-soft/70'

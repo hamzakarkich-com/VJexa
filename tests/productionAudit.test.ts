@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VISUALIZER_CONFIG } from '../src/lib/media';
 import { computeVisualizerFrameSignature } from '../src/lib/visualizerRenderer';
 import { WebGLCompositor } from '../src/lib/webglCompositor';
+import { MidiController } from '../src/lib/midi';
 
 function createMockWebGLContext(options?: { failTexImage2D?: () => boolean }) {
   let textureId = 1;
@@ -185,6 +186,10 @@ describe('Production audit regressions', () => {
     expect(mock.uniform1fCalls.some(([name, v]) => name === 'u_flashAlpha' && Math.abs(v - 0.92) < 1e-4)).toBe(
       true
     );
+    const lastWipe = [...mock.uniform1fCalls].reverse().find(([name]) => name === 'u_wipeX');
+    const lastMult = [...mock.uniform1fCalls].reverse().find(([name]) => name === 'u_isMultiply');
+    expect(lastWipe?.[1]).toBe(1);
+    expect(lastMult?.[1]).toBe(0);
     compositor.dispose();
   });
 
@@ -229,5 +234,51 @@ describe('Production audit regressions', () => {
     expect(compositor.getTextureCount()).toBe(1);
 
     compositor.dispose();
+  });
+
+  it('ignores stale MidiController.connect() resolution after disconnect()', async () => {
+    let resolveAccess!: (val: unknown) => void;
+    const fakeInput = {
+      id: 'in-1',
+      name: 'Launchpad',
+      manufacturer: 'Novation',
+      onmidimessage: null as ((ev: unknown) => void) | null,
+    };
+    const fakeAccess = {
+      inputs: new Map([['in-1', fakeInput]]),
+      onstatechange: null as (() => void) | null,
+    };
+
+    const originalNav = Object.getOwnPropertyDescriptor(navigator, 'requestMIDIAccess');
+    Object.defineProperty(navigator, 'requestMIDIAccess', {
+      configurable: true,
+      value: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveAccess = resolve;
+          })
+      ),
+    });
+
+    try {
+      const midi = new MidiController();
+      const onDevices = vi.fn();
+      midi.setHandlers(() => {}, onDevices);
+
+      const pending = midi.connect();
+      midi.disconnect();
+      resolveAccess(fakeAccess);
+      const inputs = await pending;
+
+      expect(inputs).toEqual([]);
+      expect(fakeInput.onmidimessage).toBeNull();
+      expect(fakeAccess.onstatechange).toBeNull();
+    } finally {
+      if (originalNav) {
+        Object.defineProperty(navigator, 'requestMIDIAccess', originalNav);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).requestMIDIAccess;
+      }
+    }
   });
 });

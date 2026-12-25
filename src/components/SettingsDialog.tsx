@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
@@ -31,7 +31,7 @@ import type {
 } from '../types';
 import type { DownloadProgress } from '../lib/updater';
 import {
-  APP_VERSION,
+  APP_DISPLAY_VERSION,
   DEFAULT_PERMISSIONS,
   RESOLUTION_PRESETS,
   normalizePermissions,
@@ -139,21 +139,23 @@ export function SettingsDialog({
   const isTauri = isTauriRuntime();
 
   const [testEngine] = useState<AudioReactiveEngine>(() => new AudioReactiveEngine());
+  const mountedRef = useRef(true);
 
   const refreshAudioDevices = useCallback(async () => {
-    setRefreshingAudioDevices(true);
+    if (mountedRef.current) setRefreshingAudioDevices(true);
     try {
       const list = await listAudioInputDevices();
-      setAudioDevices(list);
+      if (mountedRef.current) setAudioDevices(list);
     } catch {
       // ignore enumeration error before permission
     } finally {
-      setRefreshingAudioDevices(false);
+      if (mountedRef.current) setRefreshingAudioDevices(false);
     }
   }, []);
 
   const stopMicTest = useCallback(() => {
     testEngine.stop();
+    if (!mountedRef.current) return;
     setTestingMic(false);
     setTestMicLevel(0);
     setTestMicLabel(null);
@@ -166,6 +168,9 @@ export function SettingsDialog({
       setTestMicNoSignal(false);
       try {
         const res = await testEngine.start({ deviceId, sensitivity });
+        if (!mountedRef.current || !res.deviceId) {
+          return;
+        }
         setTestingMic(true);
         setTestMicLabel(res.label);
         if (res.usedFallback && deviceId !== DEFAULT_AUDIO_INPUT_DEVICE_ID) {
@@ -175,6 +180,7 @@ export function SettingsDialog({
         }
         void refreshAudioDevices();
       } catch (err) {
+        if (!mountedRef.current) return;
         stopMicTest();
         setTestMicError(describeAudioInputError(err));
       }
@@ -183,11 +189,13 @@ export function SettingsDialog({
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     void refreshAudioDevices();
     const unsubDevices = subscribeAudioDeviceChange(() => {
       void refreshAudioDevices();
     });
     return () => {
+      mountedRef.current = false;
       unsubDevices();
       testEngine.stop();
     };
@@ -306,8 +314,10 @@ export function SettingsDialog({
       setError(conflict);
       return;
     }
-    const width = Math.max(320, Math.min(7680, Math.round(draftSettings.width)));
-    const height = Math.max(180, Math.min(4320, Math.round(draftSettings.height)));
+    const safeW = Number.isFinite(draftSettings.width) ? draftSettings.width : 1920;
+    const safeH = Number.isFinite(draftSettings.height) ? draftSettings.height : 1080;
+    const width = Math.max(320, Math.min(7680, Math.round(safeW)));
+    const height = Math.max(180, Math.min(4320, Math.round(safeH)));
     stopMicTest();
     onSaveSettings({ ...draftSettings, width, height });
     onSaveShortcuts(draftShortcuts);
@@ -318,7 +328,7 @@ export function SettingsDialog({
     <DialogFrame
       title="Settings"
       titleId="settings-dialog-title"
-      subtitle={`v${APP_VERSION}`}
+      subtitle={`v${APP_DISPLAY_VERSION}`}
       widthClass="w-[660px]"
       icon={<img src="/assets/logo.png" alt="VJexa" className="h-5 w-5 rounded object-contain" />}
       onClose={onClose}
@@ -1272,7 +1282,7 @@ export function SettingsDialog({
               Media Engine Transparency Note
             </div>
             <p className="text-[11px] leading-relaxed">
-              VJexa v{APP_VERSION} keeps the proven HTML5/WebView2 2D Canvas engine as the default
+              VJexa v{APP_DISPLAY_VERSION} keeps the proven HTML5/WebView2 2D Canvas engine as the default
               compositor and fallback, while offering selectable experimental Direct3D 11 native
               output on Windows for single-video playback with GPU color effects and blend modes.
               FFmpeg and ffprobe use LGPL v2.1+ static builds from BtbN/FFmpeg-Builds when bundled

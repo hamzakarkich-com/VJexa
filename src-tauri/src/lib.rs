@@ -8,7 +8,7 @@ use native_engine::decoder::{DecoderCommand, DecoderStatus};
 use native_engine::{EngineBackend, NativeEngineManager, NativeEngineStatus};
 use playback::{EngineSnapshot, PlaybackState};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -793,6 +793,66 @@ async fn scan_media_folder(folder_path: String) -> Result<Vec<NativeMediaEntry>,
 }
 
 #[tauri::command]
+async fn expand_media_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
+
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            if p.is_file() {
+                if classify_extension(p).is_some() {
+                    let key = if cfg!(windows) {
+                        trimmed.replace('/', "\\").to_lowercase()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    if seen.insert(key) {
+                        results.push(trimmed.to_string());
+                    }
+                }
+            } else if p.is_dir() {
+                for entry in WalkDir::new(p)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let ep = entry.path();
+                    if classify_extension(ep).is_some() {
+                        let s = ep.to_string_lossy().to_string();
+                        let key = if cfg!(windows) {
+                            s.replace('/', "\\").to_lowercase()
+                        } else {
+                            s.clone()
+                        };
+                        if seen.insert(key) {
+                            results.push(s);
+                        }
+                    }
+                    if results.len() >= MAX_SCAN_ENTRIES {
+                        break;
+                    }
+                }
+            }
+            if results.len() >= MAX_SCAN_ENTRIES {
+                break;
+            }
+        }
+
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("Expand dropped paths failed: {}", e))?
+}
+
+#[tauri::command]
 async fn probe_media(app: AppHandle, file_path: String) -> Result<NativeProbeResult, String> {
     let tools = discover_runtime_tools_for_app(&app);
     let ffprobe_program = tools
@@ -1362,6 +1422,7 @@ pub fn run() {
             open_output_window,
             close_output_window,
             scan_media_folder,
+            expand_media_paths,
             probe_media,
             generate_thumbnail,
             check_files_exist,

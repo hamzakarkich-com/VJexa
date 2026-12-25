@@ -599,6 +599,16 @@ export async function nativeScanMediaFolder(folderPath: string): Promise<NativeM
   return internals.invoke<NativeMediaEntry[]>('scan_media_folder', { folderPath });
 }
 
+export async function nativeExpandMediaPaths(paths: string[]): Promise<string[]> {
+  const internals = getTauriInternals();
+  if (!internals) return paths;
+  try {
+    return await internals.invoke<string[]>('expand_media_paths', { paths });
+  } catch {
+    return paths;
+  }
+}
+
 export async function nativeProbeMedia(filePath: string): Promise<NativeProbeResult | null> {
   const internals = getTauriInternals();
   if (!internals) return null;
@@ -691,7 +701,11 @@ export async function nativeLoadPreferences(): Promise<OutputSettings | null> {
   if (!internals) return null;
   try {
     const raw = await internals.invoke<string | null>('load_preferences');
-    return raw ? (JSON.parse(raw) as OutputSettings) : null;
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as OutputSettings)
+      : null;
   } catch {
     return null;
   }
@@ -863,6 +877,69 @@ export function subscribeSceneSync(
   }
 
   return () => {
+    cleanups.forEach((fn) => fn());
+  };
+}
+
+export interface NativeFileDropHandlers {
+  onEnter?: (paths: string[]) => void;
+  onLeave?: () => void;
+  onDrop: (paths: string[]) => void;
+}
+
+export function extractDragDropPaths(payload: unknown): string[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const raw = (payload as { paths?: unknown }).paths;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
+/**
+ * Subscribes to Tauri v2 native OS drag-and-drop events (`tauri://drag-*`)
+ * so Windows Explorer file/folder drops deliver real disk paths even when
+ * `dragDropEnabled` is enabled (the Tauri v2 default).
+ */
+export function subscribeNativeFileDrop(handlers: NativeFileDropHandlers): () => void {
+  const eventMod = getTauriEvent();
+  if (!eventMod) return () => {};
+
+  let active = true;
+  const cleanups: Array<() => void> = [];
+
+  const register = (eventName: string, cb: (payload: unknown) => void) => {
+    eventMod
+      .listen<unknown>(eventName, (ev) => {
+        if (!active) return;
+        cb(ev.payload);
+      })
+      .then((unlisten) => {
+        if (!active) {
+          unlisten();
+        } else {
+          cleanups.push(unlisten);
+        }
+      })
+      .catch(() => {
+        // Ignore when running outside Tauri or permission is unavailable.
+      });
+  };
+
+  register('tauri://drag-enter', (payload) => {
+    handlers.onEnter?.(extractDragDropPaths(payload));
+  });
+  register('tauri://drag-leave', () => {
+    handlers.onLeave?.();
+  });
+  register('tauri://drag-drop', (payload) => {
+    handlers.onLeave?.();
+    const paths = extractDragDropPaths(payload);
+    if (paths.length > 0) {
+      handlers.onDrop(paths);
+    }
+  });
+
+  return () => {
+    active = false;
     cleanups.forEach((fn) => fn());
   };
 }
