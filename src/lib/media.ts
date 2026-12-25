@@ -115,6 +115,9 @@ export const DEFAULT_VISUALIZER_CONFIG: VisualizerConfig = {
   smoothing: 0.72,
   thickness: 3,
   glow: true,
+  offsetX: 0,
+  offsetY: 0,
+  scale: 1,
 };
 
 export const DEFAULT_PERMISSIONS: MediaPermissions = {
@@ -306,6 +309,18 @@ export function normalizeVisualizerConfig(
       )
     ),
     glow: typeof input?.glow === 'boolean' ? input.glow : DEFAULT_VISUALIZER_CONFIG.glow,
+    offsetX:
+      typeof input?.offsetX === 'number' && Number.isFinite(input.offsetX)
+        ? clamp(Math.round(input.offsetX), -100, 100)
+        : 0,
+    offsetY:
+      typeof input?.offsetY === 'number' && Number.isFinite(input.offsetY)
+        ? clamp(Math.round(input.offsetY), -100, 100)
+        : 0,
+    scale:
+      typeof input?.scale === 'number' && Number.isFinite(input.scale)
+        ? clamp(Math.round(input.scale * 100) / 100, 0.2, 2.5)
+        : 1,
   };
 }
 

@@ -471,7 +471,7 @@ export function computeSceneVisualSignature(snapshot: SceneSyncMessage): string 
       serializeEffects(l.effects),
       l.mediaType === 'text' ? serializeText(l.textConfig) : '',
       l.mediaType === 'audio' && l.visualizerConfig
-        ? `${l.visualizerConfig.mode},${l.visualizerConfig.source},${l.visualizerConfig.primaryColor},${l.visualizerConfig.secondaryColor},${l.visualizerConfig.sensitivity},${l.visualizerConfig.thickness},${l.visualizerConfig.glow ? 1 : 0}`
+        ? `${l.visualizerConfig.mode},${l.visualizerConfig.source},${l.visualizerConfig.primaryColor},${l.visualizerConfig.secondaryColor},${l.visualizerConfig.sensitivity},${l.visualizerConfig.thickness},${l.visualizerConfig.glow ? 1 : 0},${l.visualizerConfig.offsetX ?? 0},${l.visualizerConfig.offsetY ?? 0},${l.visualizerConfig.scale ?? 1}`
         : '',
     ].join(':')
   );

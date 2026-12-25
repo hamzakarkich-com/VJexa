@@ -629,6 +629,7 @@ function VJexaStudio() {
     return () => {
       active = false;
       cancelAnimationFrame(raf);
+      audio.setOnTrackEnded(null);
       engine.setAudioPulse(0);
       engine.setMicVisualizerFrame(null);
     };

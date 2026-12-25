@@ -615,4 +615,37 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
     expect(res.availableUpdate).toBeNull();
     expect(res.message).toBe('You are running the latest version (v0.2.52).');
   });
+
+  it('sorts dated rolling releases ahead of releases with missing published_at', async () => {
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const s = String(url);
+      if (s.includes('vjexa-config.json')) {
+        return new Response(JSON.stringify(makeSampleConfig()), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'nightly-undated',
+            name: 'VJexa 0.2.2-build.10 (Auto Build #10)',
+            prerelease: true,
+            draft: false,
+            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly-undated',
+          },
+          {
+            tag_name: 'nightly',
+            name: 'VJexa 0.2.2-build.20 (Auto Build #20)',
+            prerelease: true,
+            draft: false,
+            published_at: '2026-12-25T10:00:00Z',
+            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly',
+          },
+        ]),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const res = await checkForUpdates();
+    expect(res.status).toBe('available');
+    expect(res.availableUpdate?.version).toBe('0.2.2-build.20');
+  });
 });

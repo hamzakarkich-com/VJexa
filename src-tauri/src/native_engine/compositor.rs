@@ -102,19 +102,25 @@ impl GpuTexturePool {
             .expected_byte_len(width, height)
             .ok_or_else(|| "Texture dimensions overflow byte limit".to_string())?;
 
-        if let Some(existing) = self.slots.get_mut(layer_id) {
+        let existing_bytes = if let Some(existing) = self.slots.get_mut(layer_id) {
             if existing.width == width && existing.height == height && existing.format == format {
                 existing.reuse_count = existing.reuse_count.saturating_add(1);
                 return Ok(true);
             }
-            self.total_bytes = self.total_bytes.saturating_sub(existing.byte_size);
-        }
+            existing.byte_size
+        } else {
+            0
+        };
 
-        if self.total_bytes.saturating_add(byte_size) > self.max_vram_bytes {
+        let projected_bytes = self
+            .total_bytes
+            .saturating_sub(existing_bytes)
+            .saturating_add(byte_size);
+        if projected_bytes > self.max_vram_bytes {
             return Err("GPU texture pool VRAM budget exceeded".to_string());
         }
 
-        self.total_bytes = self.total_bytes.saturating_add(byte_size);
+        self.total_bytes = projected_bytes;
         self.slots.insert(
             layer_id.to_string(),
             TextureSlot {
@@ -207,8 +213,9 @@ pub fn build_frame_plan(
         if !layer.enabled {
             continue;
         }
-        // Camera and text layers currently remain on WebView2 canvas compositor.
-        if layer.media_type == "camera" || layer.media_type == "text" {
+        // Camera, text, and audio visualizer layers remain on WebView2 canvas compositor.
+        if layer.media_type == "camera" || layer.media_type == "text" || layer.media_type == "audio"
+        {
             unsupported_reason = Some(format!(
                 "Layer '{}' ({}) requires WebView2 compositor fallback.",
                 layer.name, layer.media_type
@@ -292,6 +299,16 @@ mod tests {
         let keep: HashSet<String> = HashSet::new();
         assert_eq!(pool.retain_layers(&keep), 1);
         assert_eq!(pool.total_bytes(), 0);
+    }
+
+    #[test]
+    fn texture_pool_preserves_total_bytes_when_resize_exceeds_budget() {
+        let mut pool = GpuTexturePool::new(16 * 1024 * 1024);
+        assert!(!pool.acquire("l1", 1920, 1080, PixelFormat::Nv12).unwrap());
+        let initial_bytes = pool.total_bytes();
+        assert!(pool.acquire("l1", 7680, 4320, PixelFormat::Rgba8).is_err());
+        assert_eq!(pool.active_count(), 1);
+        assert_eq!(pool.total_bytes(), initial_bytes);
     }
 
     #[test]

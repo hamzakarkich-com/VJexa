@@ -241,9 +241,9 @@ export function SettingsDialog({
     setRefreshingCaps(true);
     try {
       const caps = await nativeCheckEngineCapabilities();
-      setCapabilities(caps);
+      if (mountedRef.current) setCapabilities(caps);
     } finally {
-      setRefreshingCaps(false);
+      if (mountedRef.current) setRefreshingCaps(false);
     }
   }, []);
 
@@ -293,9 +293,11 @@ export function SettingsDialog({
       await nativeInstallFfmpegRuntime();
       await refreshCapabilities();
     } catch (err) {
-      setFfmpegError(err instanceof Error ? err.message : 'Failed to install FFmpeg runtime.');
+      if (mountedRef.current) {
+        setFfmpegError(err instanceof Error ? err.message : 'Failed to install FFmpeg runtime.');
+      }
     } finally {
-      setInstallingFfmpeg(false);
+      if (mountedRef.current) setInstallingFfmpeg(false);
     }
   };
 

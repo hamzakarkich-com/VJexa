@@ -793,6 +793,90 @@ export function VisualizerLayerDialog({
             <span>Enable neon glow effect</span>
           </label>
         </div>
+
+        <div className="space-y-3 rounded-lg border border-vj-border bg-vj-canvas p-3.5">
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-vj-text-secondary">Position &amp; size</span>
+            <button
+              type="button"
+              onClick={() => setCfg((prev) => ({ ...prev, offsetX: 0, offsetY: 0, scale: 1 }))}
+              className="text-[11px] font-medium text-vj-primary hover:underline cursor-pointer"
+            >
+              Reset
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label htmlFor="viz-offset-x" className="text-vj-text-secondary">
+                  Position X
+                </label>
+                <span className="font-mono text-[11px] tabular-nums text-vj-text">
+                  {(cfg.offsetX ?? 0) > 0 ? `+${cfg.offsetX}` : (cfg.offsetX ?? 0)}%
+                </span>
+              </div>
+              <input
+                id="viz-offset-x"
+                type="range"
+                min={-100}
+                max={100}
+                step={1}
+                value={cfg.offsetX ?? 0}
+                onChange={(e) =>
+                  setCfg((prev) => ({ ...prev, offsetX: Number(e.target.value) }))
+                }
+                className="vj-slider"
+              />
+            </div>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label htmlFor="viz-offset-y" className="text-vj-text-secondary">
+                  Position Y
+                </label>
+                <span className="font-mono text-[11px] tabular-nums text-vj-text">
+                  {(cfg.offsetY ?? 0) > 0 ? `+${cfg.offsetY}` : (cfg.offsetY ?? 0)}%
+                </span>
+              </div>
+              <input
+                id="viz-offset-y"
+                type="range"
+                min={-100}
+                max={100}
+                step={1}
+                value={cfg.offsetY ?? 0}
+                onChange={(e) =>
+                  setCfg((prev) => ({ ...prev, offsetY: Number(e.target.value) }))
+                }
+                className="vj-slider"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-1 flex items-center justify-between">
+              <label htmlFor="viz-scale" className="text-vj-text-secondary">
+                Size / Scale
+              </label>
+              <span className="font-mono text-[11px] tabular-nums text-vj-text">
+                {Math.round((cfg.scale ?? 1) * 100)}%
+              </span>
+            </div>
+            <input
+              id="viz-scale"
+              type="range"
+              min={0.2}
+              max={2.5}
+              step={0.05}
+              value={cfg.scale ?? 1}
+              onChange={(e) =>
+                setCfg((prev) => ({ ...prev, scale: Number(e.target.value) }))
+              }
+              className="vj-slider"
+            />
+          </div>
+        </div>
       </div>
     </DialogFrame>
   );

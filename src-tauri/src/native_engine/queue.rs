@@ -376,10 +376,14 @@ impl DecodedFrameQueue {
                 Err(_) => return false,
             };
             if guard.closed {
+                drop(guard);
+                self.recycle_frame(frame);
                 return false;
             }
             if frame_bytes > self.max_bytes {
                 guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+                drop(guard);
+                self.recycle_frame(frame);
                 return false;
             }
             while guard.items.len() >= self.max_frames

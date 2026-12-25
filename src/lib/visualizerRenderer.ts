@@ -64,7 +64,7 @@ export function computeVisualizerFrameSignature(
   cfg: VisualizerConfig,
   rawData?: VisualizerRenderData | null
 ): string {
-  const base = `${cfg.mode}|${cfg.primaryColor}|${cfg.secondaryColor}|${cfg.sensitivity}|${cfg.smoothing}|${cfg.thickness}|${cfg.glow ? 1 : 0}`;
+  const base = `${cfg.mode}|${cfg.primaryColor}|${cfg.secondaryColor}|${cfg.sensitivity}|${cfg.smoothing}|${cfg.thickness}|${cfg.glow ? 1 : 0}|${cfg.offsetX ?? 0}|${cfg.offsetY ?? 0}|${cfg.scale ?? 1}`;
   if (!rawData) return `${base}|idle`;
 
   let hash = 0x811c9dc5;
@@ -117,6 +117,22 @@ export function drawAudioVisualizer(
   const lineWidth = Math.max(1, cfg.thickness * Math.max(0.75, scaleUnit));
 
   ctx.save();
+  const offsetX = cfg.offsetX ?? 0;
+  const offsetY = cfg.offsetY ?? 0;
+  const scale = cfg.scale ?? 1;
+  if (offsetX !== 0 || offsetY !== 0 || scale !== 1) {
+    const pivotX = width * 0.5;
+    const pivotY = cfg.mode === 'bars' ? height * 0.88 : height * 0.5;
+    const tx = (offsetX / 100) * width;
+    const ty = (offsetY / 100) * height;
+    if (typeof ctx.translate === 'function') {
+      ctx.translate(pivotX + tx, pivotY + ty);
+      if (typeof ctx.scale === 'function' && scale !== 1) {
+        ctx.scale(scale, scale);
+      }
+      ctx.translate(-pivotX, -pivotY);
+    }
+  }
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 

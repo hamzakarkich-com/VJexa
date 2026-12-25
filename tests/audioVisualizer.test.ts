@@ -24,7 +24,10 @@ import {
   getAudioInputKindTag,
   listAudioInputDevices,
 } from '../src/lib/audioReactive';
-import { drawAudioVisualizer } from '../src/lib/visualizerRenderer';
+import {
+  computeVisualizerFrameSignature,
+  drawAudioVisualizer,
+} from '../src/lib/visualizerRenderer';
 import {
   evaluateStoredPermission,
   resolvePermissionAction,
@@ -254,9 +257,19 @@ describe('audio media classification & project persistence', () => {
     expect(parsed.media[0].mediaType).toBe('audio');
     expect(parsed.media[0].hasAudio).toBe(true);
     expect(parsed.decks[0].clips[0].volume).toBe(85);
-    expect(parsed.decks[0].clips[0].visualizerConfig).toEqual(viz);
+    expect(parsed.decks[0].clips[0].visualizerConfig).toEqual({
+      ...viz,
+      offsetX: 0,
+      offsetY: 0,
+      scale: 1,
+    });
     expect(parsed.layers?.[0].mediaType).toBe('audio');
-    expect(parsed.layers?.[0].visualizerConfig).toEqual(viz);
+    expect(parsed.layers?.[0].visualizerConfig).toEqual({
+      ...viz,
+      offsetX: 0,
+      offsetY: 0,
+      scale: 1,
+    });
     expect(parsed.settings.permissions).toEqual({ mic: 'allow', camera: 'deny' });
   });
 });
@@ -716,5 +729,206 @@ describe('audio input device selection, fallback, and preferences', () => {
       audioInputSensitivity: 0.01,
     });
     expect(lowClamped.audioInputSensitivity).toBe(0.2);
+  });
+});
+
+describe('visualizer position (X/Y) and scale controls', () => {
+  it('defaults, rounds, and clamps offsetX, offsetY, and scale safely', () => {
+    const defaults = normalizeVisualizerConfig({});
+    expect(defaults.offsetX).toBe(0);
+    expect(defaults.offsetY).toBe(0);
+    expect(defaults.scale).toBe(1);
+
+    const custom = normalizeVisualizerConfig({
+      offsetX: 25.4,
+      offsetY: -18.6,
+      scale: 0.654,
+    });
+    expect(custom.offsetX).toBe(25);
+    expect(custom.offsetY).toBe(-19);
+    expect(custom.scale).toBe(0.65);
+
+    const clamped = normalizeVisualizerConfig({
+      offsetX: 250,
+      offsetY: -180,
+      scale: 9.5,
+    });
+    expect(clamped.offsetX).toBe(100);
+    expect(clamped.offsetY).toBe(-100);
+    expect(clamped.scale).toBe(2.5);
+
+    const invalid = normalizeVisualizerConfig({
+      offsetX: Number.NaN,
+      offsetY: Number.POSITIVE_INFINITY,
+      scale: 0.01,
+    });
+    expect(invalid.offsetX).toBe(0);
+    expect(invalid.offsetY).toBe(0);
+    expect(invalid.scale).toBe(0.2);
+  });
+
+  it('applies translate and scale transforms only when non-default using mode-specific pivot', () => {
+    const makeTransformCtx = () => {
+      const { ctx, raw } = makeMockCanvasCtx();
+      const translate = vi.fn();
+      const scale = vi.fn();
+      Object.assign(raw, { translate, scale });
+      return { ctx, translate, scale };
+    };
+
+    const neutral = makeTransformCtx();
+    drawAudioVisualizer(neutral.ctx, 1920, 1080, {
+      ...DEFAULT_VISUALIZER_CONFIG,
+      mode: 'bars',
+      offsetX: 0,
+      offsetY: 0,
+      scale: 1,
+    });
+    expect(neutral.translate).not.toHaveBeenCalled();
+    expect(neutral.scale).not.toHaveBeenCalled();
+
+    const bars = makeTransformCtx();
+    drawAudioVisualizer(bars.ctx, 1920, 1080, {
+      ...DEFAULT_VISUALIZER_CONFIG,
+      mode: 'bars',
+      offsetX: 10,
+      offsetY: -20,
+      scale: 0.5,
+    });
+    const barsPivotY = 1080 * 0.88;
+    expect(bars.translate).toHaveBeenNthCalledWith(1, 960 + 192, barsPivotY - 216);
+    expect(bars.scale).toHaveBeenCalledWith(0.5, 0.5);
+    expect(bars.translate).toHaveBeenNthCalledWith(2, -960, -barsPivotY);
+
+    const circle = makeTransformCtx();
+    drawAudioVisualizer(circle.ctx, 1920, 1080, {
+      ...DEFAULT_VISUALIZER_CONFIG,
+      mode: 'circle',
+      offsetX: -25,
+      offsetY: 15,
+      scale: 1.5,
+    });
+    expect(circle.translate).toHaveBeenNthCalledWith(1, 960 - 480, 540 + 162);
+    expect(circle.scale).toHaveBeenCalledWith(1.5, 1.5);
+    expect(circle.translate).toHaveBeenNthCalledWith(2, -960, -540);
+  });
+
+  it('invalidates frame and scene signatures when offsetX, offsetY, or scale change', () => {
+    const baseCfg = normalizeVisualizerConfig({ ...DEFAULT_VISUALIZER_CONFIG });
+    const baseSig = computeVisualizerFrameSignature(baseCfg, null);
+    expect(computeVisualizerFrameSignature({ ...baseCfg, offsetX: 12 }, null)).not.toBe(baseSig);
+    expect(computeVisualizerFrameSignature({ ...baseCfg, offsetY: -15 }, null)).not.toBe(baseSig);
+    expect(computeVisualizerFrameSignature({ ...baseCfg, scale: 0.7 }, null)).not.toBe(baseSig);
+
+    const baseSnap: SceneSyncMessage = {
+      type: 'STATE_SNAPSHOT',
+      blackout: false,
+      flashActive: false,
+      audioPulse: 0,
+      transitionType: 'crossfade',
+      masterOpacity: 100,
+      outputWidth: 1920,
+      outputHeight: 1080,
+      fitMode: 'contain',
+      layers: [
+        {
+          id: 'viz-1',
+          name: 'Live Mic',
+          mediaType: 'audio',
+          sourceUrl: '',
+          zIndex: 1,
+          enabled: true,
+          playing: false,
+          ended: false,
+          opacity: 100,
+          blendMode: 'normal',
+          fadeFactor: 1,
+          fadingOut: false,
+          loop: false,
+          speed: 1,
+          effects: {
+            brightness: 100,
+            contrast: 100,
+            saturation: 100,
+            hueRotate: 0,
+            blur: 0,
+            invert: false,
+            mirror: false,
+          },
+          visualizerConfig: baseCfg,
+          positionMs: 0,
+          seekSeq: 0,
+        },
+      ],
+    };
+    const sceneSig = computeSceneVisualSignature(baseSnap);
+    const movedSnap: SceneSyncMessage = {
+      ...baseSnap,
+      layers: [
+        {
+          ...baseSnap.layers![0],
+          visualizerConfig: { ...baseCfg, offsetX: 20, offsetY: -30, scale: 0.6 },
+        },
+      ],
+    };
+    expect(computeSceneVisualSignature(movedSnap)).not.toBe(sceneSig);
+  });
+
+  it('persists offsetX, offsetY, and scale through serializeProject / parseProjectJson', () => {
+    const project = serializeProject(
+      'Visualizer Transform Test',
+      [],
+      [
+        {
+          id: 'd1',
+          name: 'Deck 1',
+          clips: [
+            {
+              id: 'c1',
+              mediaId: 'm1',
+              path: 'C:\\Music\\track.mp3',
+              name: 'track',
+              mediaType: 'audio',
+              duration: '03:00',
+              durationSec: 180,
+              opacity: 100,
+              volume: 100,
+              loop: false,
+              speed: 1,
+              blendMode: 'normal',
+              effects: {
+                brightness: 100,
+                contrast: 100,
+                saturation: 100,
+                hueRotate: 0,
+                blur: 0,
+                invert: false,
+                mirror: false,
+              },
+              visualizerConfig: {
+                ...DEFAULT_VISUALIZER_CONFIG,
+                mode: 'bars',
+                source: 'clip',
+                offsetX: -12,
+                offsetY: -24,
+                scale: 0.75,
+              },
+            },
+          ],
+        },
+      ],
+      [],
+      true,
+      100,
+      100,
+      false,
+      400,
+      { ...DEFAULT_OUTPUT_SETTINGS, permissions: { ...DEFAULT_PERMISSIONS } }
+    );
+    const parsed = parseProjectJson(JSON.stringify(project));
+    const saved = parsed.decks[0]?.clips[0]?.visualizerConfig;
+    expect(saved?.offsetX).toBe(-12);
+    expect(saved?.offsetY).toBe(-24);
+    expect(saved?.scale).toBe(0.75);
   });
 });

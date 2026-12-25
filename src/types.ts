@@ -23,6 +23,12 @@ export interface VisualizerConfig {
   /** 1..8 (default 3) */
   thickness: number;
   glow: boolean;
+  /** Horizontal offset as percentage of canvas width (-100..100, default 0) */
+  offsetX?: number;
+  /** Vertical offset as percentage of canvas height (-100..100, default 0) */
+  offsetY?: number;
+  /** Uniform scale multiplier (0.2..2.5, default 1.0) */
+  scale?: number;
 }
 
 export interface VisualizerSyncFrame {

@@ -298,7 +298,7 @@ function pickBestReleaseUpdate(
       const cleanTag = (rel.tag_name || '').replace(/^v/, '');
       return !parseSemver(cleanTag) && (rel.tag_name === 'nightly' || Boolean(rel.prerelease));
     })
-    .sort((a, b) => Date.parse(b.published_at || '') - Date.parse(a.published_at || ''));
+    .sort((a, b) => (Date.parse(b.published_at || '') || 0) - (Date.parse(a.published_at || '') || 0));
 
   if (rolling.length > 0) {
     const latest = rolling[0];
