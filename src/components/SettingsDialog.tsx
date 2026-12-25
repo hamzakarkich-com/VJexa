@@ -169,7 +169,11 @@ export function SettingsDialog({
       setTestMicNoSignal(false);
       try {
         const res = await testEngine.start({ deviceId, sensitivity });
-        if (!mountedRef.current || !res.deviceId) {
+        if (!mountedRef.current) {
+          testEngine.stop();
+          return;
+        }
+        if (!res.deviceId) {
           return;
         }
         setTestingMic(true);

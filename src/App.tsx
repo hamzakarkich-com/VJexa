@@ -530,8 +530,12 @@ function VJexaStudio() {
   useEffect(() => {
     return () => {
       if (pendingPermissionRef.current) {
-        pendingPermissionRef.current.resolve(false);
+        const pending = pendingPermissionRef.current;
         pendingPermissionRef.current = null;
+        if (pending.nativeRequestId !== undefined) {
+          void nativeResolveMediaPermissionRequest(pending.nativeRequestId, false, false);
+        }
+        pending.resolve(false);
       }
     };
   }, []);
@@ -1214,7 +1218,11 @@ function VJexaStudio() {
       if (result.remoteConfig) {
         setRemoteConfig(result.remoteConfig);
       }
-      setUpdatePrefs((prev) => ({ ...prev, lastCheckedAt: result.checkedAt }));
+      setUpdatePrefs((prev) => {
+        const next = { ...prev, lastCheckedAt: result.checkedAt };
+        saveUpdatePreferences(next);
+        return next;
+      });
       if (manual) {
         showStatus(result.message, 4500);
       }
@@ -1496,6 +1504,7 @@ function VJexaStudio() {
   const importNativePaths = useCallback(
     async (paths: string[], targetDeckId?: string, createNewDeckName?: string) => {
       if (paths.length === 0) return;
+      const importToken = loadTokenRef.current;
       let deckId = targetDeckId ?? activeDeckId;
       if (createNewDeckName) {
         const created = createDeck(createNewDeckName);
@@ -1512,6 +1521,8 @@ function VJexaStudio() {
           skipped += 1;
           continue;
         }
+        const prevUrl = mediaUrlMapRef.current.get(filePath);
+        if (prevUrl && prevUrl.startsWith('blob:')) URL.revokeObjectURL(prevUrl);
         const url = resolveLocalMediaUrl(filePath);
         mediaUrlMapRef.current.set(filePath, url);
         addedAssets.push({
@@ -1588,15 +1599,17 @@ function VJexaStudio() {
             durationSec = durationSec || fallback.durationSec;
           }
 
-          updateAssetMetadata(asset.path, {
-            thumbnail: thumb,
-            duration,
-            durationSec,
-            width,
-            height,
-            codec,
-            hasAudio,
-          });
+          if (loadTokenRef.current === importToken) {
+            updateAssetMetadata(asset.path, {
+              thumbnail: thumb,
+              duration,
+              durationSec,
+              width,
+              height,
+              codec,
+              hasAudio,
+            });
+          }
         } catch {
           // Keep initial asset entry if native probe/thumbnail fails for this file
         } finally {
@@ -1620,6 +1633,7 @@ function VJexaStudio() {
   const importFiles = useCallback(
     (files: File[], targetDeckId?: string, createNewDeckName?: string) => {
       if (files.length === 0) return;
+      const importToken = loadTokenRef.current;
 
       let deckId = targetDeckId ?? activeDeckId;
       if (createNewDeckName) {
@@ -1697,7 +1711,9 @@ function VJexaStudio() {
           }
           probeAndThumbnail(asset.url, asset.mediaType)
             .then((info) => {
-              updateAssetMetadata(asset.path, info);
+              if (loadTokenRef.current === importToken) {
+                updateAssetMetadata(asset.path, info);
+              }
               return info.error;
             })
             .catch((err) => (err instanceof Error ? err.message : 'Failed to read media'))
@@ -2911,7 +2927,7 @@ function VJexaStudio() {
           ...d,
           clips: d.clips.map((c) => ({ ...c, path: pathRewrite.get(c.path) ?? c.path })),
         })),
-        layers,
+        layers.map((l) => ({ ...l, path: pathRewrite.get(l.path) ?? l.path })),
         parallel,
         masterOpacity,
         masterVolume,

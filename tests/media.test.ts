@@ -238,4 +238,66 @@ describe('media helpers', () => {
     expect(isCrossOriginHttpUrl('data:image/png;base64,AA==')).toBe(false);
     expect(isCrossOriginHttpUrl('https://cdn.example.com/clip.mp4')).toBe(true);
   });
+
+  it('preserves text and camera media types and strips unknown layer fields when parsing projects', () => {
+    const raw = JSON.stringify({
+      name: 'Mixed Show',
+      media: [
+        { id: 'm-text', path: 'text://lower-third', name: 'Lower Third', mediaType: 'text' },
+        { id: 'm-cam', path: 'camera://usb-0', name: 'Stage Cam', mediaType: 'camera' },
+      ],
+      decks: [
+        {
+          id: 'd1',
+          name: 'Live',
+          clips: [
+            { id: 'c-text', path: 'text://lower-third', name: 'Lower Third', mediaType: 'text' },
+            { id: 'c-cam', path: 'camera://usb-0', name: 'Stage Cam', mediaType: 'camera' },
+          ],
+        },
+      ],
+      layers: [
+        {
+          id: 'l-text',
+          path: 'text://lower-third',
+          mediaType: 'text',
+          unexpectedExtra: 'should-be-dropped',
+        },
+      ],
+    });
+    const parsed = parseProjectJson(raw);
+    expect(parsed.media.map((m) => m.mediaType)).toEqual(['text', 'camera']);
+    expect(parsed.decks[0].clips.map((c) => c.mediaType)).toEqual(['text', 'camera']);
+    expect(parsed.layers[0].mediaType).toBe('text');
+    expect('unexpectedExtra' in parsed.layers[0]).toBe(false);
+  });
+
+  it('detects dirty snapshots when clip speed, trim points, effects, or color tags change', () => {
+    const baseClip = assetToClip(makeAsset());
+    const baseSnap = snapshotProjectState([], [createDeck('Deck 1', [baseClip])], DEFAULT_OUTPUT_SETTINGS);
+    const speedSnap = snapshotProjectState(
+      [],
+      [createDeck('Deck 1', [{ ...baseClip, speed: 1.5 }])],
+      DEFAULT_OUTPUT_SETTINGS
+    );
+    const trimSnap = snapshotProjectState(
+      [],
+      [createDeck('Deck 1', [{ ...baseClip, inPointSec: 1.5, outPointSec: 6.0 }])],
+      DEFAULT_OUTPUT_SETTINGS
+    );
+    const fxSnap = snapshotProjectState(
+      [],
+      [createDeck('Deck 1', [{ ...baseClip, effects: { ...baseClip.effects!, brightness: 130 } }])],
+      DEFAULT_OUTPUT_SETTINGS
+    );
+    const tagSnap = snapshotProjectState(
+      [],
+      [createDeck('Deck 1', [{ ...baseClip, colorTag: 'cyan' }])],
+      DEFAULT_OUTPUT_SETTINGS
+    );
+    expect(speedSnap).not.toBe(baseSnap);
+    expect(trimSnap).not.toBe(baseSnap);
+    expect(fxSnap).not.toBe(baseSnap);
+    expect(tagSnap).not.toBe(baseSnap);
+  });
 });

@@ -318,21 +318,29 @@ export class PlaybackEngine {
             : Number.isFinite(el.duration) && el.duration > 0
             ? el.duration
             : 0;
-        const hasCustomTrim = inSec > 0 || typeof layer.outPointSec === 'number';
-        if (hasCustomTrim && rawOut > inSec + 0.1 && el.currentTime >= rawOut - 0.04) {
+        const hasValidOut = this.hasValidOutPoint(layer);
+        const hasCustomTrim = inSec > 0 || hasValidOut;
+        const reachedOutPoint =
+          hasCustomTrim && rawOut > inSec + 0.1 && el.currentTime >= rawOut - 0.04;
+        if (reachedOutPoint) {
           if (layer.loop) {
             try {
               el.currentTime = inSec;
             } catch {
               // ignore seek race
             }
-          } else if (!el.paused && typeof layer.outPointSec === 'number') {
-            el.pause();
-            layer.playing = false;
-            layer.ended = true;
-            layer.positionMs = Math.floor(rawOut * 1000);
-            changed = true;
-            stateChanged = true;
+          } else if (hasValidOut) {
+            if (!el.paused) {
+              el.pause();
+            }
+            const outMs = Math.floor(rawOut * 1000);
+            if (layer.playing || !layer.ended || Math.abs(layer.positionMs - outMs) > 120) {
+              layer.playing = false;
+              layer.ended = true;
+              layer.positionMs = outMs;
+              changed = true;
+              stateChanged = true;
+            }
             continue;
           }
         }
@@ -342,7 +350,7 @@ export class PlaybackEngine {
             ? Math.floor(el.duration * 1000)
             : layer.durationMs;
         const playing = !el.paused && !el.ended;
-        const ended = !layer.loop && el.ended;
+        const ended = !layer.loop && (el.ended || (hasValidOut && reachedOutPoint));
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const durForStall = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
         const nearEnd = durForStall > 0 && el.currentTime >= durForStall - 0.15;
@@ -716,13 +724,17 @@ export class PlaybackEngine {
   }
 
   public setBlackout(on: boolean): void {
-    if (on && !this.blackout) {
+    const wasBlackout = this.blackout;
+    this.blackout = on;
+    if (on && !wasBlackout) {
       this.heldPlayingLayerIds = this.pauseAll(false);
-    } else if (!on && this.blackout) {
+    } else if (!on && wasBlackout) {
       this.resumeByIds(this.heldPlayingLayerIds);
       this.heldPlayingLayerIds = [];
     }
-    this.blackout = on;
+    for (const layer of this.layers) {
+      this.applyMediaProps(layer);
+    }
     this.emit();
   }
 
@@ -735,13 +747,25 @@ export class PlaybackEngine {
     return clamp(layerVol * masterVol * fade, 0, 1);
   }
 
+  private hasValidOutPoint(layer: Pick<LayerState, 'inPointSec' | 'outPointSec'>): boolean {
+    const inSec =
+      typeof layer.inPointSec === 'number' && Number.isFinite(layer.inPointSec) && layer.inPointSec >= 0
+        ? layer.inPointSec
+        : 0;
+    return (
+      typeof layer.outPointSec === 'number' &&
+      Number.isFinite(layer.outPointSec) &&
+      layer.outPointSec > inSec + 0.1
+    );
+  }
+
   private applyMediaProps(layer: LayerState): void {
     const el = this.elements.get(layer.id);
     if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
       if (layer.mediaType === 'video' || layer.mediaType === 'audio') {
         el.volume = this.computeEffectiveVolume(layer);
         el.muted = layer.mute || !layer.enabled || this.masterMute || this.blackout || this.masterVolume <= 0;
-        el.loop = layer.loop && typeof layer.outPointSec !== 'number';
+        el.loop = layer.loop && !this.hasValidOutPoint(layer);
         el.playbackRate = normalizeSpeed(layer.speed);
       } else {
         el.muted = true;
@@ -874,7 +898,7 @@ export class PlaybackEngine {
         if (isCrossOriginHttpUrl(sourceUrl)) {
           video.crossOrigin = 'anonymous';
         }
-        video.loop = clip.loop && typeof clip.outPointSec !== 'number';
+        video.loop = clip.loop && !this.hasValidOutPoint(layer);
         video.playbackRate = normalizeSpeed(clip.speed);
         video.src = sourceUrl;
 
@@ -1050,7 +1074,7 @@ export class PlaybackEngine {
         if (isCrossOriginHttpUrl(sourceUrl)) {
           audio.crossOrigin = 'anonymous';
         }
-        audio.loop = clip.loop && typeof clip.outPointSec !== 'number';
+        audio.loop = clip.loop && !this.hasValidOutPoint(layer);
         audio.playbackRate = normalizeSpeed(clip.speed);
         audio.src = sourceUrl;
 
@@ -1667,6 +1691,11 @@ export class PlaybackEngine {
     const fit = options?.fitMode ?? this.fitMode;
 
     if (this.blackout || this.layers.length === 0) {
+      if (this.layers.length === 0) {
+        this.overlayCache.clear();
+        this.lastVizSampleSig.clear();
+        this.vizRevision.clear();
+      }
       const ok = compositor.render([], cw, ch, fit, this.flashActive);
       if (ok) {
         this.recordRenderMetrics(
@@ -1847,6 +1876,11 @@ export class PlaybackEngine {
     ctx.fillRect(0, 0, cw, ch);
 
     if (this.blackout || this.layers.length === 0) {
+      if (this.layers.length === 0) {
+        this.overlayCache.clear();
+        this.lastVizSampleSig.clear();
+        this.vizRevision.clear();
+      }
       this.recordRenderMetrics(
         'canvas2d',
         0,
@@ -1887,7 +1921,11 @@ export class PlaybackEngine {
 
       if (layer.mediaType === 'text') {
         const clampedAlpha = clamp(alpha, 0, 1);
-        const compositeOp = blendModeToCompositeOp(layer.blendMode);
+        const needsWipeClip = this.transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut;
+        const compositeOp =
+          this.transitionType === 'additive' && rawFade < 0.999
+            ? 'lighter'
+            : blendModeToCompositeOp(layer.blendMode);
         const cachedText = this.overlayCache.getOrRender(
           layer.id,
           this.buildTextCacheKey(layer.textConfig),
@@ -1898,9 +1936,14 @@ export class PlaybackEngine {
         if (cachedText) {
           activeOverlayIds.add(layer.id);
         }
-        const needsState = compositeOp !== 'source-over' || clampedAlpha < 0.999;
+        const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999;
         if (needsState) {
           ctx.save();
+          if (needsWipeClip) {
+            ctx.beginPath();
+            ctx.rect(0, 0, cw * rawFade, ch);
+            ctx.clip();
+          }
           if (compositeOp !== 'source-over') ctx.globalCompositeOperation = compositeOp;
           if (clampedAlpha < 0.999) ctx.globalAlpha = clampedAlpha;
           if (cachedText) ctx.drawImage(cachedText.canvas, 0, 0, cw, ch);
@@ -1918,8 +1961,11 @@ export class PlaybackEngine {
         const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
         const vizData = this.sampleAudioViz(layer);
         const clampedAlpha = clamp(alpha, 0, 1);
-        const compositeOp = blendModeToCompositeOp(layer.blendMode);
         const needsWipeClip = this.transitionType === 'wipe' && rawFade < 0.999 && !layer.fadingOut;
+        const compositeOp =
+          this.transitionType === 'additive' && rawFade < 0.999
+            ? 'lighter'
+            : blendModeToCompositeOp(layer.blendMode);
         const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999;
         if (needsState) ctx.save();
         if (needsWipeClip) {

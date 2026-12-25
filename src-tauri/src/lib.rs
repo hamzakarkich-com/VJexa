@@ -864,6 +864,9 @@ async fn probe_media(app: AppHandle, file_path: String) -> Result<NativeProbeRes
         if !path.is_file() {
             return Err("Media file does not exist.".into());
         }
+        if classify_extension(path).is_none() {
+            return Err("Unsupported media file type.".into());
+        }
         let safe_arg = normalize_cli_media_arg(&file_path);
 
         let output = hidden_command(&ffprobe_program)

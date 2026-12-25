@@ -47,7 +47,9 @@ if (!policy || typeof policy !== 'object') {
   if (policy.updateManifestUrl !== undefined && policy.updateManifestUrl !== null) {
     try {
       const u = new URL(policy.updateManifestUrl);
-      if (u.protocol !== 'https:' || !ALLOWED_HOSTS.has(u.hostname.toLowerCase())) {
+      if (u.username || u.password) {
+        errors.push(`updateManifestUrl must not include embedded credentials: ${policy.updateManifestUrl}`);
+      } else if (u.protocol !== 'https:' || !ALLOWED_HOSTS.has(u.hostname.toLowerCase())) {
         errors.push(`updateManifestUrl must use HTTPS and an allowed GitHub host: ${policy.updateManifestUrl}`);
       }
     } catch {
@@ -57,7 +59,11 @@ if (!policy || typeof policy !== 'object') {
   if (policy.releaseNotesOverrides && typeof policy.releaseNotesOverrides === 'object') {
     for (const [ver, entry] of Object.entries(policy.releaseNotesOverrides)) {
       if (!SEMVER_RE.test(ver)) errors.push(`releaseNotesOverrides key is not valid semver: ${ver}`);
-      if (!entry || typeof entry.notes !== 'string') {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        errors.push(`releaseNotesOverrides[${ver}] must be an object`);
+        continue;
+      }
+      if (typeof entry.notes !== 'string') {
         errors.push(`releaseNotesOverrides[${ver}].notes must be a string`);
       }
       if (entry.severity !== undefined && !ALLOWED_RELEASE_SEVERITIES.has(entry.severity)) {
@@ -86,7 +92,11 @@ if (!Array.isArray(data.announcements)) {
     if (a.linkUrl !== undefined && a.linkUrl !== null && a.linkUrl !== '') {
       try {
         const u = new URL(a.linkUrl);
-        if (u.protocol !== 'https:') errors.push(`announcement[${a.id}].linkUrl must use HTTPS`);
+        if (u.username || u.password) {
+          errors.push(`announcement[${a.id}].linkUrl must not include embedded credentials`);
+        } else if (u.protocol !== 'https:') {
+          errors.push(`announcement[${a.id}].linkUrl must use HTTPS`);
+        }
       } catch {
         errors.push(`announcement[${a.id}].linkUrl is invalid`);
       }

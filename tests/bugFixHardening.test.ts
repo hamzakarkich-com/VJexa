@@ -359,6 +359,31 @@ describe('deep audit regression checks', () => {
 
     const d3d11 = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/d3d11_backend.rs'), 'utf8');
     expect(d3d11).toContain('CreateRenderTargetView returned None');
+    expect(d3d11).toContain('let half_w = ((width + 1) / 2).max(1);');
+    expect(d3d11).toContain('let half_h = ((height + 1) / 2).max(1);');
+  });
+
+  it('guards probe_media extensions, remote-config URL credentials, mic test unmount cleanup, and browser popup close fallback', () => {
+    const libRs = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
+    const probeSection = libRs.slice(
+      libRs.indexOf('async fn probe_media'),
+      libRs.indexOf('fn run_ffmpeg_thumbnail')
+    );
+    expect(probeSection).toContain('classify_extension(path).is_none()');
+
+    const verifyScript = readFileSync(resolve(process.cwd(), 'scripts/verify-remote-config.mjs'), 'utf8');
+    expect(verifyScript).toContain('u.username || u.password');
+    expect(verifyScript).toContain('typeof entry !== \'object\'');
+
+    const settings = readFileSync(resolve(process.cwd(), 'src/components/SettingsDialog.tsx'), 'utf8');
+    const micStartSection = settings.slice(
+      settings.indexOf('const startMicTest ='),
+      settings.indexOf('useEffect(() => {\n    mountedRef.current = true;')
+    );
+    expect(micStartSection).toContain('if (!mountedRef.current) {\n          testEngine.stop();');
+
+    const remoteOut = readFileSync(resolve(process.cwd(), 'src/components/RemoteOutputWindow.tsx'), 'utf8');
+    expect(remoteOut).toContain('if (!closed) window.close();');
   });
 });
 

@@ -98,9 +98,13 @@ export function RemoteOutputWindow() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         broadcastSceneSync({ type: 'OUTPUT_CLOSED' });
-        void nativeCloseOutputWindow().catch(() => {
-          window.close();
-        });
+        void nativeCloseOutputWindow()
+          .then((closed) => {
+            if (!closed) window.close();
+          })
+          .catch(() => {
+            window.close();
+          });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -579,6 +583,9 @@ export function RemoteOutputWindow() {
 
       // Zero-copy direct <video>/<img> fast-path active: skip compositor completely
       if (directMediaIdRef.current) {
+        overlayCacheRef.current?.clear();
+        lastVizSigRef.current.clear();
+        vizRevisionRef.current.clear();
         return;
       }
 
@@ -763,7 +770,11 @@ export function RemoteOutputWindow() {
 
               if (l.mediaType === 'text') {
                 const clampedAlpha = clamp(alpha, 0, 1);
-                const compositeOp = blendModeToCompositeOp(l.blendMode);
+                const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
+                const compositeOp =
+                  transitionType === 'additive' && rawFade < 0.999
+                    ? 'lighter'
+                    : blendModeToCompositeOp(l.blendMode);
                 const cachedText = overlayCacheRef.current?.getOrRender(
                   l.id,
                   buildTextKey(l.textConfig),
@@ -772,9 +783,14 @@ export function RemoteOutputWindow() {
                   (c, w, h) => drawTextOverlay(c, w, h, l.textConfig)
                 );
                 if (cachedText) activeOverlayIds.add(l.id);
-                const needsState = compositeOp !== 'source-over' || clampedAlpha < 0.999;
+                const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999;
                 if (needsState) {
                   ctx.save();
+                  if (needsWipeClip) {
+                    ctx.beginPath();
+                    ctx.rect(0, 0, cw * rawFade, ch);
+                    ctx.clip();
+                  }
                   if (compositeOp !== 'source-over') ctx.globalCompositeOperation = compositeOp;
                   if (clampedAlpha < 0.999) ctx.globalAlpha = clampedAlpha;
                   if (cachedText) ctx.drawImage(cachedText.canvas, 0, 0, cw, ch);
@@ -790,8 +806,11 @@ export function RemoteOutputWindow() {
 
               if (l.mediaType === 'audio') {
                 const clampedAlpha = clamp(alpha, 0, 1);
-                const compositeOp = blendModeToCompositeOp(l.blendMode);
                 const needsWipeClip = transitionType === 'wipe' && rawFade < 0.999 && !l.fadingOut;
+                const compositeOp =
+                  transitionType === 'additive' && rawFade < 0.999
+                    ? 'lighter'
+                    : blendModeToCompositeOp(l.blendMode);
                 const needsState = needsWipeClip || compositeOp !== 'source-over' || clampedAlpha < 0.999;
                 if (needsState) ctx.save();
                 if (needsWipeClip) {
@@ -908,7 +927,13 @@ export function RemoteOutputWindow() {
             ctx.globalCompositeOperation = 'source-over';
             ctx.globalAlpha = 1;
           }
-          overlayCacheRef.current?.prune(activeOverlayIds);
+          if ((snap.layers?.length ?? 0) === 0) {
+            overlayCacheRef.current?.clear();
+            lastVizSigRef.current.clear();
+            vizRevisionRef.current.clear();
+          } else {
+            overlayCacheRef.current?.prune(activeOverlayIds);
+          }
           const drawMs = typeof performance !== 'undefined' ? performance.now() - startMs : 0;
           reportMetrics('canvas2d', visible.length, cull.culledCount, drawMs);
         }
@@ -993,9 +1018,13 @@ export function RemoteOutputWindow() {
         type="button"
         onClick={() => {
           broadcastSceneSync({ type: 'OUTPUT_CLOSED' });
-          void nativeCloseOutputWindow().catch(() => {
-            window.close();
-          });
+          void nativeCloseOutputWindow()
+            .then((closed) => {
+              if (!closed) window.close();
+            })
+            .catch(() => {
+              window.close();
+            });
         }}
         className="fixed right-4 top-4 z-10 rounded-md border border-vj-border-strong bg-vj-surface/90 px-3 py-1.5 text-[12px] font-medium text-vj-text opacity-0 transition-opacity group-hover:opacity-100 hover:border-vj-primary hover:text-vj-primary-text cursor-pointer"
       >

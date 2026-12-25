@@ -1052,8 +1052,8 @@ mod win_impl {
                 None => true,
             };
             if needs_recreate {
-                let half_w = (width / 2).max(1);
-                let half_h = (height / 2).max(1);
+                let half_w = ((width + 1) / 2).max(1);
+                let half_h = ((height + 1) / 2).max(1);
                 let created = match format {
                     PixelFormat::Nv12 => FrameTextures {
                         format,

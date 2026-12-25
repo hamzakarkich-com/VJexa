@@ -381,4 +381,81 @@ describe('PlaybackEngine', () => {
       vi.useRealTimers();
     }
   });
+
+  it('updates blackout state and element mute before emitting notifications', () => {
+    const layer = engine.triggerClip(makeClip('blk-1', 'video'), 'http://asset.localhost/C%3A%5Cblk.mp4');
+    const videoEl = host.querySelector('video')!;
+    const observedBlackout: boolean[] = [];
+    const unsub = engine.subscribe(() => {
+      observedBlackout.push(Boolean(engine.getSnapshot().blackout));
+    });
+
+    engine.setBlackout(true);
+    expect(observedBlackout.length).toBeGreaterThan(0);
+    expect(observedBlackout.every((v) => v === true)).toBe(true);
+    expect(videoEl.muted).toBe(true);
+
+    observedBlackout.length = 0;
+    engine.setBlackout(false);
+    expect(observedBlackout.length).toBeGreaterThan(0);
+    expect(observedBlackout.every((v) => v === false)).toBe(true);
+    expect(videoEl.muted).toBe(false);
+    expect(engine.getLayers().find((l) => l.id === layer.id)?.playing).toBe(true);
+
+    unsub();
+    engine.dispose();
+    host.remove();
+  });
+
+  it('keeps ended=true across clock ticks after pausing at custom outPointSec and ignores invalid outPointSec for loop', () => {
+    vi.useFakeTimers();
+    try {
+      const layer = engine.triggerClip(
+        { ...makeClip('trim-once', 'video'), loop: false, inPointSec: 1, outPointSec: 4 },
+        'http://asset.localhost/C%3A%5Ctrim.mp4'
+      );
+      const videoEl = host.querySelector('video')!;
+      let paused = false;
+      let currentTime = 4.0;
+      Object.defineProperty(videoEl, 'paused', { configurable: true, get: () => paused });
+      Object.defineProperty(videoEl, 'ended', { configurable: true, get: () => false });
+      Object.defineProperty(videoEl, 'readyState', { configurable: true, get: () => 4 });
+      Object.defineProperty(videoEl, 'duration', { configurable: true, get: () => 10 });
+      Object.defineProperty(videoEl, 'currentTime', {
+        configurable: true,
+        get: () => currentTime,
+        set: (v: number) => {
+          currentTime = v;
+        },
+      });
+      videoEl.pause = () => {
+        paused = true;
+      };
+
+      engine.startClock();
+      vi.advanceTimersByTime(300);
+      expect(paused).toBe(true);
+      expect(engine.getLayers().find((l) => l.id === layer.id)?.ended).toBe(true);
+      expect(engine.getLayers().find((l) => l.id === layer.id)?.positionMs).toBe(4000);
+
+      // Next ticks while paused at outPointSec must preserve ended=true and positionMs
+      vi.advanceTimersByTime(600);
+      expect(engine.getLayers().find((l) => l.id === layer.id)?.ended).toBe(true);
+      expect(engine.getLayers().find((l) => l.id === layer.id)?.positionMs).toBe(4000);
+
+      // Invalid outPointSec (<= inPointSec + 0.1) must not disable native loop
+      const invalidLoopLayer = engine.triggerClip(
+        { ...makeClip('bad-out', 'video'), loop: true, inPointSec: 5, outPointSec: 5 },
+        'http://asset.localhost/C%3A%5Cbad.mp4'
+      );
+      const allVideos = host.querySelectorAll('video');
+      const invalidVideoEl = allVideos[allVideos.length - 1];
+      expect(invalidLoopLayer.loop).toBe(true);
+      expect(invalidVideoEl.loop).toBe(true);
+    } finally {
+      engine.dispose();
+      host.remove();
+      vi.useRealTimers();
+    }
+  });
 });

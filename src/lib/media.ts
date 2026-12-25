@@ -764,7 +764,7 @@ export function probeAndThumbnail(
       finish(thumb, dur, video.videoWidth || undefined, video.videoHeight || undefined);
     };
 
-    const timer = window.setTimeout(() => {
+    const timer = setTimeout(() => {
       const dur = Number.isFinite(video.duration) ? video.duration : 0;
       captureNow(dur);
     }, 8000);
@@ -1080,6 +1080,15 @@ export function snapshotProjectState(
         blendMode: normalizeBlendMode(c.blendMode),
         loop: c.loop,
         mute: c.mute,
+        speed: normalizeSpeed(c.speed),
+        inPointSec: c.inPointSec,
+        outPointSec: c.outPointSec,
+        effects: c.effects ? normalizeLayerEffects(c.effects) : undefined,
+        colorTag: c.colorTag && c.colorTag !== 'none' ? normalizeColorTag(c.colorTag) : 'none',
+        textConfig: c.textConfig ? normalizeTextConfig(c.textConfig) : undefined,
+        visualizerConfig: c.visualizerConfig
+          ? normalizeVisualizerConfig(c.visualizerConfig)
+          : undefined,
         fav: Boolean(c.fav),
       })),
     })),
@@ -1132,6 +1141,13 @@ export function parseProjectJson(text: string): ProjectData {
     throw new Error('This file is not a valid VJexa project.');
   }
 
+  const inferProjectMediaType = (value: unknown, path: string): MediaType => {
+    if (value === 'video' || value === 'image' || value === 'text' || value === 'camera' || value === 'audio') {
+      return value;
+    }
+    return detectMediaType(path) ?? 'video';
+  };
+
   const decks: ProjectData['decks'] = rawDecks.map((d, dIdx) => ({
     id: typeof d.id === 'string' && d.id ? d.id : uid(),
     name: typeof d.name === 'string' && d.name.trim() ? d.name : `Deck ${dIdx + 1}`,
@@ -1139,13 +1155,7 @@ export function parseProjectJson(text: string): ProjectData {
       .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && !Array.isArray(c)))
       .map((c) => {
         const path = typeof c.path === 'string' ? c.path : '';
-        const detected = detectMediaType(path);
-        const inferredType: MediaType =
-          c.mediaType === 'audio' || detected === 'audio'
-            ? 'audio'
-            : c.mediaType === 'image' || detected === 'image'
-              ? 'image'
-              : 'video';
+        const inferredType = inferProjectMediaType(c.mediaType, path);
         return {
           id: typeof c.id === 'string' && c.id ? c.id : uid(),
           assetId: typeof c.assetId === 'string' && c.assetId ? c.assetId : uid(),
@@ -1221,13 +1231,7 @@ export function parseProjectJson(text: string): ProjectData {
         .filter((m): m is MediaAsset => Boolean(m && typeof m === 'object' && !Array.isArray(m)))
         .map((m) => {
           const mPath = typeof m.path === 'string' ? m.path : '';
-          const detected = detectMediaType(mPath);
-          const inferredType: MediaType =
-            m.mediaType === 'audio' || detected === 'audio'
-              ? 'audio'
-              : m.mediaType === 'image' || detected === 'image'
-                ? 'image'
-                : 'video';
+          const inferredType = inferProjectMediaType(m.mediaType, mPath);
           return {
             id: typeof m.id === 'string' && m.id ? m.id : uid(),
             path: mPath,
@@ -1288,13 +1292,6 @@ export function parseProjectJson(text: string): ProjectData {
 
   const sanitizedSettings = sanitizeOutputSettings(raw.settings);
 
-  const normalizeLayerMediaType = (value: unknown, path: string): MediaType => {
-    if (value === 'video' || value === 'image' || value === 'text' || value === 'camera' || value === 'audio') {
-      return value;
-    }
-    return detectMediaType(path) ?? 'video';
-  };
-
   return {
     version: 2,
     appVersion: typeof raw.appVersion === 'string' ? raw.appVersion : undefined,
@@ -1315,19 +1312,32 @@ export function parseProjectJson(text: string): ProjectData {
           .filter((l): l is LayerState => Boolean(l && typeof l === 'object' && !Array.isArray(l)))
           .map((l, idx) => {
             const path = typeof l.path === 'string' ? l.path : '';
-            const mediaType = normalizeLayerMediaType(l.mediaType, path);
+            const mediaType = inferProjectMediaType(l.mediaType, path);
             return {
-              ...l,
               id: typeof l.id === 'string' && l.id ? l.id : uid(),
               name: typeof l.name === 'string' && l.name.trim() ? l.name : `Layer ${idx + 1}`,
               clipId: typeof l.clipId === 'string' ? l.clipId : null,
+              assetId: typeof l.assetId === 'string' ? l.assetId : null,
               path,
               mediaType,
+              sourceUrl: typeof l.sourceUrl === 'string' ? l.sourceUrl : '',
               zIndex: Math.round(safeFiniteNumber(l.zIndex, idx)),
               enabled: typeof l.enabled === 'boolean' ? l.enabled : true,
+              playing: Boolean(l.playing),
+              ended: typeof l.ended === 'boolean' ? l.ended : undefined,
+              fadeFactor: clamp(safeFiniteNumber(l.fadeFactor, 1), 0, 1),
+              fadingOut: typeof l.fadingOut === 'boolean' ? l.fadingOut : undefined,
               loop: typeof l.loop === 'boolean' ? l.loop : false,
               mute: Boolean(l.mute),
               speed: normalizeSpeed(l.speed),
+              inPointSec:
+                typeof l.inPointSec === 'number' && Number.isFinite(l.inPointSec) && l.inPointSec >= 0
+                  ? l.inPointSec
+                  : undefined,
+              outPointSec:
+                typeof l.outPointSec === 'number' && Number.isFinite(l.outPointSec) && l.outPointSec > 0
+                  ? l.outPointSec
+                  : undefined,
               volume: clamp(safeFiniteNumber(l.volume, 100), 0, 100),
               opacity: clamp(safeFiniteNumber(l.opacity, 100), 0, 100),
               blendMode: normalizeBlendMode(l.blendMode),
@@ -1345,6 +1355,9 @@ export function parseProjectJson(text: string): ProjectData {
                   : mediaType === 'audio'
                     ? { ...DEFAULT_VISUALIZER_CONFIG, source: 'clip' }
                     : undefined,
+              positionMs: Math.max(0, Math.round(safeFiniteNumber(l.positionMs, 0))),
+              durationMs: Math.max(0, Math.round(safeFiniteNumber(l.durationMs, 0))),
+              error: typeof l.error === 'string' ? l.error : undefined,
             };
           })
       : [],
