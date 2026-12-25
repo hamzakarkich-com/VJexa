@@ -112,6 +112,7 @@ import {
   parseProjectJson,
   probeAndThumbnail,
   removeRecentProject,
+  resolveValidDeckId,
   sanitizeOutputSettings,
   saveAutosave,
   saveLocalPreferences,
@@ -126,6 +127,7 @@ import {
   loadShortcuts,
   normalizeKeyString,
   RESERVED_KEYS,
+  resolveEventKey,
   saveShortcuts,
 } from './lib/shortcuts';
 import {
@@ -533,6 +535,7 @@ function VJexaStudio() {
     setUndoStack((prev) => prev.slice(0, -1));
     setRedoStack((prev) => [...prev.slice(-29), decks]);
     setDecks(target);
+    setActiveDeckId((cur) => resolveValidDeckId(target, cur));
     showStatus('Undid last deck edit', 2200);
   }, [undoStack, decks, showStatus]);
 
@@ -543,6 +546,7 @@ function VJexaStudio() {
     setRedoStack((prev) => prev.slice(0, -1));
     setUndoStack((prev) => [...prev.slice(-29), decks]);
     setDecks(target);
+    setActiveDeckId((cur) => resolveValidDeckId(target, cur));
     showStatus('Redid deck edit', 2200);
   }, [redoStack, decks, showStatus]);
 
@@ -1603,9 +1607,12 @@ function VJexaStudio() {
         return [...map.values()];
       });
       const newClips = addedAssets.map((a) => assetToClip(a));
-      setDecks((prev) =>
-        prev.map((d) => (d.id === deckId ? { ...d, clips: [...d.clips, ...newClips] } : d))
-      );
+      setDecks((prev) => {
+        const resolvedId = resolveValidDeckId(prev, deckId);
+        return prev.map((d) =>
+          d.id === resolvedId ? { ...d, clips: [...d.clips, ...newClips] } : d
+        );
+      });
 
       let remaining = addedAssets.length;
       setPendingImports((n) => n + addedAssets.length);
@@ -1736,11 +1743,12 @@ function VJexaStudio() {
         });
 
         const newClips = addedAssets.map((a) => assetToClip(a));
-        setDecks((prev) =>
-          prev.map((d) =>
-            d.id === deckId ? { ...d, clips: [...d.clips, ...newClips] } : d
-          )
-        );
+        setDecks((prev) => {
+          const resolvedId = resolveValidDeckId(prev, deckId);
+          return prev.map((d) =>
+            d.id === resolvedId ? { ...d, clips: [...d.clips, ...newClips] } : d
+          );
+        });
 
         let remaining = addedAssets.length;
         setPendingImports((n) => n + addedAssets.length);
@@ -1885,9 +1893,10 @@ function VJexaStudio() {
     (asset: MediaAsset, targetDeckId?: string) => {
       const deckId = targetDeckId ?? activeDeckId;
       const clip = assetToClip(asset);
-      setDecks((prev) =>
-        prev.map((d) => (d.id === deckId ? { ...d, clips: [...d.clips, clip] } : d))
-      );
+      setDecks((prev) => {
+        const resolvedId = resolveValidDeckId(prev, deckId);
+        return prev.map((d) => (d.id === resolvedId ? { ...d, clips: [...d.clips, clip] } : d));
+      });
       showStatus(`Added "${asset.name}" to deck`, 2500);
     },
     [activeDeckId, showStatus]
@@ -2715,6 +2724,7 @@ function VJexaStudio() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
       if (
         settingsOpen ||
         templatesOpen ||
@@ -2750,20 +2760,23 @@ function VJexaStudio() {
 
       if (isTyping && !e.ctrlKey && !e.metaKey) return;
 
-      if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      const resolvedKey = resolveEventKey(e);
+      const resolvedLower = resolvedKey.toLowerCase();
+
+      if (!isTyping && (e.ctrlKey || e.metaKey) && resolvedLower === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
         return;
       }
-      if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+      if (!isTyping && (e.ctrlKey || e.metaKey) && resolvedLower === 'y') {
         e.preventDefault();
         handleRedo();
         return;
       }
 
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && RESERVED_KEYS.has(e.key)) {
-        const idx = parseInt(e.key, 10) - 1;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && RESERVED_KEYS.has(resolvedKey)) {
+        const idx = parseInt(resolvedKey, 10) - 1;
         const clip = activeDeck.clips[idx];
         if (clip) {
           e.preventDefault();

@@ -569,4 +569,24 @@ describe('deep audit regression checks', () => {
     engine.dispose();
     host.remove();
   });
+
+  it('keeps activeDeckId valid across undo/redo/imports and ignores key repeat in App.tsx', async () => {
+    const { resolveValidDeckId } = await import('../src/lib/media');
+    const decks = [{ id: 'deck-a' }, { id: 'deck-b' }];
+    expect(resolveValidDeckId(decks, 'deck-b')).toBe('deck-b');
+    expect(resolveValidDeckId(decks, 'deck-deleted')).toBe('deck-a');
+    expect(resolveValidDeckId([], 'deck-deleted')).toBe('deck-deleted');
+
+    const app = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    // Undo and redo clamp activeDeckId to an existing deck
+    expect(app).toContain('setActiveDeckId((cur) => resolveValidDeckId(target, cur));');
+    // addAssetToDeck and imports guard against stale deckId
+    expect((app.match(/const resolvedId = resolveValidDeckId\(prev, deckId\);/g) || []).length).toBeGreaterThanOrEqual(3);
+    // Global keydown ignores key auto-repeat and uses resolveEventKey for Ctrl+Z/Y and clips 1-9
+    expect(app).toContain('if (e.repeat) return;');
+    expect(app).toContain('const resolvedKey = resolveEventKey(e);');
+    expect(app).toContain("resolvedLower === 'z'");
+    expect(app).toContain("resolvedLower === 'y'");
+    expect(app).toContain('RESERVED_KEYS.has(resolvedKey)');
+  });
 });

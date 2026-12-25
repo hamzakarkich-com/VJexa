@@ -528,6 +528,14 @@ export function isTauriAssetProtocolUrl(url: string): boolean {
   }
 }
 
+export function resolveValidDeckId(
+  decks: ReadonlyArray<{ id: string }>,
+  preferredId: string
+): string {
+  if (decks.some((d) => d.id === preferredId)) return preferredId;
+  return decks[0]?.id ?? preferredId;
+}
+
 export function uid(): string {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }

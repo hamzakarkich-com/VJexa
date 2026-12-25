@@ -52,6 +52,38 @@ export function normalizeKeyString(str: string): string {
   return str.trim().toLowerCase();
 }
 
+const LATIN_KEY_RE = /^[\u0020-\u00FF]+$/;
+
+function codeToFallbackKey(code: string | undefined): string | null {
+  if (!code) return null;
+  if (code === 'Space') return 'Space';
+  if (code === 'Escape') return 'Esc';
+  if (code === 'Delete') return 'Del';
+  const keyMatch = /^Key([A-Z])$/.exec(code);
+  if (keyMatch) return keyMatch[1];
+  const digitMatch = /^Digit([0-9])$/.exec(code);
+  if (digitMatch) return digitMatch[1];
+  return null;
+}
+
+/**
+ * Resolves the effective shortcut key token from a KeyboardEvent.
+ * Keeps e.key for Latin/Latin-1 characters and named DOM keys (preserving AZERTY/QWERTZ),
+ * and falls back to physical e.code only when e.key contains non-Latin characters (e.g. Arabic).
+ */
+export function resolveEventKey(e: Pick<KeyboardEvent, 'key' | 'code'>): string {
+  const key = e.key;
+  if (key === ' ') return 'Space';
+  if (key === 'Escape') return 'Esc';
+  if (key === 'Delete') return 'Del';
+  if (!LATIN_KEY_RE.test(key)) {
+    const fallback = codeToFallbackKey(e.code);
+    if (fallback) return fallback;
+  }
+  if (key.length === 1) return key.toUpperCase();
+  return key;
+}
+
 export function eventToKeyString(e: KeyboardEvent): string {
   const key = e.key;
   if (key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta') {
@@ -63,13 +95,7 @@ export function eventToKeyString(e: KeyboardEvent): string {
   if (e.altKey) parts.push('Alt');
   if (e.shiftKey) parts.push('Shift');
 
-  let main = key;
-  if (key === ' ') main = 'Space';
-  else if (key === 'Escape') main = 'Esc';
-  else if (key === 'Delete') main = 'Del';
-  else if (key.length === 1) main = key.toUpperCase();
-
-  parts.push(main);
+  parts.push(resolveEventKey(e));
   return parts.join('+');
 }
 
