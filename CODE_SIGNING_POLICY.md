@@ -2,14 +2,14 @@
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-This document describes the code signing policy for **VJexa** (`https://github.com/hamzakarkich-com/VJexa`), an open-source multi-layer live visual performance (VJ) application for Windows licensed under the [MIT License](./LICENSE).
+This document describes the code signing policy for **VJexa** (`https://github.com/hamzakarkich/VJexa`), an open-source multi-layer live visual performance (VJ) application for Windows licensed under the [MIT License](./LICENSE).
 
 ---
 
 ## 1. Current Signing Status
 
 - **Status:** Pending approval from SignPath Foundation.
-- Until approval is completed and production signing is enabled in GitHub Actions, official releases remain unsigned and users should verify downloaded files against `SHA256SUMS.txt` on the [GitHub Releases](https://github.com/hamzakarkich-com/VJexa/releases) page.
+- Until approval is completed and production signing is enabled in GitHub Actions, official releases remain unsigned and users should verify downloaded files against `SHA256SUMS.txt` on the [GitHub Releases](https://github.com/hamzakarkich/VJexa/releases) page.
 - Once active, every signed Windows release will carry an Authenticode signature issued to **SignPath Foundation**.
 
 ### How to Verify a Signed Release on Windows
@@ -27,9 +27,9 @@ This document describes the code signing policy for **VJexa** (`https://github.c
 
 All project roles use Multi-Factor Authentication (MFA) on GitHub and SignPath:
 
-- **Committers / Authors:** [@hamzakarkich-com](https://github.com/hamzakarkich-com) — Author and maintainer of VJexa source code and releases.
-- **Reviewers:** [@hamzakarkich-com](https://github.com/hamzakarkich-com) — Reviews all changes and external pull requests before merging into `main`.
-- **Signing Approvers:** [@hamzakarkich-com](https://github.com/hamzakarkich-com) — Authorized to review and approve production signing requests in SignPath.
+- **Committers / Authors:** [@hamzakarkich](https://github.com/hamzakarkich) — Author and maintainer of VJexa source code and releases.
+- **Reviewers:** [@hamzakarkich](https://github.com/hamzakarkich) — Reviews all changes and external pull requests before merging into `main`.
+- **Signing Approvers:** [@hamzakarkich](https://github.com/hamzakarkich) — Authorized to review and approve production signing requests in SignPath.
 
 ---
 
@@ -50,7 +50,7 @@ Only official VJexa release binaries compiled directly from this public reposito
 ## 4. Build Provenance & Pipeline Integrity
 
 - **CI/CD System:** All signed binaries are built exclusively on GitHub-hosted `windows-latest` runners via the public workflow [`.github/workflows/build.yml`](./.github/workflows/build.yml).
-- **Origin Verification:** The SignPath GitHub App verifies that every submitted artifact (`VJexa-Unsigned`) originates directly from an unmodified GitHub Actions run in `hamzakarkich-com/VJexa`.
+- **Origin Verification:** The SignPath GitHub App verifies that every submitted artifact (`VJexa-Unsigned`) originates directly from an unmodified GitHub Actions run in `hamzakarkich/VJexa`.
 - **Approval Gate:** Signing requests are submitted only for official release branches/tags (`main` rolling `stable` and `v*.*.*` release tags) when SignPath secrets/variables are configured, and remain subject to SignPath policy approval.
 - **Integrity Verification:** After signing completes, CI verifies the Authenticode signature (`Get-AuthenticodeSignature`) and regenerates `SHA256SUMS.txt` from the final signed files. When Tauri updater signing is also enabled, `.sig` files and `latest.json` are generated from the signed installers.
 
@@ -68,6 +68,6 @@ Only official VJexa release binaries compiled directly from this public reposito
 
 If you discover a suspicious binary claiming to be VJexa, a signature mismatch, or a security issue:
 
-- **GitHub Issues:** [https://github.com/hamzakarkich-com/VJexa/issues](https://github.com/hamzakarkich-com/VJexa/issues)
+- **GitHub Issues:** [https://github.com/hamzakarkich/VJexa/issues](https://github.com/hamzakarkich/VJexa/issues)
 - **Maintainer Contact:** Hamza Karkich ([https://hamzakarkich.com](https://hamzakarkich.com))
 - **SignPath Foundation Policy:** [https://signpath.org/terms/](https://signpath.org/terms/)

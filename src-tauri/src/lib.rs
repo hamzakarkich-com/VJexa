@@ -1692,10 +1692,10 @@ mod tests {
     #[test]
     fn allowed_updater_url_enforces_https_and_github_hosts() {
         assert!(is_allowed_https_updater_url(
-            "https://github.com/hamzakarkich-com/VJexa/releases/latest/download/latest.json"
+            "https://github.com/hamzakarkich/VJexa/releases/latest/download/latest.json"
         ));
         assert!(is_allowed_https_updater_url(
-            "https://raw.githubusercontent.com/hamzakarkich-com/VJexa/main/remote-config/vjexa-config.json"
+            "https://raw.githubusercontent.com/hamzakarkich/VJexa/main/remote-config/vjexa-config.json"
         ));
         assert!(!is_allowed_https_updater_url("http://github.com/foo/bar"));
         assert!(!is_allowed_https_updater_url("https://evil.example.com/latest.json"));

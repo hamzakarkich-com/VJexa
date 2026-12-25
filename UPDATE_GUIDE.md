@@ -129,7 +129,7 @@ Add or toggle entries inside `"announcements"`:
   "date": "2027-01-10",
   "severity": "maintenance",
   "active": true,
-  "linkUrl": "https://github.com/hamzakarkich-com/VJexa/releases",
+  "linkUrl": "https://github.com/hamzakarkich/VJexa/releases",
   "linkLabel": "Status & Releases",
   "minVersion": "0.2.0",
   "maxVersion": "0.9.9"

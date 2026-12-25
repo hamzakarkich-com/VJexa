@@ -111,9 +111,9 @@ describe('semver helpers', () => {
 
 describe('URL safety and host allowlist', () => {
   it('allows only HTTPS URLs without embedded credentials', () => {
-    expect(isSafeHttpsUrl('https://github.com/hamzakarkich-com/VJexa')).toBe(true);
-    expect(isSafeHttpsUrl('http://github.com/hamzakarkich-com/VJexa')).toBe(false);
-    expect(isSafeHttpsUrl('https://user:pass@github.com/hamzakarkich-com/VJexa')).toBe(false);
+    expect(isSafeHttpsUrl('https://github.com/hamzakarkich/VJexa')).toBe(true);
+    expect(isSafeHttpsUrl('http://github.com/hamzakarkich/VJexa')).toBe(false);
+    expect(isSafeHttpsUrl('https://user:pass@github.com/hamzakarkich/VJexa')).toBe(false);
     expect(isSafeHttpsUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeHttpsUrl('data:text/html,hi')).toBe(false);
     expect(isSafeHttpsUrl('')).toBe(false);
@@ -122,11 +122,11 @@ describe('URL safety and host allowlist', () => {
   it('restricts update manifest URLs to allowed GitHub hosts over HTTPS', () => {
     expect(
       isAllowedUpdateManifestUrl(
-        'https://github.com/hamzakarkich-com/VJexa/releases/latest/download/latest.json'
+        'https://github.com/hamzakarkich/VJexa/releases/latest/download/latest.json'
       )
     ).toBe(true);
     expect(
-      isAllowedUpdateManifestUrl('https://raw.githubusercontent.com/hamzakarkich-com/VJexa/main/latest.json')
+      isAllowedUpdateManifestUrl('https://raw.githubusercontent.com/hamzakarkich/VJexa/main/latest.json')
     ).toBe(true);
     expect(isAllowedUpdateManifestUrl('https://evil.example.com/latest.json')).toBe(false);
     expect(isAllowedUpdateManifestUrl('http://github.com/latest.json')).toBe(false);
@@ -272,7 +272,7 @@ describe('update policy & preferences', () => {
       false,
       'https://evil.example.com/fake-installer.exe'
     );
-    expect(spoofed.info.releaseUrl).toBe('https://github.com/hamzakarkich-com/VJexa/releases');
+    expect(spoofed.info.releaseUrl).toBe('https://github.com/hamzakarkich/VJexa/releases');
   });
 
   it('persists preferences and snooze deadlines', () => {
@@ -311,7 +311,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
           return {
             configured,
             endpoint: configured
-              ? 'https://github.com/hamzakarkich-com/VJexa/releases/latest/download/latest.json'
+              ? 'https://github.com/hamzakarkich/VJexa/releases/latest/download/latest.json'
               : null,
             current_version: currentVersion,
             reason: configured ? null : 'Update signing public key is not configured for this build.',
@@ -436,7 +436,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
           tag_name: 'v9.0.0',
           body: 'Major release notes',
           published_at: '2027-01-01T00:00:00Z',
-          html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/v9.0.0',
+          html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/v9.0.0',
         }),
         { status: 200 }
       );
@@ -469,7 +469,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             draft: false,
             body: 'Beta release notes',
             published_at: '2026-12-23T00:00:00Z',
-            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/v0.3.0-beta.1',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/v0.3.0-beta.1',
           },
         ]),
         { status: 200 }
@@ -499,7 +499,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             draft: false,
             body: 'Automatic Windows build from main',
             published_at: '2026-12-23T12:00:00Z',
-            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/nightly',
           },
         ]),
         { status: 200 }
@@ -528,7 +528,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             draft: false,
             body: 'Older base build',
             published_at: '2026-12-23T12:00:00Z',
-            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/nightly',
           },
         ]),
         { status: 200 }
@@ -557,7 +557,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             draft: false,
             body: 'Automatic Windows build from main (#53)',
             published_at: '2026-12-25T12:00:00Z',
-            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/stable',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/stable',
           },
         ]),
         { status: 200 }
@@ -587,7 +587,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             prerelease: false,
             draft: false,
             published_at: '2026-12-25T12:00:00Z',
-            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/stable',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/stable',
           },
         ]),
         { status: 200 }
@@ -629,7 +629,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             name: 'VJexa 0.2.2-build.10 (Auto Build #10)',
             prerelease: true,
             draft: false,
-            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly-undated',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/nightly-undated',
           },
           {
             tag_name: 'nightly',
@@ -637,7 +637,7 @@ describe('checkForUpdates and downloadAndInstallUpdate', () => {
             prerelease: true,
             draft: false,
             published_at: '2026-12-25T10:00:00Z',
-            html_url: 'https://github.com/hamzakarkich-com/VJexa/releases/tag/nightly',
+            html_url: 'https://github.com/hamzakarkich/VJexa/releases/tag/nightly',
           },
         ]),
         { status: 200 }

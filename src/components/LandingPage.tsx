@@ -24,9 +24,9 @@ import heroStageImg from '../assets/images/vjexa_hero_stage_1797975064207.webp';
 import multilayerDeskImg from '../assets/images/vjexa_multilayer_visual_1797975064520.webp';
 import projectionOutputImg from '../assets/images/vjexa_projection_output_1797975065453.webp';
 
-const RELEASES_URL = 'https://github.com/hamzakarkich-com/VJexa/releases';
-const STABLE_RELEASE_URL = 'https://github.com/hamzakarkich-com/VJexa/releases/tag/stable';
-const REPO_URL = 'https://github.com/hamzakarkich-com/VJexa';
+const RELEASES_URL = 'https://github.com/hamzakarkich/VJexa/releases';
+const STABLE_RELEASE_URL = 'https://github.com/hamzakarkich/VJexa/releases/tag/stable';
+const REPO_URL = 'https://github.com/hamzakarkich/VJexa';
 const AUTHOR_URL = 'https://hamzakarkich.com';
 const KOFI_URL = 'https://ko-fi.com/hamzakarkich';
 
@@ -152,7 +152,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
   useEffect(() => {
     if (APP_BUILD_NUMBER) return;
     const controller = new AbortController();
-    fetch('https://api.github.com/repos/hamzakarkich-com/VJexa/releases/tags/stable', {
+    fetch('https://api.github.com/repos/hamzakarkich/VJexa/releases/tags/stable', {
       signal: controller.signal,
       headers: { Accept: 'application/vnd.github+json' },
     })

@@ -8,16 +8,16 @@ import type {
 } from '../types';
 
 export const DEFAULT_REMOTE_CONFIG_URL =
-  'https://raw.githubusercontent.com/hamzakarkich-com/VJexa/main/remote-config/vjexa-config.json';
+  'https://raw.githubusercontent.com/hamzakarkich/VJexa/main/remote-config/vjexa-config.json';
 
 export const DEFAULT_GITHUB_RELEASES_API =
-  'https://api.github.com/repos/hamzakarkich-com/VJexa/releases/latest';
+  'https://api.github.com/repos/hamzakarkich/VJexa/releases/latest';
 
 export const DEFAULT_GITHUB_RELEASES_LIST_API =
-  'https://api.github.com/repos/hamzakarkich-com/VJexa/releases?per_page=10';
+  'https://api.github.com/repos/hamzakarkich/VJexa/releases?per_page=10';
 
 export const DEFAULT_GITHUB_RELEASES_PAGE =
-  'https://github.com/hamzakarkich-com/VJexa/releases';
+  'https://github.com/hamzakarkich/VJexa/releases';
 
 const ALLOWED_MANIFEST_HOSTS = new Set([
   'github.com',

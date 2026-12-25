@@ -61,7 +61,7 @@
     "updater": {
       "pubkey": "",
       "endpoints": [
-        "https://github.com/hamzakarkich-com/VJexa/releases/latest/download/latest.json"
+        "https://github.com/hamzakarkich/VJexa/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

@@ -4,9 +4,9 @@
 
 - Official Website: https://vjexa.pages.dev/
 - Interactive Web Preview: https://vjexa.pages.dev/?app=1
-- Latest Stable Release: https://github.com/hamzakarkich-com/VJexa/releases/tag/stable
-- All Releases & Checksums: https://github.com/hamzakarkich-com/VJexa/releases
-- Source Code: https://github.com/hamzakarkich-com/VJexa
+- Latest Stable Release: https://github.com/hamzakarkich/VJexa/releases/tag/stable
+- All Releases & Checksums: https://github.com/hamzakarkich/VJexa/releases
+- Source Code: https://github.com/hamzakarkich/VJexa
 - Creator: Hamza Karkich (https://hamzakarkich.com)
 - Current Version: 0.2.2 (Pre-1.0 development release)
 - Price: Free ($0)
@@ -44,7 +44,7 @@ VJexa is a lightweight Windows desktop application built with Tauri v2, React, a
 - **MSI Installer (FFmpeg bundled)**: `VJexa-*.msi`
 - **Portable Executable (no install)**: `VJexa-*-Portable.exe`
 
-Latest Stable Release: https://github.com/hamzakarkich-com/VJexa/releases/tag/stable
+Latest Stable Release: https://github.com/hamzakarkich/VJexa/releases/tag/stable
 
 ## Technical Notes & Transparency
 
