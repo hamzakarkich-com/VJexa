@@ -14,7 +14,11 @@ import {
   normalizeVisualizerConfig,
   type AudioModSignalFrame,
 } from '../lib/media';
-import { buildCssMatrix3d, type OutputMappingConfig } from '../lib/outputMapping';
+import {
+  buildCssMatrix3d,
+  buildSliceCssMatrix3d,
+  type OutputMappingConfig,
+} from '../lib/outputMapping';
 import {
   broadcastSceneSync,
   nativeCloseOutputWindow,
@@ -1097,12 +1101,20 @@ export function RemoteOutputWindow() {
     };
   }, [dims.width, dims.height]);
 
-  const mappingTransform = buildCssMatrix3d(outputMapping, dims.width, dims.height);
+  const activeSlices =
+    outputMapping?.enabled && outputMapping.slices && outputMapping.slices.length > 0
+      ? outputMapping.slices.filter((s) => s.enabled && !s.bypass)
+      : null;
+  const mappingTransform =
+    activeSlices && activeSlices.length === 1
+      ? buildSliceCssMatrix3d(activeSlices[0], dims.width, dims.height)
+      : buildCssMatrix3d(outputMapping, dims.width, dims.height);
+  const showTestPattern = Boolean(outputMapping?.enabled && outputMapping.testPattern);
 
   return (
     <div className="group fixed inset-0 flex items-center justify-center bg-black cursor-none overflow-hidden">
       <div
-        className="flex h-full w-full items-center justify-center"
+        className="relative flex h-full w-full items-center justify-center"
         style={
           mappingTransform
             ? { transform: mappingTransform, transformOrigin: '0 0', willChange: 'transform' }
@@ -1134,6 +1146,31 @@ export function RemoteOutputWindow() {
         className={`h-full w-full bg-black object-contain ${directMediaId ? 'opacity-0' : 'opacity-100'}`}
         style={{ display: 'none' }}
       />
+      {showTestPattern && (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 1000 1000"
+          preserveAspectRatio="none"
+          className="pointer-events-none fixed inset-0 z-[5] h-full w-full"
+        >
+          <rect x="0" y="0" width="1000" height="1000" fill="rgba(21, 23, 27, 0.35)" />
+          {[1, 2, 3, 4, 5, 6, 7].map((i) => {
+            const p = i * 125;
+            return (
+              <g key={i} stroke="rgba(255,255,255,0.28)" strokeWidth="2">
+                <line x1={p} y1="0" x2={p} y2="1000" />
+                <line x1="0" y1={p} x2="1000" y2={p} />
+              </g>
+            );
+          })}
+          <line x1="500" y1="0" x2="500" y2="1000" stroke="#2fc4d9" strokeWidth="4" />
+          <line x1="0" y1="500" x2="1000" y2="500" stroke="#2fc4d9" strokeWidth="4" />
+          <line x1="0" y1="0" x2="1000" y2="1000" stroke="#f0a43a" strokeWidth="3" />
+          <line x1="1000" y1="0" x2="0" y2="1000" stroke="#f0a43a" strokeWidth="3" />
+          <rect x="2" y="2" width="996" height="996" fill="none" stroke="#f0a43a" strokeWidth="4" />
+          <circle cx="500" cy="500" r="180" fill="none" stroke="#ffffff" strokeWidth="4" />
+        </svg>
+      )}
       </div>
       <button
         type="button"

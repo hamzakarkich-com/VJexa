@@ -263,6 +263,10 @@ export interface OutputSettings {
   audioInputSensitivity?: number;
   askAudioDeviceOnStart?: boolean;
   outputMapping?: import('./lib/outputMapping').OutputMappingConfig;
+  spoutEnabled?: boolean;
+  spoutSenderName?: string;
+  ndiEnabled?: boolean;
+  ndiSenderName?: string;
 }
 
 export interface MonitorInfo {

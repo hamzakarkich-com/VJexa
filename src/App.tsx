@@ -130,9 +130,12 @@ import {
 } from './lib/media';
 import {
   DEFAULT_OUTPUT_MAPPING,
+  MAX_OUTPUT_SLICES,
+  createDefaultOutputSlice,
   isIdentityOutputMapping,
   normalizeOutputMapping,
   type OutputMappingConfig,
+  type OutputSliceConfig,
 } from './lib/outputMapping';
 import {
   eventToKeyString,
@@ -5433,6 +5436,7 @@ function VJexaStudio() {
             {(() => {
               const mapCfg = normalizeOutputMapping(settings.outputMapping);
               const mappingActive = !isIdentityOutputMapping(mapCfg);
+              const slices = mapCfg.slices ?? [];
               const updateMapping = (patch: Partial<OutputMappingConfig>) => {
                 const nextCfg = normalizeOutputMapping({ ...mapCfg, ...patch });
                 handleSaveSettings({ ...settings, outputMapping: nextCfg });
@@ -5448,6 +5452,61 @@ function VJexaStudio() {
                     [axis]: raw,
                   },
                 });
+              };
+              const updateSlice = (sliceIdx: number, patch: Partial<OutputSliceConfig>) => {
+                const nextSlices = slices.map((s, i) => (i === sliceIdx ? { ...s, ...patch } : s));
+                updateMapping({ slices: nextSlices });
+              };
+              const updateSliceCorner = (
+                sliceIdx: number,
+                corner: 'topLeft' | 'topRight' | 'bottomRight' | 'bottomLeft',
+                axis: 'x' | 'y',
+                raw: number
+              ) => {
+                const target = slices[sliceIdx];
+                if (!target) return;
+                updateSlice(sliceIdx, {
+                  [corner]: {
+                    ...target[corner],
+                    [axis]: raw,
+                  },
+                });
+              };
+              const updateSliceRect = (
+                sliceIdx: number,
+                field: 'x' | 'y' | 'w' | 'h',
+                raw: number
+              ) => {
+                const target = slices[sliceIdx];
+                if (!target) return;
+                updateSlice(sliceIdx, {
+                  srcRect: {
+                    ...target.srcRect,
+                    [field]: raw,
+                  },
+                });
+              };
+              const addSlice = () => {
+                if (slices.length >= MAX_OUTPUT_SLICES) return;
+                const next =
+                  slices.length === 0
+                    ? createDefaultOutputSlice(0, {
+                        topLeft: mapCfg.topLeft,
+                        topRight: mapCfg.topRight,
+                        bottomRight: mapCfg.bottomRight,
+                        bottomLeft: mapCfg.bottomLeft,
+                        softEdgeLeft: mapCfg.softEdgeLeft,
+                        softEdgeRight: mapCfg.softEdgeRight,
+                        softEdgeTop: mapCfg.softEdgeTop,
+                        softEdgeBottom: mapCfg.softEdgeBottom,
+                        softEdgeGamma: mapCfg.softEdgeGamma,
+                      })
+                    : createDefaultOutputSlice(slices.length);
+                updateMapping({ enabled: true, slices: [...slices, next] });
+              };
+              const removeSlice = (sliceIdx: number) => {
+                const nextSlices = slices.filter((_, i) => i !== sliceIdx);
+                updateMapping({ slices: nextSlices });
               };
               return (
                 <div className="mt-3 border-t border-vj-border pt-3">
@@ -5472,7 +5531,7 @@ function VJexaStudio() {
                   </button>
                   {showOutputMapping && (
                     <div className="mt-2 space-y-2.5 text-[11px]">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <label className="flex items-center gap-1.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
                           <input
                             type="checkbox"
@@ -5491,77 +5550,342 @@ function VJexaStudio() {
                           Reset
                         </button>
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {(
-                          [
-                            { key: 'topLeft', label: 'TL' },
-                            { key: 'topRight', label: 'TR' },
-                            { key: 'bottomLeft', label: 'BL' },
-                            { key: 'bottomRight', label: 'BR' },
-                          ] as const
-                        ).map((c) => (
-                          <div
-                            key={c.key}
-                            className="rounded border border-vj-border/80 bg-vj-canvas/70 p-1.5"
-                          >
-                            <div className="mb-1 text-[10px] font-medium text-vj-text-muted">
-                              {c.label}
-                            </div>
-                            <div className="grid grid-cols-2 gap-1">
-                              <input
-                                type="number"
-                                step={0.01}
-                                min={-0.5}
-                                max={1.5}
-                                aria-label={`${c.label} X`}
-                                value={mapCfg[c.key].x}
-                                onChange={(e) =>
-                                  updateCorner(c.key, 'x', Number(e.target.value))
-                                }
-                                className="w-full rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
-                              />
-                              <input
-                                type="number"
-                                step={0.01}
-                                min={-0.5}
-                                max={1.5}
-                                aria-label={`${c.label} Y`}
-                                value={mapCfg[c.key].y}
-                                onChange={(e) =>
-                                  updateCorner(c.key, 'y', Number(e.target.value))
-                                }
-                                className="w-full rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
-                              />
-                            </div>
-                          </div>
-                        ))}
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 text-[11px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(mapCfg.testPattern)}
+                            onChange={(e) =>
+                              updateMapping({
+                                enabled: e.target.checked ? true : mapCfg.enabled,
+                                testPattern: e.target.checked,
+                              })
+                            }
+                            className="vj-check"
+                          />
+                          Test Grid
+                        </label>
+                        <button
+                          type="button"
+                          onClick={addSlice}
+                          disabled={slices.length >= MAX_OUTPUT_SLICES}
+                          className="vj-btn vj-btn-ghost vj-btn-sm border border-vj-border px-2 text-[10px] text-vj-primary-text disabled:text-vj-text-faint"
+                        >
+                          + Slice
+                        </button>
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {(
-                          [
-                            { key: 'softEdgeLeft', label: 'Soft L' },
-                            { key: 'softEdgeRight', label: 'Soft R' },
-                            { key: 'softEdgeTop', label: 'Soft T' },
-                            { key: 'softEdgeBottom', label: 'Soft B' },
-                          ] as const
-                        ).map((eItem) => (
-                          <div key={eItem.key} className="flex items-center justify-between gap-1">
-                            <span className="text-[10px] text-vj-text-muted">{eItem.label}</span>
+
+                      {slices.length === 0 ? (
+                        <>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                { key: 'topLeft', label: 'TL' },
+                                { key: 'topRight', label: 'TR' },
+                                { key: 'bottomLeft', label: 'BL' },
+                                { key: 'bottomRight', label: 'BR' },
+                              ] as const
+                            ).map((c) => (
+                              <div
+                                key={c.key}
+                                className="rounded border border-vj-border/80 bg-vj-canvas/70 p-1.5"
+                              >
+                                <div className="mb-1 text-[10px] font-medium text-vj-text-muted">
+                                  {c.label}
+                                </div>
+                                <div className="grid grid-cols-2 gap-1">
+                                  <input
+                                    type="number"
+                                    step={0.01}
+                                    min={-0.5}
+                                    max={1.5}
+                                    aria-label={`${c.label} X`}
+                                    value={mapCfg[c.key].x}
+                                    onChange={(e) =>
+                                      updateCorner(c.key, 'x', Number(e.target.value))
+                                    }
+                                    className="w-full rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                  />
+                                  <input
+                                    type="number"
+                                    step={0.01}
+                                    min={-0.5}
+                                    max={1.5}
+                                    aria-label={`${c.label} Y`}
+                                    value={mapCfg[c.key].y}
+                                    onChange={(e) =>
+                                      updateCorner(c.key, 'y', Number(e.target.value))
+                                    }
+                                    className="w-full rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                { key: 'softEdgeLeft', label: 'Soft L' },
+                                { key: 'softEdgeRight', label: 'Soft R' },
+                                { key: 'softEdgeTop', label: 'Soft T' },
+                                { key: 'softEdgeBottom', label: 'Soft B' },
+                              ] as const
+                            ).map((eItem) => (
+                              <div key={eItem.key} className="flex items-center justify-between gap-1">
+                                <span className="text-[10px] text-vj-text-muted">{eItem.label}</span>
+                                <input
+                                  type="number"
+                                  step={0.01}
+                                  min={0}
+                                  max={0.4}
+                                  aria-label={eItem.label}
+                                  value={mapCfg[eItem.key]}
+                                  onChange={(e) =>
+                                    updateMapping({ [eItem.key]: Number(e.target.value) })
+                                  }
+                                  className="w-14 rounded border border-vj-border bg-vj-canvas px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[10px] text-vj-text-muted">Edge Gamma</span>
                             <input
                               type="number"
-                              step={0.01}
-                              min={0}
-                              max={0.4}
-                              aria-label={eItem.label}
-                              value={mapCfg[eItem.key]}
+                              step={0.1}
+                              min={0.5}
+                              max={3.0}
+                              aria-label="Edge Gamma"
+                              value={mapCfg.softEdgeGamma ?? 2.0}
                               onChange={(e) =>
-                                updateMapping({ [eItem.key]: Number(e.target.value) })
+                                updateMapping({ softEdgeGamma: Number(e.target.value) })
                               }
                               className="w-14 rounded border border-vj-border bg-vj-canvas px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
                             />
                           </div>
-                        ))}
-                      </div>
+                        </>
+                      ) : (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-[10px] text-vj-text-muted">
+                            <span>
+                              Slices ({slices.length}/{MAX_OUTPUT_SLICES})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => updateMapping({ slices: [] })}
+                              className="text-vj-text-muted hover:text-vj-text cursor-pointer"
+                            >
+                              Single Quad
+                            </button>
+                          </div>
+                          {slices.map((slice, idx) => (
+                            <div
+                              key={slice.id}
+                              className="space-y-1.5 rounded border border-vj-border/80 bg-vj-canvas/70 p-2"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Enable ${slice.name}`}
+                                  checked={slice.enabled}
+                                  onChange={(e) =>
+                                    updateSlice(idx, { enabled: e.target.checked })
+                                  }
+                                  className="vj-check"
+                                />
+                                <input
+                                  type="text"
+                                  aria-label={`Slice ${idx + 1} name`}
+                                  value={slice.name}
+                                  onChange={(e) =>
+                                    updateSlice(idx, { name: e.target.value })
+                                  }
+                                  className="min-w-0 flex-1 rounded border border-vj-border bg-vj-surface px-1.5 py-0.5 text-[10px] text-vj-text focus:border-vj-primary focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => removeSlice(idx)}
+                                  aria-label={`Remove ${slice.name}`}
+                                  className="rounded px-1 text-[10px] text-vj-text-muted hover:text-[#f0a43a] cursor-pointer"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 text-[10px] text-vj-text-muted">
+                                <label className="flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(slice.bypass)}
+                                    onChange={(e) =>
+                                      updateSlice(idx, { bypass: e.target.checked })
+                                    }
+                                    className="vj-check"
+                                  />
+                                  Bypass
+                                </label>
+                                <label className="flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(slice.flipX)}
+                                    onChange={(e) =>
+                                      updateSlice(idx, { flipX: e.target.checked })
+                                    }
+                                    className="vj-check"
+                                  />
+                                  Flip X
+                                </label>
+                                <label className="flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(slice.flipY)}
+                                    onChange={(e) =>
+                                      updateSlice(idx, { flipY: e.target.checked })
+                                    }
+                                    className="vj-check"
+                                  />
+                                  Flip Y
+                                </label>
+                              </div>
+                              <div className="grid grid-cols-4 gap-1">
+                                {(
+                                  [
+                                    { key: 'x', label: 'Src X' },
+                                    { key: 'y', label: 'Src Y' },
+                                    { key: 'w', label: 'Src W' },
+                                    { key: 'h', label: 'Src H' },
+                                  ] as const
+                                ).map((r) => (
+                                  <label key={r.key} className="space-y-0.5">
+                                    <span className="block text-[9px] text-vj-text-muted">
+                                      {r.label}
+                                    </span>
+                                    <input
+                                      type="number"
+                                      step={0.01}
+                                      min={r.key === 'x' || r.key === 'y' ? 0 : 0.01}
+                                      max={r.key === 'x' || r.key === 'y' ? 0.99 : 1}
+                                      aria-label={`${slice.name} ${r.label}`}
+                                      value={slice.srcRect[r.key]}
+                                      onChange={(e) =>
+                                        updateSliceRect(idx, r.key, Number(e.target.value))
+                                      }
+                                      className="w-full rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                    />
+                                  </label>
+                                ))}
+                              </div>
+                              <div className="grid grid-cols-2 gap-1">
+                                {(
+                                  [
+                                    { key: 'topLeft', label: 'TL' },
+                                    { key: 'topRight', label: 'TR' },
+                                    { key: 'bottomLeft', label: 'BL' },
+                                    { key: 'bottomRight', label: 'BR' },
+                                  ] as const
+                                ).map((c) => (
+                                  <div
+                                    key={c.key}
+                                    className="rounded border border-vj-border/60 bg-vj-surface/50 p-1"
+                                  >
+                                    <div className="mb-0.5 text-[9px] text-vj-text-muted">
+                                      {c.label}
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-1">
+                                      <input
+                                        type="number"
+                                        step={0.01}
+                                        min={-0.5}
+                                        max={1.5}
+                                        aria-label={`${slice.name} ${c.label} X`}
+                                        value={slice[c.key].x}
+                                        onChange={(e) =>
+                                          updateSliceCorner(idx, c.key, 'x', Number(e.target.value))
+                                        }
+                                        className="w-full rounded border border-vj-border bg-vj-canvas px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                      />
+                                      <input
+                                        type="number"
+                                        step={0.01}
+                                        min={-0.5}
+                                        max={1.5}
+                                        aria-label={`${slice.name} ${c.label} Y`}
+                                        value={slice[c.key].y}
+                                        onChange={(e) =>
+                                          updateSliceCorner(idx, c.key, 'y', Number(e.target.value))
+                                        }
+                                        className="w-full rounded border border-vj-border bg-vj-canvas px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                      />
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                              <div className="grid grid-cols-2 gap-1">
+                                {(
+                                  [
+                                    { key: 'softEdgeLeft', label: 'Soft L' },
+                                    { key: 'softEdgeRight', label: 'Soft R' },
+                                    { key: 'softEdgeTop', label: 'Soft T' },
+                                    { key: 'softEdgeBottom', label: 'Soft B' },
+                                  ] as const
+                                ).map((eItem) => (
+                                  <div
+                                    key={eItem.key}
+                                    className="flex items-center justify-between gap-1"
+                                  >
+                                    <span className="text-[9px] text-vj-text-muted">
+                                      {eItem.label}
+                                    </span>
+                                    <input
+                                      type="number"
+                                      step={0.01}
+                                      min={0}
+                                      max={0.4}
+                                      aria-label={`${slice.name} ${eItem.label}`}
+                                      value={slice[eItem.key] ?? 0}
+                                      onChange={(e) =>
+                                        updateSlice(idx, { [eItem.key]: Number(e.target.value) })
+                                      }
+                                      className="w-12 rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                              <div className="grid grid-cols-2 gap-1">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-[9px] text-vj-text-muted">Gamma</span>
+                                  <input
+                                    type="number"
+                                    step={0.1}
+                                    min={0.5}
+                                    max={3.0}
+                                    aria-label={`${slice.name} Edge Gamma`}
+                                    value={slice.softEdgeGamma ?? 2.0}
+                                    onChange={(e) =>
+                                      updateSlice(idx, { softEdgeGamma: Number(e.target.value) })
+                                    }
+                                    className="w-12 rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-[9px] text-vj-text-muted">Bright</span>
+                                  <input
+                                    type="number"
+                                    step={0.05}
+                                    min={0}
+                                    max={2.0}
+                                    aria-label={`${slice.name} Brightness`}
+                                    value={slice.brightness ?? 1.0}
+                                    onChange={(e) =>
+                                      updateSlice(idx, { brightness: Number(e.target.value) })
+                                    }
+                                    className="w-12 rounded border border-vj-border bg-vj-surface px-1 py-0.5 font-mono text-[10px] tabular-nums text-vj-text focus:border-vj-primary focus:outline-none"
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

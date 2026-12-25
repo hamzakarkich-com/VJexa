@@ -1,8 +1,8 @@
 # VJexa Native Engine Roadmap
 
-Concise status of the hybrid WebView2 / Rust / Direct3D 11 engine in **VJexa** (`v0.2.2`).
+Status of the hybrid WebView2 / Rust / Direct3D 11 engine in **VJexa** (`v0.2.2`).
 
-## Implemented in Repository (Zero Extra C-FFI Dependencies)
+## Implemented & Active (Phases 0–2)
 
 | Area | Status | Notes |
 | --- | --- | --- |
@@ -13,18 +13,26 @@ Concise status of the hybrid WebView2 / Rust / Direct3D 11 engine in **VJexa** (
 | **Instanced D3D11 Audio Visualizer** | Implemented | Structured-buffer `DrawInstanced` HLSL pass (`waveform`, `bars`, `circle`, `mirror-bars`) with premultiplied alpha blending and graceful fallback when shader init fails. |
 | **Pure-Rust Audio & FFT Pipeline Seam** | Implemented | `AudioFrameSource` trait, bounded `AudioRingBuffer`, gain/mute math, drift estimator, zero-alloc radix-2 Cooley-Tukey `RealtimeFftAnalyzer` + beat onset detector feeding `VisualizerQuadInstance` draw batches. |
 | **Audio-Reactive Modulation Matrix** | Implemented | Backward-compatible `AudioModConfig` (`bass`/`mid`/`high`/`energy`/`beat`) modulating opacity, scale, rotation, hue shift, and RGB split across WebGL, Canvas2D, and D3D11 sync payloads. |
-| **4-Corner Homography Output Mapping** | Implemented | Pure projective 3x3 homography + inverse solver in both TypeScript (`outputMapping.ts`) and Rust (`output_mapping.rs`) with degenerate/collinear/concave/NaN guards. D3D11 offscreen warp pass + soft edges (exact bypass when disabled/identity) and WebView2 CSS `matrix3d(...)` fallback. |
-| **Declarative Overlay Contract** | Implemented | `requires_webview2_overlay = true` for `camera`, `text`, animated `.gif`, non-local/data/blob URLs, and `!visualizer_shader_ready`. `NativeTextOverlaySpec` defines the schema for future DirectWrite rendering. |
-| **ProjectData v2 Backward Compatibility** | Implemented | All new fields (`effects` extensions, `audioMod`, `outputMapping`) are optional with exact no-op defaults so legacy `.vjexa` projects load unchanged. |
+| **Pro Multi-Slice Output Mapping & Test Grid** | Implemented | Up to 8 output slices (`srcRect` crop, 4-corner homography quad, soft-edge gamma curve, brightness, flip X/Y, bypass) plus built-in alignment **Test Grid** pattern in both D3D11 HLSL and WebView2 fallback. Backward-compatible with legacy single-quad `ProjectData v2`. |
+| **Declarative Overlay Contract** | Implemented | `requires_webview2_overlay = true` for `camera`, `text`, animated `.gif`, non-local/data/blob URLs, and `!visualizer_shader_ready`. |
+| **ProjectData v2 Backward Compatibility** | Implemented | All Phase 2–4 settings (`effects`, `audioMod`, `outputMapping.slices`, `spoutEnabled`, `ndiEnabled`) are optional with exact no-op/disabled defaults. |
 
-## Future Milestones (Require Windows CI / Native SDK / C-FFI Crates)
+## Feature-Gated Native Seams (Phases 3–4, Awaiting Windows CI & Hardware Validation)
 
-These items are intentionally **not** added yet because building/linking them requires Windows CI, the Windows SDK, or external native libraries:
+All optional crates/COM bindings stay behind Cargo features (`default = []`) so default CI builds remain green until verified on Windows CI + GPU hardware:
 
-1. **Native Audio Capture & Playback (`cpal` / WASAPI)** — Implement `AudioFrameSource` against WASAPI loopback / microphone capture and drive low-latency native audio output, replacing the WebView2 `<audio>` master clock once validated on Windows hardware.
-2. **In-Process Container Demux & Software Decode (`symphonia` / `libav`)** — Replace FFmpeg subprocess pipes with in-process demuxing/decoding to reduce startup latency and eliminate external binary management.
-3. **Hardware Video Decode (`D3D11VA` / `MediaFoundation`)** — Zero-copy `NV12` `ID3D11Texture2D` decode straight into the D3D11 compositor SRV.
-4. **Live Performance Codecs (`HAP` / `DXV`)** — Direct BC1/BC3/BC7 GPU texture streaming for multi-layer 4K playback.
-5. **Native Text Rendering (`DirectWrite` / `Direct2D`)** — Render `NativeTextOverlaySpec` directly onto a D3D11 texture without WebView2 fallback.
-6. **External Video I/O (`Spout2` / `NDI`)** — Shared-handle GPU texture send/receive for Resolume, TouchDesigner, OBS, and networked stage rigs.
-7. **Code Signing & Release Automation (`SignPath`)** — Automated Windows installer signing and updater verification in release CI.
+| Feature Flag | Module | Status | Notes |
+| --- | --- | --- | --- |
+| `native-audio` | `native_audio_backend.rs` | Seam Ready | `cpal` + `symphonia` WASAPI decode/output reusing `AudioRingBuffer` and zero-alloc callback path; automatic WebView2 `<audio>` fallback. |
+| `native-directwrite` | `text_overlay_dwrite.rs` | Seam Ready | Direct2D/DirectWrite COM text rasterization for `NativeTextOverlaySpec` with deterministic cache keys. |
+| `d3d11va-mf` | `d3d11va_decoder.rs` | Seam Ready | Zero-copy D3D11VA hardware decode pool budgets per `GpuClass`, loop/reverse/bounce frame math, BPM trigger quantization, and Media Foundation activation seam (falls back to FFmpeg pipe). |
+| `hap` | `hap_decoder.rs` | Parser Ready | Pure-Rust, zero-`unsafe` HAP / HAP Alpha / HAP Q section header parser + bounds-checked Snappy block decompressor for direct `BC1_UNORM`/`BC3_UNORM` D3D11 uploads. |
+| `spout` | `video_io.rs` | Seam Ready | DXGI shared-handle Spout2 sender toggle (disabled by default in Output settings). |
+| `ndi` | `video_io.rs` | Seam Ready | Dynamic `Processing.NDI.Lib.x64.dll` runtime discovery loader (disabled by default; never bundles proprietary NDI SDK binaries). |
+
+## Release Hardening, Benchmarks & Known Limitations
+
+- **Benchmark Harness (`bench_harness.rs`):** Headless, non-UI soak-test harness (`#[ignore]` test `soak_4x_1080p60_harness`) reporting measured avg/p95/p99/max frame times, dropped frames, and estimated VRAM. Run on Windows hardware via `cargo test --manifest-path src-tauri/Cargo.toml soak_4x_1080p60_harness -- --ignored --nocapture`.
+- **Deterministic Cargo Builds (`Cargo.lock`):** `.github/workflows/build.yml` automatically passes `--locked` whenever `src-tauri/Cargo.lock` is present. Commit a verified `src-tauri/Cargo.lock` generated on Windows CI.
+- **SignPath Foundation Signing:** `.github/workflows/build.yml` already integrates `signpath/github-action-submit-signing-request@v3`, Authenticode verification (`Get-AuthenticodeSignature`), checksum regeneration, and Tauri updater `.sig` re-signing matching `CODE_SIGNING_POLICY.md`. Signing remains skipped until SignPath Foundation approval and `SIGNPATH_API_TOKEN` / `SIGNPATH_ORGANIZATION_ID` are configured in GitHub Actions.
+- **Known Limitations:** Real GPU zero-copy D3D11VA decoding, live Spout2/NDI streaming, `cargo test --locked`, and hardware 4× 1080p60 soak timings require Windows CI and physical Windows GPU hardware to execute and finalize.

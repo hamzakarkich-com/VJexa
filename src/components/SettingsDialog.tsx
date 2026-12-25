@@ -572,6 +572,71 @@ export function SettingsDialog({
               </div>
             </div>
           </label>
+
+          <div className="space-y-3 rounded-lg border border-vj-border bg-vj-canvas p-3.5">
+            <div>
+              <div className="text-[12px] font-medium text-vj-text">
+                External Video I/O (Windows)
+              </div>
+              <div className="mt-0.5 text-[11px] text-vj-text-muted">
+                Optional zero-copy output sharing preferences for Spout2 and NDI (disabled by default; requires compatible Windows build/runtime).
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <label className="flex items-center gap-2.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draftSettings.spoutEnabled)}
+                  onChange={(e) =>
+                    setDraftSettings((s) => ({ ...s, spoutEnabled: e.target.checked }))
+                  }
+                  className="vj-check shrink-0"
+                />
+                Spout2 Sender (DXGI shared texture)
+              </label>
+              {draftSettings.spoutEnabled && (
+                <input
+                  type="text"
+                  maxLength={64}
+                  aria-label="Spout2 sender name"
+                  placeholder="VJexa Output"
+                  value={draftSettings.spoutSenderName ?? 'VJexa Output'}
+                  onChange={(e) =>
+                    setDraftSettings((s) => ({ ...s, spoutSenderName: e.target.value }))
+                  }
+                  className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
+                />
+              )}
+            </div>
+
+            <div className="space-y-2 border-t border-vj-border/70 pt-2.5">
+              <label className="flex items-center gap-2.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draftSettings.ndiEnabled)}
+                  onChange={(e) =>
+                    setDraftSettings((s) => ({ ...s, ndiEnabled: e.target.checked }))
+                  }
+                  className="vj-check shrink-0"
+                />
+                NDI Sender (uses installed NDI runtime)
+              </label>
+              {draftSettings.ndiEnabled && (
+                <input
+                  type="text"
+                  maxLength={64}
+                  aria-label="NDI sender name"
+                  placeholder="VJexa Output"
+                  value={draftSettings.ndiSenderName ?? 'VJexa Output'}
+                  onChange={(e) =>
+                    setDraftSettings((s) => ({ ...s, ndiSenderName: e.target.value }))
+                  }
+                  className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
+                />
+              )}
+            </div>
+          </div>
         </div>
       )}
 

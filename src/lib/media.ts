@@ -214,6 +214,10 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   audioInputSensitivity: 1.0,
   askAudioDeviceOnStart: true,
   outputMapping: { ...DEFAULT_OUTPUT_MAPPING },
+  spoutEnabled: false,
+  spoutSenderName: 'VJexa Output',
+  ndiEnabled: false,
+  ndiSenderName: 'VJexa Output',
 };
 
 const PREFS_KEY = 'vjexa_preferences_v2';
@@ -1064,6 +1068,16 @@ export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): 
     askAudioDeviceOnStart:
       typeof s.askAudioDeviceOnStart === 'boolean' ? s.askAudioDeviceOnStart : true,
     outputMapping: normalizeOutputMapping(s.outputMapping),
+    spoutEnabled: Boolean(s.spoutEnabled),
+    spoutSenderName:
+      typeof s.spoutSenderName === 'string' && s.spoutSenderName.trim()
+        ? s.spoutSenderName.trim().slice(0, 64)
+        : 'VJexa Output',
+    ndiEnabled: Boolean(s.ndiEnabled),
+    ndiSenderName:
+      typeof s.ndiSenderName === 'string' && s.ndiSenderName.trim()
+        ? s.ndiSenderName.trim().slice(0, 64)
+        : 'VJexa Output',
   };
 }
 

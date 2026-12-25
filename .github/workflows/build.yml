@@ -111,10 +111,13 @@ jobs:
         working-directory: src-tauri
         shell: pwsh
         run: |
-          if (-not (Test-Path "Cargo.lock")) {
-            Write-Warning "src-tauri/Cargo.lock is missing — running unlocked Cargo resolution."
+          if (Test-Path "Cargo.lock") {
+            Write-Host "src-tauri/Cargo.lock found — running deterministic locked tests."
+            cargo test --locked
+          } else {
+            Write-Warning "src-tauri/Cargo.lock is missing — running unlocked Cargo resolution. Commit Cargo.lock from a verified Windows CI run to enable --locked."
+            cargo test
           }
-          cargo test
 
       - name: Download, verify & stage bundled LGPL FFmpeg (Windows x64)
         shell: pwsh

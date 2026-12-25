@@ -441,7 +441,7 @@ mod win_impl {
     };
     use crate::native_engine::layer_pool::NativeLayerBinding;
     use crate::native_engine::output_mapping::{
-        build_mapping_constants, OutputMappingConstants, OUTPUT_MAPPING_PS_HLSL,
+        build_slice_mapping_constants, OutputMappingConstants, OUTPUT_MAPPING_PS_HLSL,
         OUTPUT_MAPPING_VS_HLSL,
     };
     use crate::native_engine::queue::{poll_next_frame_paced, DecodedFrame, PresentationClock};
@@ -1389,8 +1389,7 @@ mod win_impl {
             let Some(mp) = self.mapping_pass.as_ref() else {
                 return Ok(());
             };
-            let cb = build_mapping_constants(mapping);
-            write_constant_buffer(&self.context, &mp.cb_mapping, &cb).map_err(|e| (false, e))?;
+            let slices = mapping.resolve_active_slices();
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -1416,8 +1415,23 @@ mod win_impl {
                     .PSSetShaderResources(0, Some(&[Some(scene_srv.clone())]));
                 self.context
                     .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-                self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
-                self.context.Draw(4, 0);
+                // Use additive blending across multiple overlapping slices so gamma-curved soft edges sum cleanly.
+                let blend = if slices.len() > 1 {
+                    &self.blend_add
+                } else {
+                    &self.blend_normal
+                };
+                self.context.OMSetBlendState(Some(blend), None, 0xFFFF_FFFF);
+            }
+            for slice in &slices {
+                let cb = build_slice_mapping_constants(slice, mapping.test_pattern);
+                write_constant_buffer(&self.context, &mp.cb_mapping, &cb)
+                    .map_err(|e| (false, e))?;
+                unsafe {
+                    self.context.Draw(4, 0);
+                }
+            }
+            unsafe {
                 // Clear SRV slot so next frame can bind scene texture as RTV without hazard warning.
                 self.context.PSSetShaderResources(0, Some(&[None]));
             }

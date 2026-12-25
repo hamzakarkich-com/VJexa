@@ -7,16 +7,22 @@
 
 pub mod audio_engine;
 pub mod audio_pipeline;
+pub mod bench_harness;
 pub mod compositor;
 pub mod d3d11_backend;
 pub mod d3d11_renderer;
+pub mod d3d11va_decoder;
 pub mod decoder;
 pub mod fft;
+pub mod hap_decoder;
 pub mod image_loader;
 pub mod layer_pool;
+pub mod native_audio_backend;
 pub mod output_mapping;
 pub mod queue;
 pub mod runtime;
+pub mod text_overlay_dwrite;
+pub mod video_io;
 pub mod visualizer_native;
 
 use compositor::{CompositorSurface, GpuTexturePool};
