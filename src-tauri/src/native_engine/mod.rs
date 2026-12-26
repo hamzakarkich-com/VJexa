@@ -482,10 +482,11 @@ impl NativeEngineManager {
         guard.config.prefer_hw_decode = mode.prefer_hw_decode(guard.config.gpu_class);
         let hw = guard.config.prefer_hw_decode;
 
+        let gpu_class = guard.config.gpu_class;
         if matches!(mode, ComputeMode::Cpu) {
             guard.d3d11va_pool.reconfigure_for_gpu(GpuClass::Software);
         } else {
-            guard.d3d11va_pool.reconfigure_for_gpu(guard.config.gpu_class);
+            guard.d3d11va_pool.reconfigure_for_gpu(gpu_class);
         }
 
         if let Some(presenter) = guard.presenter.as_ref() {

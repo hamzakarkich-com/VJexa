@@ -1980,9 +1980,11 @@ mod win_impl {
             if w == self.width && h == self.height && self.rtv.is_some() {
                 return Ok(());
             }
-            if let Some(sc) = self.swap_chain.as_ref() {
+            if self.swap_chain.is_some() {
                 // Release shared Spout2 handles and NDI staging textures before resizing buffers.
                 self.release_external_io();
+            }
+            if let Some(sc) = self.swap_chain.as_ref() {
                 unsafe {
                     self.context.OMSetRenderTargets(None, None);
                     self.rtv = None;
@@ -2668,7 +2670,6 @@ mod win_impl {
             let mut layer_clocks: HashMap<String, PresentationClock> = HashMap::new();
             let mut use_multi_layer = false;
             let mut blackout = false;
-            let mut loop_mode = LoopMode::Forward;
             let mut params = LayerRenderParams::default();
             let mut output_mapping = OutputMappingConfig::default();
             let mut external_io_cfg = ExternalVideoIoConfig::default();
@@ -2997,9 +2998,8 @@ mod win_impl {
                             }
                         }
                         PresenterCommand::SetLoopMode(mode) => {
-                            loop_mode = mode;
                             if let Ok(mut s) = status.lock() {
-                                s.loop_mode = loop_mode;
+                                s.loop_mode = mode;
                             }
                             if lifecycle.visible {
                                 dirty = true;
