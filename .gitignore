@@ -10,3 +10,12 @@ dist/
 public/assets/aistudio/
 bun.lock
 src-tauri/resources/ffmpeg/
+
+# Android signing & build outputs
+*.jks
+*.keystore
+signing_key.txt
+android/app/build/
+android/.gradle/
+android/local.properties
+out/android/
