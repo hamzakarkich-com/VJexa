@@ -1,37 +1,9 @@
-name: Google Play Android
+name: Build and Sign Android App (APK & AAB)
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "android/**"
-      - "capacitor.config.ts"
-      - "src/components/MobileStudio.tsx"
-      - "src/components/SceneCanvas.tsx"
-      - "src/engine/**"
-      - "src/lib/remoteProtocol.ts"
-      - "src/lib/media.ts"
-      - "src/lib/tauriBridge.ts"
-      - "src/main.tsx"
-      - "src/index.css"
-      - "index.html"
-      - "package.json"
-      - "package-lock.json"
-      - "scripts/patch-android.mjs"
-      - "scripts/optimize-android-bundle.mjs"
-      - ".github/workflows/android.yml"
-    tags:
-      - "v*.*.*"
-  pull_request:
-    branches: [main]
-    paths:
-      - "android/**"
-      - "capacitor.config.ts"
-      - "src/components/MobileStudio.tsx"
-      - "src/lib/remoteProtocol.ts"
-      - "scripts/patch-android.mjs"
-      - "scripts/optimize-android-bundle.mjs"
-      - ".github/workflows/android.yml"
+    branches: ["main"]
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       publish_to_play_store:
@@ -52,18 +24,19 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
-  android-capacitor:
+  build-android:
     name: Build VJexa Android (APK & AAB)
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source
+      - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Set up Node.js
@@ -80,9 +53,16 @@ jobs:
           if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
+          if [ -d "${SDK_ROOT}/build-tools" ]; then
+            LATEST_BT="$(ls -1 "${SDK_ROOT}/build-tools" | sort -V | tail -n 1)"
+            if [ -n "$LATEST_BT" ]; then
+              echo "BUILD_TOOLS_VERSION=${LATEST_BT}" >> "$GITHUB_ENV"
+              echo "Detected Android build-tools: ${LATEST_BT}"
+            fi
+          fi
 
-      - name: Install dependencies
-        run: npm install
+      - name: Install npm dependencies
+        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
 
       - name: Resolve Android version
         id: ver
@@ -118,28 +98,37 @@ jobs:
             npx cap add android
           fi
 
-      - name: Set up Java 21
+      - name: Set up JDK 21
         uses: actions/setup-java@v5
         with:
-          distribution: temurin
           java-version: "21"
-          cache: gradle
+          distribution: "zulu"
+          cache: "gradle"
 
-      - name: Generate app icons and splash screen
+      - name: Generate App Icons & Splash Screens
         run: |
           mkdir -p assets
           npx -y sharp-cli --input public/assets/logo.png --output assets/icon-only.png resize 1024 1024
           npx -y sharp-cli --input public/assets/logo.png --output assets/icon-foreground.png resize 1024 1024
           npx -y sharp-cli --input public/assets/logo.png --output assets/icon-background.png resize 1024 1024
           npx -y sharp-cli --input public/assets/logo.png --output assets/splash.png resize 2732 2732 --fit contain --background "#0d0f12"
+          npx -y sharp-cli --input public/assets/logo.png --output assets/splash-dark.png resize 2732 2732 --fit contain --background "#0d0f12"
           npx -y @capacitor/assets generate --android --iconBackgroundColor "#15171b" --splashBackgroundColor "#0d0f12" || echo "Icon generation skipped"
+          rm -rf android/app/src/main/res/drawable-land* android/app/src/main/res/drawable-night* android/app/src/main/res/drawable-*-night*
+          for f in android/app/src/main/res/drawable*/splash.png; do
+            [ -f "$f" ] || continue
+            npx -y sharp-cli -i "$f" -o "${f%.png}.webp" -f webp -q 82
+            rm -f "$f"
+          done
 
-      - name: Sync and optimize Android bundle
+      - name: Sync web assets to Android
+        run: npx cap sync android
+
+      - name: Configure Android Manifest, Version & Bundle
         env:
           BUILD_VER: ${{ steps.ver.outputs.build_ver }}
           VERSION_CODE: ${{ steps.ver.outputs.version_code }}
         run: |
-          npx cap sync android
           node scripts/patch-android.mjs
           node scripts/optimize-android-bundle.mjs
 
@@ -169,10 +158,15 @@ jobs:
             echo "::warning::GOOGLE_PLAY_SERVICE_ACCOUNT_JSON secret missing or empty; skipping Play upload."
           fi
 
-      - name: Build release APK and AAB
+      - name: Build release APK
         if: steps.signing.outputs.can_sign == 'true'
         working-directory: android
-        run: ./gradlew assembleRelease bundleRelease --no-daemon
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Build release AAB
+        if: steps.signing.outputs.can_sign == 'true'
+        working-directory: android
+        run: ./gradlew bundleRelease --no-daemon
 
       - name: Sign release APK
         if: steps.signing.outputs.can_sign == 'true'
@@ -184,8 +178,6 @@ jobs:
           alias: ${{ secrets.KEY_ALIAS }}
           keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
           keyPassword: ${{ secrets.KEY_PASSWORD }}
-        env:
-          BUILD_TOOLS_VERSION: "34.0.0"
 
       - name: Sign release AAB
         if: steps.signing.outputs.can_sign == 'true'
@@ -197,47 +189,36 @@ jobs:
           alias: ${{ secrets.KEY_ALIAS }}
           keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
           keyPassword: ${{ secrets.KEY_PASSWORD }}
-        env:
-          BUILD_TOOLS_VERSION: "34.0.0"
 
       - name: Build debug APK
         if: steps.signing.outputs.can_sign != 'true'
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Stage APK and AAB packages
+      - name: Prepare Release Artifacts
         env:
           BUILD_VER: ${{ steps.ver.outputs.build_ver }}
           CAN_SIGN: ${{ steps.signing.outputs.can_sign }}
           SIGNED_APK: ${{ steps.sign_apk.outputs.signedReleaseFile }}
           SIGNED_AAB: ${{ steps.sign_aab.outputs.signedReleaseFile }}
         run: |
-          mkdir -p out/android
+          mkdir -p release-builds
           if [ "$CAN_SIGN" = "true" ]; then
-            cp "$SIGNED_APK" "out/android/VJexa-${BUILD_VER}.apk"
-            cp "$SIGNED_AAB" "out/android/VJexa-${BUILD_VER}.aab"
-            keytool -printcert -jarfile "out/android/VJexa-${BUILD_VER}.apk" > out/android/sha-fingerprint.txt || true
-            grep -i "SHA256:" out/android/sha-fingerprint.txt || true
+            cp "$SIGNED_APK" "release-builds/VJexa-${BUILD_VER}.apk"
+            cp "$SIGNED_AAB" "release-builds/VJexa-${BUILD_VER}.aab"
+            keytool -printcert -jarfile "release-builds/VJexa-${BUILD_VER}.apk" > release-builds/sha1-keys.txt || true
+            grep -E "SHA1:|SHA256:" release-builds/sha1-keys.txt || true
           else
-            cp android/app/build/outputs/apk/debug/app-debug.apk "out/android/VJexa-${BUILD_VER}-debug.apk"
+            cp android/app/build/outputs/apk/debug/app-debug.apk "release-builds/VJexa-${BUILD_VER}-debug.apk"
           fi
-          ls -lh out/android
+          ls -lh release-builds
 
-      - name: Upload APK artifact
+      - name: Upload Android artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VJexa-Android-APK
-          path: out/android/*.apk
-          retention-days: 14
-          if-no-files-found: error
-
-      - name: Upload AAB artifact
-        if: steps.signing.outputs.can_sign == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: VJexa-Android-AAB
-          path: out/android/*.aab
-          retention-days: 14
+          name: VJexa-Android
+          path: release-builds/
+          retention-days: 7
           if-no-files-found: error
 
       - name: Publish AAB to Google Play Console
@@ -249,7 +230,7 @@ jobs:
         with:
           serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
           packageName: com.vjexa.app
-          releaseFiles: out/android/*.aab
+          releaseFiles: release-builds/*.aab
           track: ${{ github.event_name == 'workflow_dispatch' && inputs.play_track || 'internal' }}
           status: completed
 
@@ -258,5 +239,29 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          files: out/android/*.apk
+          files: release-builds/*.apk
           fail_on_unmatched_files: false
+
+  cleanup-old-runs:
+    needs: build-android
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep only the latest 2 workflow runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_IDS=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow "android.yml" \
+            --limit 20 \
+            --json databaseId \
+            --jq '.[2:] | .[].databaseId')
+          if [ -z "$RUN_IDS" ]; then
+            echo "No old runs to delete."
+            exit 0
+          fi
+          for id in $RUN_IDS; do
+            echo "Deleting old workflow run: $id"
+            gh run delete "$id" --repo "${{ github.repository }}" || true
+          done
