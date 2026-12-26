@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy – VJexa</title>
+    <meta
+      name="description"
+      content="VJexa privacy policy for the Windows desktop app, Microsoft Store edition, and web preview. No accounts, no ads, no personal telemetry, and local-only camera and audio processing."
+    />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://vjexa.pages.dev/privacy.html" />
+    <link rel="icon" type="image/png" href="/assets/logo.png" />
+    <meta name="theme-color" content="#080d14" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="VJexa" />
+    <meta property="og:url" content="https://vjexa.pages.dev/privacy.html" />
+    <meta property="og:title" content="Privacy Policy – VJexa" />
+    <meta
+      property="og:description"
+      content="No accounts, no ads, and no personal telemetry. Learn how VJexa handles local media, optional camera and microphone input, and updates."
+    />
+    <meta property="og:image" content="https://vjexa.pages.dev/assets/og-banner.jpg" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Privacy Policy – VJexa" />
+    <meta
+      name="twitter:description"
+      content="No accounts, no ads, and no personal telemetry. Learn how VJexa handles local media, optional camera and microphone input, and updates."
+    />
+    <meta name="twitter:image" content="https://vjexa.pages.dev/assets/og-banner.jpg" />
+
+    <style>
+      :root {
+        --bg: #080d14;
+        --surface: #0e1621;
+        --border: #1e2a3a;
+        --border-strong: #2d3d52;
+        --text: #edf2f7;
+        --text-secondary: #b9c5d6;
+        --text-muted: #8896ab;
+        --cyan: #2fc4d9;
+        --cyan-hover: #53d3e5;
+        --amber: #f0a43a;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background-color: var(--bg);
+        color: var(--text);
+        font-family: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        line-height: 1.65;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .brand-line {
+        height: 2px;
+        width: 100%;
+        background: linear-gradient(90deg, var(--cyan) 0%, var(--amber) 100%);
+      }
+
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        border-bottom: 1px solid var(--border);
+        background-color: rgba(8, 13, 20, 0.94);
+        backdrop-filter: blur(8px);
+      }
+
+      .header-inner {
+        max-width: 860px;
+        margin: 0 auto;
+        padding: 0 24px;
+        height: 64px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        text-decoration: none;
+        color: var(--text);
+        font-weight: 700;
+        font-size: 16px;
+        white-space: nowrap;
+      }
+
+      .brand img {
+        width: 28px;
+        height: 28px;
+        border-radius: 6px;
+        object-fit: contain;
+      }
+
+      .back-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 38px;
+        padding: 0 14px;
+        border: 1px solid var(--border-strong);
+        border-radius: 6px;
+        color: var(--text);
+        text-decoration: none;
+        font-size: 13px;
+        font-weight: 500;
+        white-space: nowrap;
+        transition: border-color 150ms ease, color 150ms ease;
+      }
+
+      .back-link:hover {
+        border-color: var(--cyan);
+        color: var(--cyan-hover);
+      }
+
+      .back-link:focus-visible,
+      a:focus-visible {
+        outline: 2px solid var(--cyan);
+        outline-offset: 2px;
+      }
+
+      main {
+        max-width: 860px;
+        margin: 0 auto;
+        padding: 48px 24px 64px;
+      }
+
+      .meta {
+        font-size: 13px;
+        color: var(--text-muted);
+        margin-bottom: 12px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(2rem, 4vw, 2.75rem);
+        line-height: 1.12;
+        letter-spacing: -0.02em;
+        color: var(--text);
+      }
+
+      .lead {
+        margin: 16px 0 0;
+        max-width: 66ch;
+        font-size: 16px;
+        color: var(--text-secondary);
+      }
+
+      .summary {
+        margin-top: 32px;
+        padding: 20px 24px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background-color: var(--surface);
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        gap: 16px;
+      }
+
+      .summary-item strong {
+        display: block;
+        font-size: 14px;
+        color: var(--cyan-hover);
+      }
+
+      .summary-item span {
+        display: block;
+        margin-top: 4px;
+        font-size: 13px;
+        color: var(--text-secondary);
+      }
+
+      section {
+        margin-top: 36px;
+        padding-top: 28px;
+        border-top: 1px solid var(--border);
+      }
+
+      h2 {
+        margin: 0 0 12px;
+        font-size: 20px;
+        letter-spacing: -0.01em;
+        color: var(--text);
+      }
+
+      p {
+        margin: 0 0 14px;
+        max-width: 72ch;
+        font-size: 15px;
+        color: var(--text-secondary);
+      }
+
+      ul {
+        margin: 8px 0 14px;
+        padding-left: 20px;
+        max-width: 72ch;
+        color: var(--text-secondary);
+        font-size: 15px;
+      }
+
+      li {
+        margin-bottom: 8px;
+      }
+
+      a {
+        color: var(--cyan-hover);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+        text-decoration-color: rgba(47, 196, 217, 0.4);
+      }
+
+      a:hover {
+        color: var(--text);
+        text-decoration-color: var(--cyan);
+      }
+
+      code {
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 13px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        color: var(--text);
+      }
+
+      footer {
+        border-top: 1px solid var(--border);
+        padding: 28px 24px 40px;
+      }
+
+      .footer-inner {
+        max-width: 860px;
+        margin: 0 auto;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        font-size: 13px;
+        color: var(--text-muted);
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 20px;
+      }
+
+      .footer-links a {
+        color: var(--text-secondary);
+        text-decoration: none;
+      }
+
+      .footer-links a:hover {
+        color: var(--cyan-hover);
+        text-decoration: underline;
+      }
+
+      @media (max-width: 600px) {
+        .header-inner {
+          padding: 0 16px;
+        }
+        main {
+          padding: 36px 16px 48px;
+        }
+        .summary {
+          padding: 16px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand-line"></div>
+      <div class="header-inner">
+        <a href="/" class="brand">
+          <img src="/assets/logo.png" alt="VJexa logo" />
+          <span>VJexa</span>
+        </a>
+        <a href="/" class="back-link">&larr; Back to VJexa</a>
+      </div>
+    </header>
+
+    <main>
+      <p class="meta">Effective date: December 26, 2026 · Applies to VJexa Desktop, Microsoft Store (MSIX), and Web Preview</p>
+      <h1>Privacy Policy</h1>
+      <p class="lead">
+        VJexa is free, open-source live VJ software designed to work locally and offline-first.
+        We do not require accounts, run ads, sell data, or collect personal telemetry.
+      </p>
+
+      <div class="summary" role="region" aria-label="Privacy summary">
+        <div class="summary-item">
+          <strong>No accounts or ads</strong>
+          <span>Use VJexa immediately with no sign-up, login, or tracking cookies.</span>
+        </div>
+        <div class="summary-item">
+          <strong>No personal telemetry</strong>
+          <span>No analytics SDKs, crash-reporting trackers, or usage profiling.</span>
+        </div>
+        <div class="summary-item">
+          <strong>On-device media only</strong>
+          <span>Camera, microphone, clips, and projects stay strictly on your PC.</span>
+        </div>
+      </div>
+
+      <section>
+        <h2>1. Information We Collect</h2>
+        <p>
+          VJexa does not collect, store on external servers, or transmit personal information such as
+          your name, email address, location, device identifiers, or usage history.
+        </p>
+        <p>
+          All media libraries, decks, clips, project files, MIDI controller mappings, display output
+          settings, and autosave recovery records are created and stored locally on your device.
+        </p>
+      </section>
+
+      <section>
+        <h2>2. Optional Camera &amp; Microphone Access</h2>
+        <p>
+          Camera and microphone access are strictly optional and disabled until you explicitly allow
+          them through VJexa&rsquo;s permission prompt (and Windows / browser system permissions).
+        </p>
+        <ul>
+          <li>
+            <strong>Live camera input:</strong> Video frames are rendered directly on-device as a
+            live visual layer and are never recorded, saved, or uploaded.
+          </li>
+          <li>
+            <strong>Microphone / Line-In / Stereo Mix:</strong> Audio samples are analyzed locally
+            in real time (FFT / amplitude levels) to drive music visualizers, Tap BPM, and
+            audio-reactive modulation. Audio is never recorded, stored, or sent over the network.
+          </li>
+          <li>
+            You can revoke camera or microphone permission at any time in VJexa Settings or in
+            Windows Privacy &amp; Security settings.
+          </li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>3. Local Files, Projects &amp; MIDI Data</h2>
+        <p>
+          When you import videos, images, audio tracks, or folders, VJexa reads them directly from
+          your local disk (and uses bundled local LGPL <code>ffmpeg</code> / <code>ffprobe</code>
+          tools for thumbnail generation and metadata probing). Your media files and saved
+          <code>.json</code> project files never leave your computer.
+        </p>
+        <p>
+          MIDI controller inputs (Web MIDI API) are handled locally to map pads, knobs, and faders
+          to VJ controls.
+        </p>
+      </section>
+
+      <section>
+        <h2>4. Minimal Optional Network Access</h2>
+        <p>
+          VJexa works completely offline. Network requests only occur in the following limited cases:
+        </p>
+        <ul>
+          <li>
+            <strong>Release &amp; announcement checks:</strong> Checking
+            <code>vjexa.pages.dev</code> or <code>github.com/hamzakarkich/VJexa</code> for the
+            latest public release metadata and optional announcement config.
+          </li>
+          <li>
+            <strong>Portable FFmpeg download (opt-in):</strong> If you use the Portable executable
+            without bundled FFmpeg and click to download it in Settings, VJexa fetches verified
+            static LGPL binaries over HTTPS and checks their SHA-256 hash locally.
+          </li>
+          <li>
+            <strong>User-opened remote URLs:</strong> If you intentionally paste or open an
+            external media URL or click an external link (such as GitHub or the Microsoft Store),
+            your device connects directly to that destination under that service&rsquo;s privacy
+            policy.
+          </li>
+        </ul>
+        <p>
+          The static website (<code>vjexa.pages.dev</code>) is hosted on Cloudflare Pages and does
+          not set tracking cookies or run third-party advertising scripts. Standard web server
+          security logs are handled by Cloudflare under its privacy policy.
+        </p>
+      </section>
+
+      <section>
+        <h2>5. Microsoft Store Edition &amp; Updates</h2>
+        <p>
+          The Microsoft Store (MSIX) edition of VJexa disables the in-app self-updater in
+          accordance with Microsoft Store policy. Installation, licensing, and updates are managed
+          directly by the Microsoft Store under Microsoft&rsquo;s privacy terms.
+        </p>
+        <p>
+          Direct GitHub installer editions (<code>Setup.exe</code> and <code>.msi</code>) include
+          optional HTTPS update checking with cryptographic signature verification when release
+          signing is configured.
+        </p>
+      </section>
+
+      <section>
+        <h2>6. Data Retention &amp; Deletion</h2>
+        <p>
+          Because VJexa stores data only on your device, you remain in complete control of it:
+        </p>
+        <ul>
+          <li>Delete saved projects, thumbnails, or settings directly from your computer.</li>
+          <li>Clear site storage in your browser to remove Web Preview state.</li>
+          <li>Uninstall VJexa from Windows Settings to remove the application binaries.</li>
+        </ul>
+        <p>We hold no server-side personal data associated with your use of VJexa.</p>
+      </section>
+
+      <section>
+        <h2>7. Children&rsquo;s Privacy</h2>
+        <p>
+          VJexa does not knowingly collect personal information from anyone, including children
+          under the age of 13, because the app collects no personal information at all.
+        </p>
+      </section>
+
+      <section>
+        <h2>8. Changes to This Policy</h2>
+        <p>
+          If VJexa&rsquo;s privacy practices ever change, this page and the repository source will
+          be updated with a revised effective date before new data practices take effect. Because
+          VJexa is open source, you can inspect the full codebase on
+          <a href="https://github.com/hamzakarkich/VJexa" target="_blank" rel="noopener noreferrer">GitHub</a>.
+        </p>
+      </section>
+
+      <section>
+        <h2>9. Contact</h2>
+        <p>
+          If you have any questions about this privacy policy or VJexa, contact the maintainer:
+        </p>
+        <ul>
+          <li>
+            Email: <a href="mailto:hamza.karkich@gmail.com">hamza.karkich@gmail.com</a>
+          </li>
+          <li>
+            GitHub Issues:
+            <a href="https://github.com/hamzakarkich/VJexa/issues" target="_blank" rel="noopener noreferrer">
+              github.com/hamzakarkich/VJexa/issues
+            </a>
+          </li>
+        </ul>
+      </section>
+    </main>
+
+    <footer>
+      <div class="footer-inner">
+        <span>VJexa · Free &amp; open-source live VJ software for Windows</span>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="/?app=1">Web Preview</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="https://github.com/hamzakarkich/VJexa" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://apps.microsoft.com/detail/9NS7X97V882P" target="_blank" rel="noopener noreferrer">Microsoft Store</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
