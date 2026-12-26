@@ -335,7 +335,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 Learn, and Always-on-Top Screen 2 output—zero setup required.
               </p>
 
-              <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+              <div className="mt-8 flex flex-wrap items-center gap-3.5">
                 <a
                   href={STABLE_RELEASE_URL}
                   target="_blank"
@@ -344,16 +344,6 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 >
                   <Download className="h-4 w-4" />
                   Download for Windows
-                </a>
-
-                <a
-                  href={MS_STORE_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-md border border-vj-primary-border bg-vj-primary-soft px-5 py-2.5 text-[14px] font-medium text-vj-text whitespace-nowrap transition-colors hover:border-vj-primary hover:bg-vj-primary-soft/80"
-                >
-                  <MicrosoftIcon className="h-4 w-4 text-vj-primary-text" />
-                  Get it from Microsoft Store
                 </a>
 
                 <button
