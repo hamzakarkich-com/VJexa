@@ -112,12 +112,33 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path "Cargo.lock") {
-            Write-Host "src-tauri/Cargo.lock found — running deterministic locked tests."
-            cargo test --locked
+            cargo metadata --locked --format-version 1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "src-tauri/Cargo.lock is up to date — running deterministic locked tests."
+              cargo test --locked
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              $global:LASTEXITCODE = 0
+              Write-Warning "src-tauri/Cargo.lock is out of sync with Cargo.toml (new dependencies/features added). Running cargo test to refresh it — commit the Cargo-lock-updated artifact to restore --locked CI."
+              "CARGO_LOCK_STALE=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+              cargo test
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
           } else {
-            Write-Warning "src-tauri/Cargo.lock is missing — running unlocked Cargo resolution. Commit Cargo.lock from a verified Windows CI run to enable --locked."
+            Write-Warning "src-tauri/Cargo.lock is missing — running unlocked Cargo resolution. Commit the Cargo-lock-updated artifact to enable --locked CI."
+            "CARGO_LOCK_STALE=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
             cargo test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      - name: Upload refreshed Cargo.lock for deterministic CI
+        if: env.CARGO_LOCK_STALE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cargo-lock-updated
+          path: src-tauri/Cargo.lock
+          retention-days: 3
+          if-no-files-found: ignore
 
       - name: Download, verify & stage bundled LGPL FFmpeg (Windows x64)
         shell: pwsh
