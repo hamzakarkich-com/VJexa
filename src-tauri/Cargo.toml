@@ -15,7 +15,7 @@ tauri-build = { version = "2", features = [] }
 [features]
 default = []
 native-audio = ["dep:cpal", "dep:symphonia"]
-native-directwrite = []
+native-directwrite = ["dep:windows_dwrite"]
 d3d11va-mf = ["dep:windows_mf"]
 hap = []
 spout = ["dep:windows_spout"]
@@ -64,6 +64,11 @@ windows_mf = { package = "windows", version = "0.58", optional = true, features 
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+] }
+# Optional Foundation::Numerics feature (Matrix3x2 for D2D1_BRUSH_PROPERTIES / CreateSolidColorBrush)
+# unified into windows 0.58 only when --features native-directwrite is enabled.
+windows_dwrite = { package = "windows", version = "0.58", optional = true, features = [
+    "Foundation_Numerics",
 ] }
 # Optional shared-memory Win32 feature unified into windows 0.58 only when --features spout is enabled.
 windows_spout = { package = "windows", version = "0.58", optional = true, features = [
