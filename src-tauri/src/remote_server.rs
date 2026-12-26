@@ -625,7 +625,7 @@ fn handle_connection(
     client_count.fetch_sub(1, Ordering::Relaxed);
     if let Ok(s) = writer.lock() {
         let _ = s.shutdown(Shutdown::Both);
-    }
+    };
 }
 
 #[cfg(test)]
