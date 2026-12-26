@@ -1349,3 +1349,135 @@ export async function nativeRendererSyncTextLayers(
   }
 }
 
+/* ============================================================================
+ * Capacitor Android Detection & Desktop Mobile Remote Bridge
+ * ========================================================================== */
+
+export function isCapacitorRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as unknown as {
+    Capacitor?: {
+      isNativePlatform?: () => boolean;
+      getPlatform?: () => string;
+    };
+  };
+  if (typeof w.Capacitor?.isNativePlatform === 'function') {
+    return w.Capacitor.isNativePlatform();
+  }
+  const platform = w.Capacitor?.getPlatform?.();
+  return platform === 'android' || platform === 'ios';
+}
+
+export async function nativeStartRemoteServer(
+  port?: number
+): Promise<import('./remoteProtocol').RemoteServerStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<import('./remoteProtocol').RemoteServerStatus>(
+      'start_remote_server',
+      { port: port ?? null }
+    );
+  } catch (err) {
+    return {
+      running: false,
+      port: port ?? 8787,
+      hostIps: [],
+      primaryIp: null,
+      pin: '',
+      wsUrl: null,
+      clientCount: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function nativeStopRemoteServer(): Promise<
+  import('./remoteProtocol').RemoteServerStatus | null
+> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<import('./remoteProtocol').RemoteServerStatus>(
+      'stop_remote_server'
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeGetRemoteServerStatus(): Promise<
+  import('./remoteProtocol').RemoteServerStatus | null
+> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<import('./remoteProtocol').RemoteServerStatus>(
+      'get_remote_server_status'
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeBroadcastRemoteState(
+  state: import('./remoteProtocol').RemoteStateSnapshot
+): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('broadcast_remote_state', {
+      payloadJson: JSON.stringify({ type: 'STATE', payload: state }),
+    });
+  } catch {
+    // ignore when remote server is stopped
+  }
+}
+
+export async function nativeBroadcastRemotePreview(
+  dataUrl: string,
+  width: number,
+  height: number
+): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('broadcast_remote_preview', {
+      payloadJson: JSON.stringify({ type: 'PREVIEW_FRAME', dataUrl, width, height }),
+    });
+  } catch {
+    // ignore when remote server is stopped
+  }
+}
+
+export function subscribeRemoteCommands(
+  handler: (rawCommand: unknown) => void
+): () => void {
+  const tauriEvent = getTauriEvent();
+  if (!tauriEvent) return () => {};
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+  tauriEvent
+    .listen<string>('vjexa-remote-command', (ev) => {
+      try {
+        const parsed = typeof ev.payload === 'string' ? JSON.parse(ev.payload) : ev.payload;
+        handler(parsed);
+      } catch {
+        // ignore malformed remote command
+      }
+    })
+    .then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    if (unlisten) unlisten();
+  };
+}
+
+

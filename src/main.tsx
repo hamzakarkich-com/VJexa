@@ -2,9 +2,14 @@ import { lazy, StrictMode, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { isOutputWindow, isTauriRuntime } from './lib/tauriBridge';
+import { isCapacitorRuntime, isOutputWindow, isTauriRuntime } from './lib/tauriBridge';
 
 const App = lazy(() => import('./App.tsx'));
+const MobileStudio = lazy(() =>
+  import('./components/MobileStudio').then((module) => ({
+    default: module.MobileStudio,
+  }))
+);
 const RemoteOutputWindow = lazy(() =>
   import('./components/RemoteOutputWindow').then((module) => ({
     default: module.RemoteOutputWindow,
@@ -17,9 +22,14 @@ const PrivacyPage = lazy(() =>
   import('./components/PrivacyPage').then((module) => ({ default: module.PrivacyPage }))
 );
 
-type AppRoute = 'landing' | 'privacy' | 'studio';
+type AppRoute = 'landing' | 'privacy' | 'studio' | 'mobile';
 
 function resolveRoute(): AppRoute {
+  if (isCapacitorRuntime()) return 'mobile';
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('mobile') === '1') return 'mobile';
+  }
   if (isTauriRuntime()) return 'studio';
   if (typeof window === 'undefined') return 'landing';
   const params = new URLSearchParams(window.location.search);
@@ -83,7 +93,9 @@ function Root() {
   return (
     <ErrorBoundary title="VJexa hit an unexpected error">
       <Suspense fallback={<ViewFallback />}>
-        {route === 'studio' ? (
+        {route === 'mobile' ? (
+          <MobileStudio onSwitchToDesktop={isCapacitorRuntime() ? undefined : launchStudio} />
+        ) : route === 'studio' ? (
           <App />
         ) : route === 'privacy' ? (
           <PrivacyPage onBackHome={goHome} />

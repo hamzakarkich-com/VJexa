@@ -14,12 +14,20 @@
     "check:remote-config": "node scripts/verify-remote-config.mjs",
     "verify": "npm run check:version && npm run check:remote-config && npm run lint && npm test && npm run build",
     "tauri:dev": "npx @tauri-apps/cli@2 dev",
-    "tauri:build": "npx @tauri-apps/cli@2 build"
+    "tauri:build": "npx @tauri-apps/cli@2 build",
+    "cap:sync": "npm run build && npx cap sync android",
+    "cap:open": "npx cap open android"
   },
   "dependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/cli": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
+    "@types/qrcode": "^1.5.6",
+    "jsqr": "^1.4.0",
     "lucide-react": "^1.95.0",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

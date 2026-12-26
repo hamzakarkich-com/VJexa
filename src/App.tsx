@@ -149,11 +149,14 @@ import {
   executePermissionDecisionFlow,
   isOutputWindow,
   isTauriRuntime,
+  nativeBroadcastRemotePreview,
+  nativeBroadcastRemoteState,
   nativeCheckFilesExist,
   nativeCloseOutputWindow,
   nativeEngineControl,
   nativeEngineOpen,
   nativeGenerateThumbnail,
+  nativeGetRemoteServerStatus,
   nativeGetRendererStatus,
   nativeListMonitors,
   nativeLoadPreferences,
@@ -191,8 +194,14 @@ import {
   resolveLocalMediaUrl,
   subscribeMediaPermissionRequests,
   subscribeNativeFileDrop,
+  subscribeRemoteCommands,
   subscribeSceneSync,
 } from './lib/tauriBridge';
+import {
+  REMOTE_PROTOCOL_VERSION,
+  sanitizeRemoteCommand,
+  type RemoteStateSnapshot,
+} from './lib/remoteProtocol';
 import {
   D3d11IpcQueue,
   VISUALIZER_SYNC_INTERVAL_LOW_END_MS,
@@ -2709,6 +2718,215 @@ function VJexaStudio() {
     },
     [activeDeckId, showStatus]
   );
+
+  // Mobile Remote (WebSocket): build & broadcast live state snapshot + execute validated commands
+  const remoteStateRef = useRef<RemoteStateSnapshot | null>(null);
+  const remoteStateSnapshot = useMemo<RemoteStateSnapshot>(
+    () => ({
+      protocol: REMOTE_PROTOCOL_VERSION,
+      appVersion: APP_DISPLAY_VERSION,
+      outputWidth: settings.width,
+      outputHeight: settings.height,
+      fitMode: settings.fitMode,
+      blackout,
+      flashActive,
+      masterMute,
+      masterOpacity,
+      masterVolume,
+      parallel,
+      transitionType,
+      transitionMs: fadeMs,
+      bpm,
+      audioReactEnabled: audioReactOn,
+      outputLive: outputOpen || nativeOutputActive || d3d11OutputActive,
+      activeDeckId,
+      layers: layers.map((l) => ({
+        id: l.id,
+        name: l.name,
+        mediaType: l.mediaType,
+        enabled: l.enabled,
+        playing: l.playing,
+        opacity: l.opacity,
+        blendMode: l.blendMode,
+        zIndex: l.zIndex,
+      })),
+      decks: decks.map((d) => ({
+        id: d.id,
+        name: d.name,
+        clips: d.clips.map((c) => ({
+          id: c.id,
+          name: c.name,
+          deckId: d.id,
+          mediaType: c.mediaType,
+          thumbnail: c.thumbnail && c.thumbnail.length < 32_000 ? c.thumbnail : undefined,
+          active: layers.some((l) => l.clipId === c.id && l.enabled),
+        })),
+      })),
+    }),
+    [
+      activeDeckId,
+      audioReactOn,
+      blackout,
+      bpm,
+      d3d11OutputActive,
+      decks,
+      fadeMs,
+      flashActive,
+      layers,
+      masterMute,
+      masterOpacity,
+      masterVolume,
+      nativeOutputActive,
+      outputOpen,
+      parallel,
+      settings.fitMode,
+      settings.height,
+      settings.width,
+      transitionType,
+    ]
+  );
+  remoteStateRef.current = remoteStateSnapshot;
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const timer = window.setTimeout(() => {
+      void nativeBroadcastRemoteState(remoteStateSnapshot);
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [remoteStateSnapshot]);
+
+  // Stream compact 480x270 JPEG preview frames only while a remote phone is connected
+  const settingsFitModeRef = useRef(settings.fitMode);
+  settingsFitModeRef.current = settings.fitMode;
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let hasClients = false;
+    const previewCanvas = document.createElement('canvas');
+    previewCanvas.width = 480;
+    previewCanvas.height = 270;
+
+    const pollStatus = async () => {
+      const st = await nativeGetRemoteServerStatus();
+      if (!disposed) hasClients = Boolean(st?.running && st.clientCount > 0);
+    };
+    void pollStatus();
+    const statusTimer = window.setInterval(() => {
+      void pollStatus();
+    }, 2500);
+
+    const frameTimer = window.setInterval(() => {
+      if (disposed || !hasClients || document.visibilityState === 'hidden') return;
+      try {
+        engine.renderToCanvas(previewCanvas, {
+          width: 480,
+          height: 270,
+          fitMode: settingsFitModeRef.current,
+        });
+        const dataUrl = previewCanvas.toDataURL('image/jpeg', 0.55);
+        if (dataUrl.length < 480_000) {
+          void nativeBroadcastRemotePreview(dataUrl, 480, 270);
+        }
+      } catch {
+        // ignore transient canvas capture error
+      }
+    }, 150);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(statusTimer);
+      window.clearInterval(frameTimer);
+    };
+  }, [engine]);
+
+  const remoteDecksRef = useRef(decks);
+  remoteDecksRef.current = decks;
+  const remoteTriggerClipRef = useRef(triggerClip);
+  remoteTriggerClipRef.current = triggerClip;
+  const remoteTapBpmRef = useRef(handleTapBpm);
+  remoteTapBpmRef.current = handleTapBpm;
+  const remoteStartMicRef = useRef(startMicAudioReact);
+  remoteStartMicRef.current = startMicAudioReact;
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    return subscribeRemoteCommands((raw) => {
+      const cmd = sanitizeRemoteCommand(raw);
+      if (!cmd) return;
+      switch (cmd.type) {
+        case 'REQUEST_STATE':
+          if (remoteStateRef.current) {
+            void nativeBroadcastRemoteState(remoteStateRef.current);
+          }
+          break;
+        case 'SET_BLACKOUT':
+          engine.setBlackout(cmd.value);
+          break;
+        case 'SET_FLASH':
+          engine.setFlash(cmd.value);
+          break;
+        case 'SET_MASTER_MUTE':
+          engine.setMasterMute(cmd.value);
+          break;
+        case 'SET_MASTER_OPACITY':
+          engine.setMasterOpacity(cmd.value);
+          break;
+        case 'SET_MASTER_VOLUME':
+          engine.setMasterVolume(cmd.value);
+          break;
+        case 'SET_PARALLEL':
+          engine.setParallel(cmd.value);
+          break;
+        case 'SET_TRANSITION_TYPE':
+          engine.setTransitionType(cmd.value);
+          break;
+        case 'SET_TRANSITION_MS':
+          setFadeMs(cmd.value);
+          engine.setFadeMs(cmd.value);
+          break;
+        case 'SET_FIT_MODE':
+          setSettings((prev) => ({ ...prev, fitMode: cmd.value }));
+          break;
+        case 'SET_AUDIO_REACT':
+          if (cmd.value) {
+            void remoteStartMicRef.current();
+          } else {
+            audioReactRef.current.stop();
+            setAudioReactOn(false);
+            engine.setAudioPulse(0);
+          }
+          break;
+        case 'TAP_BPM':
+          remoteTapBpmRef.current();
+          break;
+        case 'TRIGGER_CLIP': {
+          const deck = remoteDecksRef.current.find((d) => d.id === cmd.deckId);
+          const clip = deck?.clips.find((c) => c.id === cmd.clipId);
+          if (clip) {
+            remoteTriggerClipRef.current(clip, engine.getParallel());
+          }
+          break;
+        }
+        case 'STOP_ALL_LAYERS':
+          engine.stopAll();
+          break;
+        case 'TOGGLE_LAYER':
+          engine.updateLayer(cmd.layerId, { enabled: cmd.enabled });
+          break;
+        case 'SET_LAYER_OPACITY':
+          engine.updateLayer(cmd.layerId, { opacity: cmd.opacity });
+          break;
+        case 'SET_LAYER_BLEND':
+          engine.updateLayer(cmd.layerId, { blendMode: cmd.blendMode });
+          break;
+        case 'REMOVE_LAYER':
+          engine.stopLayer(cmd.layerId);
+          break;
+        case 'PING':
+          break;
+      }
+    });
+  }, [engine]);
 
   const addDeck = useCallback((name?: string) => {
     const next = createDeck(name || `Deck ${decks.length + 1}`);

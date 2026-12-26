@@ -2,6 +2,7 @@
 mod native_engine;
 mod permissions;
 mod playback;
+mod remote_server;
 
 use base64::Engine as _;
 use native_engine::decoder::{DecoderCommand, DecoderStatus};
@@ -1626,12 +1627,52 @@ fn get_native_text_status(
     state.text_rasterizer_status()
 }
 
+#[tauri::command]
+fn start_remote_server(
+    app: AppHandle,
+    state: tauri::State<'_, remote_server::RemoteServerState>,
+    port: Option<u16>,
+) -> Result<remote_server::RemoteServerStatus, String> {
+    state.start(app, port)
+}
+
+#[tauri::command]
+fn stop_remote_server(
+    state: tauri::State<'_, remote_server::RemoteServerState>,
+) -> remote_server::RemoteServerStatus {
+    state.stop()
+}
+
+#[tauri::command]
+fn get_remote_server_status(
+    state: tauri::State<'_, remote_server::RemoteServerState>,
+) -> remote_server::RemoteServerStatus {
+    state.status()
+}
+
+#[tauri::command]
+fn broadcast_remote_state(
+    state: tauri::State<'_, remote_server::RemoteServerState>,
+    payload_json: String,
+) {
+    state.broadcast_text(&payload_json, true);
+}
+
+#[tauri::command]
+fn broadcast_remote_preview(
+    state: tauri::State<'_, remote_server::RemoteServerState>,
+    payload_json: String,
+) {
+    state.broadcast_text(&payload_json, false);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(PlaybackState::new())
         .manage(NativeEngineManager::from_env())
         .manage(permissions::MediaPermissionState::new())
+        .manage(remote_server::RemoteServerState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init());
@@ -1715,6 +1756,11 @@ pub fn run() {
             native_renderer_set_loop_mode,
             get_d3d11va_pool_status,
             get_native_text_status,
+            start_remote_server,
+            stop_remote_server,
+            get_remote_server_status,
+            broadcast_remote_state,
+            broadcast_remote_preview,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");

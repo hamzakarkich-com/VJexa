@@ -3,10 +3,20 @@ name: VJexa Build & Release
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "android/**"
+      - "capacitor.config.ts"
+      - "src/components/MobileStudio.tsx"
+      - ".github/workflows/android.yml"
     tags:
       - "v*.*.*"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "android/**"
+      - "capacitor.config.ts"
+      - "src/components/MobileStudio.tsx"
+      - ".github/workflows/android.yml"
   workflow_dispatch:
     inputs:
       publish_to_store:

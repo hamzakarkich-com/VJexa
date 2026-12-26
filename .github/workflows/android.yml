@@ -1,0 +1,287 @@
+name: Google Play Android
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "capacitor.config.ts"
+      - "src/components/MobileStudio.tsx"
+      - "src/components/SceneCanvas.tsx"
+      - "src/engine/**"
+      - "src/lib/remoteProtocol.ts"
+      - "src/lib/media.ts"
+      - "src/lib/tauriBridge.ts"
+      - "src/main.tsx"
+      - "src/index.css"
+      - "index.html"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/android.yml"
+    tags:
+      - "v*.*.*"
+  pull_request:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "capacitor.config.ts"
+      - "src/components/MobileStudio.tsx"
+      - "src/lib/remoteProtocol.ts"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+    inputs:
+      publish_to_play_store:
+        description: "Publish signed AAB to Google Play Console"
+        required: false
+        type: boolean
+        default: true
+      play_track:
+        description: "Google Play release track"
+        required: false
+        type: choice
+        default: internal
+        options:
+          - internal
+          - alpha
+          - beta
+          - production
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  android-capacitor:
+    name: Build VJexa Android (APK & AAB)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Resolve Android version
+        id: ver
+        run: |
+          BASE_VER="$(node -p "require('./package.json').version")"
+          MAJOR_MINOR="$(echo "$BASE_VER" | awk -F. '{print $1"."$2}')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            BUILD_VER="${GITHUB_REF_NAME#v}"
+            IS_TAG="true"
+          else
+            BUILD_VER="${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
+            IS_TAG="false"
+          fi
+          VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_ver=${BUILD_VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Android versionName=${BUILD_VER} | versionCode=${VERSION_CODE}"
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Build web app
+        env:
+          BUILD_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            npm run build
+          else
+            VITE_APP_BUILD_NUMBER="${BUILD_RUN_NUMBER}" npm run build
+          fi
+
+      - name: Sync Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Update manifest, permissions, and version
+        env:
+          BUILD_VER: ${{ steps.ver.outputs.build_ver }}
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+        run: |
+          node -e '
+            const fs = require("fs");
+
+            // 1. Patch AndroidManifest.xml (portrait lock, cleartext LAN WS, camera/mic/media permissions)
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let manifest = fs.readFileSync(manifestPath, "utf8");
+
+            if (!manifest.includes("android:usesCleartextTraffic")) {
+              manifest = manifest.replace("<application", "<application\n        android:usesCleartextTraffic=\"true\"");
+            }
+            if (!manifest.includes("android:screenOrientation")) {
+              manifest = manifest.replace(
+                /android:name="\.MainActivity"/,
+                "android:name=\".MainActivity\"\n            android:screenOrientation=\"portrait\""
+              );
+            }
+
+            const permissions = [
+              "android.permission.INTERNET",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.READ_MEDIA_VIDEO",
+              "android.permission.READ_MEDIA_IMAGES",
+            ];
+            for (const perm of permissions) {
+              const tag = `<uses-permission android:name="${perm}" />`;
+              if (!manifest.includes(perm)) {
+                manifest = manifest.replace("</manifest>", `    ${tag}\n</manifest>`);
+              }
+            }
+            fs.writeFileSync(manifestPath, manifest, "utf8");
+
+            // 2. Patch app/build.gradle versionName, versionCode, and signing config hooks
+            const gradlePath = "android/app/build.gradle";
+            let gradle = fs.readFileSync(gradlePath, "utf8");
+            gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${process.env.VERSION_CODE}`);
+            gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${process.env.BUILD_VER}"`);
+
+            if (!gradle.includes("SIGNING_KEY_FILE")) {
+              const signingBlock = `
+          signingConfigs {
+              release {
+                  if (System.getenv("SIGNING_KEY_FILE")) {
+                      storeFile file(System.getenv("SIGNING_KEY_FILE"))
+                      storePassword System.getenv("KEY_STORE_PASSWORD")
+                      keyAlias System.getenv("KEY_ALIAS")
+                      keyPassword System.getenv("KEY_PASSWORD")
+                  }
+              }
+          }
+          `;
+              gradle = gradle.replace("buildTypes {", `${signingBlock}\n    buildTypes {`);
+              gradle = gradle.replace(
+                /release\s*\{/,
+                `release {\n            if (System.getenv("SIGNING_KEY_FILE")) {\n                signingConfig signingConfigs.release\n            }`
+              );
+            }
+            fs.writeFileSync(gradlePath, gradle, "utf8");
+          '
+
+      - name: Check signing secrets availability
+        id: signing
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -n "$SIGNING_KEY" ] && [ -n "$KEY_STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "can_sign=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_sign=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets not configured yet; building Debug APK only."
+          fi
+          if [ -n "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" ]; then
+            echo "has_play_json=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_play_json=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decode signing keystore
+        if: steps.signing.outputs.can_sign == 'true'
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          printf '%s' "$SIGNING_KEY" | base64 -d > "$RUNNER_TEMP/vjexa-release.jks"
+          echo "SIGNING_KEY_FILE=$RUNNER_TEMP/vjexa-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK and AAB
+        if: steps.signing.outputs.can_sign == 'true'
+        env:
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Build debug APK
+        if: steps.signing.outputs.can_sign != 'true'
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Stage APK and AAB packages
+        env:
+          BUILD_VER: ${{ steps.ver.outputs.build_ver }}
+          CAN_SIGN: ${{ steps.signing.outputs.can_sign }}
+        run: |
+          mkdir -p out/android
+          if [ "$CAN_SIGN" = "true" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "out/android/VJexa-${BUILD_VER}.apk"
+            cp android/app/build/outputs/bundle/release/app-release.aab "out/android/VJexa-${BUILD_VER}.aab"
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk "out/android/VJexa-${BUILD_VER}-debug.apk"
+          fi
+          ls -lh out/android
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VJexa-Android-APK
+          path: out/android/*.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload AAB artifact
+        if: steps.signing.outputs.can_sign == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VJexa-Android-AAB
+          path: out/android/*.aab
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish AAB to Google Play Console
+        if: >-
+          steps.signing.outputs.can_sign == 'true' &&
+          steps.signing.outputs.has_play_json == 'true' &&
+          (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_to_play_store == true))
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.vjexa.app
+          releaseFiles: out/android/*.aab
+          track: ${{ github.event_name == 'workflow_dispatch' && inputs.play_track || 'internal' }}
+          status: completed
+
+      - name: Attach APK to GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: out/android/*.apk
+          fail_on_unmatched_files: false
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/vjexa-release.jks"

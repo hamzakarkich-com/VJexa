@@ -10,6 +10,7 @@ import {
   Monitor,
   RefreshCw,
   SlidersHorizontal,
+  Smartphone,
   Square,
   Volume2,
   X,
@@ -68,9 +69,10 @@ import {
   type AudioInputDevice,
 } from '../lib/audioReactive';
 import { UpdateCenterTab } from './UpdateCenter';
+import { MobileRemoteTab } from './MobileRemoteTab';
 import { DialogFrame } from './ui/DialogFrame';
 
-type SettingsTabId = 'output' | 'shortcuts' | 'preferences' | 'engine' | 'updates';
+type SettingsTabId = 'output' | 'shortcuts' | 'preferences' | 'engine' | 'remote' | 'updates';
 
 function formatCompositorBackend(backend: CompositorBackend): string {
   switch (backend) {
@@ -366,6 +368,7 @@ export function SettingsDialog({
             { id: 'shortcuts' as const, label: 'Shortcuts', icon: Keyboard },
             { id: 'preferences' as const, label: 'Preferences', icon: SlidersHorizontal },
             { id: 'engine' as const, label: 'Media Engine', icon: Cpu },
+            { id: 'remote' as const, label: 'Mobile Remote', icon: Smartphone },
             { id: 'updates' as const, label: 'Updates', icon: Download },
           ].map((item) => {
             const Icon = item.icon;
@@ -1453,6 +1456,8 @@ export function SettingsDialog({
           </div>
         </div>
       )}
+
+      {tab === 'remote' && <MobileRemoteTab />}
 
       {tab === 'updates' && (
         <UpdateCenterTab
