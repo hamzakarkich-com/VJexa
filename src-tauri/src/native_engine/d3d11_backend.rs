@@ -585,7 +585,9 @@ mod win_impl {
         DeviceLossRecovery, LayerEffectsConstants, LayerTransformConstants, YuvColorParams,
         YuvColorSpace, COMPOSITE_LAYER_VS_HLSL, NV12_EFFECTS_PS_HLSL,
     };
-    use crate::native_engine::layer_pool::{NativeLayerBinding, NativeLayerSourceKind};
+    use crate::native_engine::layer_pool::NativeLayerBinding;
+    #[cfg(feature = "d3d11va-mf")]
+    use crate::native_engine::layer_pool::NativeLayerSourceKind;
     use crate::native_engine::output_mapping::{
         build_slice_mapping_constants, OutputMappingConstants, OUTPUT_MAPPING_PS_HLSL,
         OUTPUT_MAPPING_VS_HLSL,
@@ -1703,6 +1705,14 @@ mod win_impl {
                 }
             };
 
+            let flash_tex = Self::create_frame_textures(&device, 1, 1, PixelFormat::Bgra8)
+                .ok()
+                .and_then(|ft| {
+                    upload_plane(&context, &ft.plane0, &[255, 255, 255, 255], 4, 1)
+                        .ok()
+                        .map(|()| ft)
+                });
+
             Ok(Self {
                 device,
                 context,
@@ -1722,13 +1732,7 @@ mod win_impl {
                 cb_transform,
                 cb_effects,
                 cb_color_matrix,
-                flash_tex: Self::create_frame_textures(&device, 1, 1, PixelFormat::Bgra8)
-                    .ok()
-                    .and_then(|ft| {
-                        upload_plane(&context, &ft.plane0, &[255, 255, 255, 255], 4, 1)
-                            .ok()
-                            .map(|()| ft)
-                    }),
+                flash_tex,
                 visualizer_pass,
                 visualizer_init_error,
                 mapping_pass,
@@ -2942,7 +2946,6 @@ mod win_impl {
             } else {
                 LoopMode::Once
             };
-            let mut decoded_pts_100ns: Option<i64> = None;
             let hw_opt: Result<Option<D3d11vaFrame>, HwFallbackReason> = {
                 let Some(entry) = self.hw_sources.get_mut(source_key) else {
                     return HwPollResult::FallbackToFfmpeg;
@@ -2970,7 +2973,6 @@ mod win_impl {
 
             match hw_opt {
                 Ok(Some(hw)) => {
-                    decoded_pts_100ns = Some(hw.pts_100ns);
                     let px_fmt = hw_format_to_pixel_format(hw.format);
                     let needs_recreate = match (
                         self.layer_textures.get(source_key),
@@ -3015,15 +3017,13 @@ mod win_impl {
                                 None,
                             );
                         }
-                        if let (Some(pts), Some(entry)) =
-                            (decoded_pts_100ns, self.hw_sources.get_mut(source_key))
-                        {
+                        if let Some(entry) = self.hw_sources.get_mut(source_key) {
                             if playing {
                                 let now_wall_us =
                                     now.saturating_duration_since(entry.wall_origin).as_micros()
                                         as u64;
                                 let wait_ms = entry.pacer.compute_next_wait_ms(
-                                    pts,
+                                    hw.pts_100ns,
                                     now_wall_us,
                                     self.hw_speed,
                                 );
@@ -4137,7 +4137,7 @@ mod win_impl {
                                     }
                                 }
                             }
-                            window_state = None;
+                            drop(window_state);
                             set_native_d3d11_active(false);
                             if let Ok(mut s) = status.lock() {
                                 s.spout_active = false;
@@ -4570,7 +4570,7 @@ mod win_impl {
                                                         }
                                                     }
                                                 }
-                                                window_state = None;
+                                                drop(window_state);
                                                 set_native_d3d11_active(false);
                                                 if let Ok(mut s) = status.lock() {
                                                     s.swapchain_active = false;

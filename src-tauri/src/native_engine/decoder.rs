@@ -769,7 +769,15 @@ impl DecoderWorker {
                             .map(|s| s.state == DecoderState::EndOfStream)
                             .unwrap_or(false);
                         let start_ms = if was_eos {
-                            clock.reset_for_seek(0);
+                            if let Some(f) = pending_frame.take() {
+                                frames.recycle_frame(f);
+                            }
+                            let epoch = clock.seek_to(0);
+                            frames.retain_epoch(epoch);
+                            if let Ok(mut s) = status.lock() {
+                                s.position_ms = 0;
+                                s.seek_epoch = epoch;
+                            }
                             0
                         } else {
                             clock.position_ms()
