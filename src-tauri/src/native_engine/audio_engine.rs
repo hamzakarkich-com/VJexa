@@ -44,6 +44,9 @@ pub struct AudioRingBuffer {
     mask: usize,
     read_frame: AtomicUsize,
     write_frame: AtomicUsize,
+    clear_epoch: AtomicU64,
+    consumer_epoch: AtomicU64,
+    pending_clear_frame: AtomicUsize,
     underrun_frames: AtomicU64,
     dropped_frames: AtomicU64,
 }
@@ -61,6 +64,9 @@ impl AudioRingBuffer {
             mask: capacity_frames - 1,
             read_frame: AtomicUsize::new(0),
             write_frame: AtomicUsize::new(0),
+            clear_epoch: AtomicU64::new(0),
+            consumer_epoch: AtomicU64::new(0),
+            pending_clear_frame: AtomicUsize::new(0),
             underrun_frames: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
         }
@@ -131,8 +137,19 @@ impl AudioRingBuffer {
         if out_frames == 0 {
             return 0;
         }
-        let read = self.read_frame.load(Ordering::Relaxed);
+        let mut read = self.read_frame.load(Ordering::Relaxed);
         let write = self.write_frame.load(Ordering::Acquire);
+        let clear_ep = self.clear_epoch.load(Ordering::Acquire);
+        if clear_ep != self.consumer_epoch.load(Ordering::Relaxed) {
+            let target = self.pending_clear_frame.load(Ordering::Acquire);
+            self.consumer_epoch.store(clear_ep, Ordering::Relaxed);
+            let used = write.wrapping_sub(read).min(self.capacity_frames);
+            let ahead = target.wrapping_sub(read);
+            if ahead > 0 && ahead <= used {
+                read = target;
+                self.read_frame.store(read, Ordering::Release);
+            }
+        }
         let available = write.wrapping_sub(read).min(self.capacity_frames);
         let to_read = out_frames.min(available);
 
@@ -167,10 +184,18 @@ impl AudioRingBuffer {
         self.pop_interleaved_padded(&mut dst.samples)
     }
 
-    /// Drops all unread frames by advancing the read cursor to match the write cursor.
+    /// Requests a wait-free flush of all currently buffered unread frames up to the
+    /// current write cursor. The consumer applies the cursor advance on its next
+    /// pop so `read_frame` stays strictly single-writer (zero SPSC race).
     pub fn clear(&self) {
         let w = self.write_frame.load(Ordering::Acquire);
-        self.read_frame.store(w, Ordering::Release);
+        self.pending_clear_frame.store(w, Ordering::Release);
+        self.clear_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Returns `true` when a `clear()` flush is waiting to be consumed.
+    pub fn has_pending_clear(&self) -> bool {
+        self.clear_epoch.load(Ordering::Acquire) != self.consumer_epoch.load(Ordering::Acquire)
     }
 }
 
@@ -218,17 +243,20 @@ impl Default for MasterAudioState {
     }
 }
 
-/// Computes the effective linear audio gain (`0.0..=1.0`) for a layer, matching
-/// `PlaybackEngine.computeEffectiveVolume()` exactly.
-pub fn compute_effective_volume(layer: &LayerAudioState, master: &MasterAudioState) -> f32 {
-    if layer.media_type != "video" && layer.media_type != "audio" {
+/// Zero-allocation effective linear audio gain (`0.0..=1.0`) safe for real-time audio callbacks.
+#[inline]
+pub fn compute_effective_audio_gain(
+    enabled: bool,
+    layer_volume: f32,
+    layer_mute: bool,
+    fade_factor: f32,
+    master: &MasterAudioState,
+) -> f32 {
+    if layer_mute || !enabled || master.mute || master.blackout {
         return 0.0;
     }
-    if layer.mute || !layer.enabled || master.mute || master.blackout {
-        return 0.0;
-    }
-    let layer_vol = if layer.volume.is_finite() {
-        layer.volume.clamp(0.0, 100.0) / 100.0
+    let layer_vol = if layer_volume.is_finite() {
+        layer_volume.clamp(0.0, 100.0) / 100.0
     } else {
         0.0
     };
@@ -237,12 +265,27 @@ pub fn compute_effective_volume(layer: &LayerAudioState, master: &MasterAudioSta
     } else {
         0.0
     };
-    let fade = if layer.fade_factor.is_finite() {
-        layer.fade_factor.clamp(0.0, 1.0)
+    let fade = if fade_factor.is_finite() {
+        fade_factor.clamp(0.0, 1.0)
     } else {
         0.0
     };
     (layer_vol * master_vol * fade).clamp(0.0, 1.0)
+}
+
+/// Computes the effective linear audio gain (`0.0..=1.0`) for a layer, matching
+/// `PlaybackEngine.computeEffectiveVolume()` exactly.
+pub fn compute_effective_volume(layer: &LayerAudioState, master: &MasterAudioState) -> f32 {
+    if layer.media_type != "video" && layer.media_type != "audio" {
+        return 0.0;
+    }
+    compute_effective_audio_gain(
+        layer.enabled,
+        layer.volume,
+        layer.mute,
+        layer.fade_factor,
+        master,
+    )
 }
 
 /// Applies a constant linear gain across interleaved stereo PCM samples.
@@ -654,5 +697,50 @@ mod tests {
         let cap = CaptureBuffer::from_analysis_samples(vec![0.5, -0.5, 0.5, -0.5], 48_000);
         assert_eq!(cap.sample_rate_hz(), 48_000);
         assert!((cap.rms_energy() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ring_buffer_clear_drops_stale_frames_and_preserves_post_clear_frames() {
+        let rb = AudioRingBuffer::new(8);
+        assert_eq!(rb.push_interleaved(&[0.1, -0.1, 0.2, -0.2, 0.3, -0.3]), 3);
+        rb.clear();
+        assert!(rb.has_pending_clear());
+
+        // New frames pushed after clear() must survive the consumer flush.
+        assert_eq!(rb.push_interleaved(&[0.8, -0.8, 0.9, -0.9]), 2);
+        let mut out = [0.0f32; 6];
+        let popped = rb.pop_interleaved_padded(&mut out);
+        assert_eq!(popped, 2);
+        assert_eq!(out, [0.8, -0.8, 0.9, -0.9, 0.0, 0.0]);
+        assert!(!rb.has_pending_clear());
+    }
+
+    #[test]
+    fn ring_buffer_clear_works_when_full_without_dropping_new_frames() {
+        let rb = AudioRingBuffer::new(4);
+        assert_eq!(
+            rb.push_interleaved(&[0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 0.4, 0.4]),
+            4
+        );
+        rb.clear();
+        let mut out = [1.0f32; 4];
+        assert_eq!(rb.pop_interleaved_padded(&mut out), 0);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(rb.available_read_frames(), 0);
+    }
+
+    #[test]
+    fn zero_alloc_effective_audio_gain_matches_rules_and_handles_non_finite() {
+        let master = MasterAudioState {
+            volume: 80.0,
+            mute: false,
+            blackout: false,
+        };
+        assert!((compute_effective_audio_gain(true, 50.0, false, 0.5, &master) - 0.2).abs() < 1e-6);
+        assert_eq!(compute_effective_audio_gain(false, 100.0, false, 1.0, &master), 0.0);
+        assert_eq!(compute_effective_audio_gain(true, f32::NAN, false, 1.0, &master), 0.0);
+        assert_eq!(compute_effective_audio_gain(true, 100.0, true, 1.0, &master), 0.0);
+        let blackout_master = MasterAudioState { blackout: true, ..master };
+        assert_eq!(compute_effective_audio_gain(true, 100.0, false, 1.0, &blackout_master), 0.0);
     }
 }

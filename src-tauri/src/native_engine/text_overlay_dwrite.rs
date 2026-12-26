@@ -283,12 +283,17 @@ fn clean_key_f32(v: f32) -> f32 {
 }
 
 /// Deterministic cache key uniquely identifying a rasterized text texture.
+/// String fields are length-prefixed so arbitrary text containing `|` never collides.
 pub fn text_spec_cache_key(spec: &NativeTextOverlaySpec, width: u32, height: u32) -> String {
+    let family = spec.font_family.trim();
     format!(
-        "{}|{}|{}|{:.2}|{:.3},{:.3},{:.3},{:.3}|{:.3},{:.3},{:.3},{:.3}|{}|{}|{:.2},{:.2}|{:.3}|{}x{}",
+        "{}:{}|{}:{}|{}:{}|{:.2}|{:.3},{:.3},{:.3},{:.3}|{:.3},{:.3},{:.3},{:.3}|{}:{}|{}:{}|{:.2},{:.2}|{:.3}|{}x{}",
+        spec.layer_id.len(),
         spec.layer_id,
+        spec.text.len(),
         spec.text,
-        spec.font_family.trim(),
+        family.len(),
+        family,
         clean_key_f32(spec.font_size_px),
         clean_key_f32(spec.color_rgba[0]),
         clean_key_f32(spec.color_rgba[1]),
@@ -298,7 +303,9 @@ pub fn text_spec_cache_key(spec: &NativeTextOverlaySpec, width: u32, height: u32
         clean_key_f32(spec.bg_color_rgba[1]),
         clean_key_f32(spec.bg_color_rgba[2]),
         clean_key_f32(spec.bg_color_rgba[3]),
+        spec.align.len(),
         spec.align,
+        spec.position.len(),
         spec.position,
         clean_key_f32(spec.offset_x),
         clean_key_f32(spec.offset_y),
@@ -413,6 +420,9 @@ pub fn should_draw_text_background(spec: &NativeTextOverlaySpec) -> bool {
 /// Parses CSS `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hex color strings into straight RGBA `[0..1]`.
 pub fn parse_css_hex_rgba(raw: &str, fallback: [f32; 4]) -> [f32; 4] {
     let hex = raw.trim().trim_start_matches('#');
+    if !hex.is_ascii() {
+        return fallback;
+    }
     match hex.len() {
         3 => {
             let b = hex.as_bytes();
@@ -1027,6 +1037,21 @@ mod tests {
         assert_eq!(
             is_native_text_supported(&valid),
             cfg!(all(windows, feature = "native-directwrite"))
+        );
+    }
+
+    #[test]
+    fn hex_parser_rejects_multibyte_utf8_and_cache_key_prevents_pipe_collisions() {
+        let fallback = [0.25, 0.5, 0.75, 1.0];
+        // "ééé" is 6 UTF-8 bytes and "éééé" is 8 UTF-8 bytes — must not panic.
+        assert_eq!(parse_css_hex_rgba("ééé", fallback), fallback);
+        assert_eq!(parse_css_hex_rgba("#éééé", fallback), fallback);
+
+        let a = make_spec("l1|a", "b");
+        let b = make_spec("l1", "a|b");
+        assert_ne!(
+            text_spec_cache_key(&a, 1920, 1080),
+            text_spec_cache_key(&b, 1920, 1080)
         );
     }
 }

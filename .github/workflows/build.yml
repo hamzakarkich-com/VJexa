@@ -870,6 +870,8 @@ jobs:
             features: spout
           - name: ndi
             features: ndi
+          - name: msix-store
+            features: msix-store
           - name: all-phase3-4
             features: native-audio,native-directwrite,d3d11va-mf,hap,spout,ndi
 

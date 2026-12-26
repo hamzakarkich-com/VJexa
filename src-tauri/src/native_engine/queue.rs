@@ -183,12 +183,22 @@ struct QueueInner<T> {
     closed: bool,
 }
 
+#[derive(Debug)]
+struct BoundedQueueInner<T> {
+    items: VecDeque<(T, usize)>,
+    queued_bytes: usize,
+    peak_depth: usize,
+    enqueued_frames: u64,
+    dropped_frames: u64,
+    closed: bool,
+}
+
 /// Thread-safe bounded FIFO queue with frame-count and byte-budget caps.
 #[derive(Debug)]
 pub struct BoundedFrameQueue<T> {
     max_frames: usize,
     max_bytes: usize,
-    inner: Mutex<QueueInner<T>>,
+    inner: Mutex<BoundedQueueInner<T>>,
     not_empty: Condvar,
     not_full: Condvar,
 }
@@ -198,7 +208,7 @@ impl<T> BoundedFrameQueue<T> {
         Self {
             max_frames: max_frames.max(1),
             max_bytes: max_bytes.max(1),
-            inner: Mutex::new(QueueInner {
+            inner: Mutex::new(BoundedQueueInner {
                 items: VecDeque::with_capacity(max_frames.clamp(1, 32)),
                 queued_bytes: 0,
                 peak_depth: 0,
@@ -232,15 +242,14 @@ impl<T> BoundedFrameQueue<T> {
         while guard.items.len() >= self.max_frames
             || guard.queued_bytes.saturating_add(item_bytes) > self.max_bytes
         {
-            if let Some(evicted) = guard.items.pop_front() {
-                let evicted_bytes = Self::tracked_drop_bytes(&evicted, guard.queued_bytes);
+            if let Some((_, evicted_bytes)) = guard.items.pop_front() {
                 guard.queued_bytes = guard.queued_bytes.saturating_sub(evicted_bytes);
                 guard.dropped_frames = guard.dropped_frames.saturating_add(1);
             } else {
                 break;
             }
         }
-        guard.items.push_back(item);
+        guard.items.push_back((item, item_bytes));
         guard.queued_bytes = guard.queued_bytes.saturating_add(item_bytes);
         guard.enqueued_frames = guard.enqueued_frames.saturating_add(1);
         if guard.items.len() > guard.peak_depth {
@@ -250,15 +259,11 @@ impl<T> BoundedFrameQueue<T> {
         true
     }
 
-    fn tracked_drop_bytes(_item: &T, _current: usize) -> usize {
-        // Callers using exact byte accounting should prefer `FrameQueue`.
-        0
-    }
-
     /// Pops the oldest item without blocking.
     pub fn try_pop(&self) -> Option<T> {
         let mut guard = self.inner.lock().ok()?;
-        let item = guard.items.pop_front()?;
+        let (item, item_bytes) = guard.items.pop_front()?;
+        guard.queued_bytes = guard.queued_bytes.saturating_sub(item_bytes);
         self.not_full.notify_one();
         Some(item)
     }
@@ -270,7 +275,8 @@ impl<T> BoundedFrameQueue<T> {
             .not_empty
             .wait_timeout_while(guard, timeout, |g| g.items.is_empty() && !g.closed)
             .ok()?;
-        let item = guard.items.pop_front()?;
+        let (item, item_bytes) = guard.items.pop_front()?;
+        guard.queued_bytes = guard.queued_bytes.saturating_sub(item_bytes);
         self.not_full.notify_one();
         Some(item)
     }
@@ -1234,5 +1240,26 @@ mod tests {
         clock.set_speed(1.0);
         clock.advance(250.0, Some(1200));
         assert_eq!(clock.position_ms(), 50);
+    }
+
+    #[test]
+    fn bounded_frame_queue_tracks_exact_bytes_on_eviction_and_pop() {
+        let q: BoundedFrameQueue<u32> = BoundedFrameQueue::new(3, 100);
+        assert!(q.push_drop_oldest(1, 40));
+        assert!(q.push_drop_oldest(2, 40));
+        assert_eq!(q.metrics().queued_bytes, 80);
+
+        // Exceeds max_bytes (80 + 40 > 100): evicts item 1 (40 bytes) before pushing item 3.
+        assert!(q.push_drop_oldest(3, 40));
+        let m = q.metrics();
+        assert_eq!(m.depth, 2);
+        assert_eq!(m.queued_bytes, 80);
+        assert_eq!(m.dropped_frames, 1);
+
+        assert_eq!(q.try_pop(), Some(2));
+        assert_eq!(q.metrics().queued_bytes, 40);
+        assert_eq!(q.pop_timeout(Duration::from_millis(5)), Some(3));
+        assert_eq!(q.metrics().queued_bytes, 0);
+        assert_eq!(q.metrics().depth, 0);
     }
 }

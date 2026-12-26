@@ -955,8 +955,16 @@ async fn probe_media(app: AppHandle, file_path: String) -> Result<NativeProbeRes
             for s in streams {
                 match s.get("codec_type").and_then(|v| v.as_str()) {
                     Some("video") if width == 0 => {
-                        width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        width = s
+                            .get("width")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        height = s
+                            .get("height")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
                         codec = s.get("codec_name").and_then(|v| v.as_str()).map(|x| x.to_string());
                     }
                     Some("audio") => {

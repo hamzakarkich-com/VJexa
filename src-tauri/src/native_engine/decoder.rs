@@ -293,8 +293,16 @@ pub fn parse_ffprobe_video_json(raw_json: &str) -> Result<ProbedVideoStream, Dec
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_ascii_lowercase();
-    let width = stream.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let height = stream.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let width = stream
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let height = stream
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
     if width == 0 || height == 0 {
         return Err(DecoderError::CorruptedMedia(
             "video stream has zero dimensions".to_string(),

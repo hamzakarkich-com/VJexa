@@ -3485,18 +3485,20 @@ mod win_impl {
                         }
                         PresenterCommand::SetComputeMode(new_mode) => {
                             if new_mode != compute_mode {
-                                compute_mode = new_mode;
+                                let prev_mode = compute_mode;
                                 if let Some(mut old_p) = pipeline.take() {
                                     let prev_w = old_p.width.max(320);
                                     let prev_h = old_p.height.max(180);
+                                    old_p.clear_layer_textures();
                                     old_p.release_external_io();
                                     old_p.release_visualizer_pass();
                                     old_p.release_mapping_pass();
                                     old_p.release_text_pass();
                                     old_p.detach_swapchain();
                                     drop(old_p);
-                                    match D3d11Pipeline::new(compute_mode) {
+                                    match D3d11Pipeline::new(new_mode) {
                                         Ok(mut new_p) => {
+                                            compute_mode = new_mode;
                                             if let Some(h) = hwnd {
                                                 match new_p.attach_hwnd(h, prev_w, prev_h) {
                                                     Ok(()) => {
@@ -3519,6 +3521,10 @@ mod win_impl {
                                                             s.text_rasterizer_ready =
                                                                 new_p.text_rasterizer_ready();
                                                             s.text_error = new_p.text_error();
+                                                            s.spout_active = false;
+                                                            s.spout_error = None;
+                                                            s.ndi_active = false;
+                                                            s.ndi_error = None;
                                                             s.last_error = None;
                                                         }
                                                         if active {
@@ -3530,6 +3536,10 @@ mod win_impl {
                                                             s.swapchain_active = false;
                                                             s.visualizer_shader_ready = false;
                                                             s.text_rasterizer_ready = false;
+                                                            s.spout_active = false;
+                                                            s.spout_error = None;
+                                                            s.ndi_active = false;
+                                                            s.ndi_error = None;
                                                             s.presented_fps = 0.0;
                                                             s.last_error = Some(err);
                                                         }
@@ -3550,21 +3560,32 @@ mod win_impl {
                                                 s.text_rasterizer_ready =
                                                     new_p.text_rasterizer_ready();
                                                 s.text_error = new_p.text_error();
+                                                s.spout_active = false;
+                                                s.spout_error = None;
+                                                s.ndi_active = false;
+                                                s.ndi_error = None;
                                                 s.last_error = None;
                                             }
                                             pipeline = Some(new_p);
                                         }
                                         Err(err) => {
+                                            compute_mode = prev_mode;
                                             if let Ok(mut s) = status.lock() {
                                                 s.device_created = false;
                                                 s.swapchain_active = false;
                                                 s.visualizer_shader_ready = false;
                                                 s.text_rasterizer_ready = false;
+                                                s.spout_active = false;
+                                                s.spout_error = None;
+                                                s.ndi_active = false;
+                                                s.ndi_error = None;
                                                 s.presented_fps = 0.0;
                                                 s.last_error = Some(err);
                                             }
                                         }
                                     }
+                                } else {
+                                    compute_mode = new_mode;
                                 }
                             }
                         }
@@ -4064,7 +4085,11 @@ mod win_impl {
                                 } else {
                                     dirty = false;
                                     if device_lost {
+                                        p.clear_layer_textures();
+                                        p.release_external_io();
                                         p.release_visualizer_pass();
+                                        p.release_mapping_pass();
+                                        p.release_text_pass();
                                         p.detach_swapchain();
                                         pipeline = None;
                                     }
@@ -4072,6 +4097,11 @@ mod win_impl {
                                         if device_lost {
                                             s.device_created = false;
                                             s.visualizer_shader_ready = false;
+                                            s.text_rasterizer_ready = false;
+                                            s.spout_active = false;
+                                            s.spout_error = None;
+                                            s.ndi_active = false;
+                                            s.ndi_error = None;
                                         }
                                         s.swapchain_active = false;
                                         s.presented_fps = 0.0;

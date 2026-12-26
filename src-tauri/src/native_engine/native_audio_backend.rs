@@ -10,7 +10,7 @@
 //! reports `available = false` and transparently falls back to WebView2 `<audio>`.
 
 use super::audio_engine::{
-    compute_effective_volume, AudioRingBuffer, LayerAudioState, MasterAudioState,
+    compute_effective_audio_gain, AudioRingBuffer, LayerAudioState, MasterAudioState,
 };
 use super::audio_pipeline::{NativeAudioVisualizerPipeline, RingBufferAudioSource};
 use super::decoder::validate_media_path;
@@ -131,25 +131,25 @@ impl Default for SharedAudioMixParams {
 }
 
 impl SharedAudioMixParams {
-    /// Computes the exact linear output gain (`0.0..=1.0`) matching WebView2 math.
+    /// Computes the exact linear output gain (`0.0..=1.0`) matching WebView2 math
+    /// with zero heap allocations (safe inside the real-time WASAPI audio callback).
     #[inline]
     pub fn effective_gain(&self) -> f32 {
         if !self.playing.load(Ordering::Acquire) {
             return 0.0;
         }
-        let layer = LayerAudioState {
-            media_type: "audio".to_string(),
-            enabled: true,
-            volume: f32::from_bits(self.layer_volume_bits.load(Ordering::Relaxed)),
-            mute: self.layer_mute.load(Ordering::Relaxed),
-            fade_factor: 1.0,
-        };
         let master = MasterAudioState {
             volume: f32::from_bits(self.master_volume_bits.load(Ordering::Relaxed)),
             mute: self.master_mute.load(Ordering::Relaxed),
             blackout: self.blackout.load(Ordering::Relaxed),
         };
-        compute_effective_volume(&layer, &master)
+        compute_effective_audio_gain(
+            true,
+            f32::from_bits(self.layer_volume_bits.load(Ordering::Relaxed)),
+            self.layer_mute.load(Ordering::Relaxed),
+            1.0,
+            &master,
+        )
     }
 
     pub fn set_layer_volume(&self, volume: f32) {
@@ -347,6 +347,7 @@ pub struct NativeAudioController {
     shared: Arc<SharedAudioMixParams>,
     ring: Arc<AudioRingBuffer>,
     analysis_ring: Arc<AudioRingBuffer>,
+    analysis_source: Mutex<RingBufferAudioSource>,
     active_path: Option<String>,
     last_error: Option<String>,
     #[cfg(feature = "native-audio")]
@@ -365,6 +366,7 @@ impl NativeAudioController {
             shared: Arc::new(SharedAudioMixParams::default()),
             ring: Arc::new(AudioRingBuffer::new(AUDIO_RING_CAPACITY_FRAMES)),
             analysis_ring: Arc::new(AudioRingBuffer::new(4096)),
+            analysis_source: Mutex::new(RingBufferAudioSource::new(4096, 48_000)),
             active_path: None,
             last_error: None,
             #[cfg(feature = "native-audio")]
@@ -481,13 +483,8 @@ impl NativeAudioController {
         &self,
         pipeline: &mut NativeAudioVisualizerPipeline,
     ) -> VisualizerSyncFrame {
-        let sr = self.shared.sample_rate_hz.load(Ordering::Relaxed).max(8_000);
-        let mut src = RingBufferAudioSource::new(2048, sr);
-        let mut chunk = [0.0_f32; 1024];
+        let mut chunk = [0.0_f32; 4096];
         let frames = self.analysis_ring.pop_interleaved_padded(&mut chunk);
-        if frames > 0 {
-            let _ = src.push_interleaved(&chunk[..frames * 2]);
-        }
         let layer_audio = LayerAudioState {
             media_type: "audio".to_string(),
             enabled: true,
@@ -500,7 +497,12 @@ impl NativeAudioController {
             mute: self.shared.master_mute.load(Ordering::Relaxed),
             blackout: self.shared.blackout.load(Ordering::Relaxed),
         };
-        let _beat = pipeline.tick(&mut src, &layer_audio, &master_audio);
+        if let Ok(mut src) = self.analysis_source.lock() {
+            if frames > 0 {
+                let _ = src.push_interleaved(&chunk[..frames * 2]);
+            }
+            let _beat = pipeline.tick(&mut *src, &layer_audio, &master_audio);
+        }
         pipeline.current_frame().clone()
     }
 
@@ -869,7 +871,8 @@ mod imp {
             decoder.reset();
         }
 
-        let mut sample_buf: Option<SampleBuffer<f32>> = None;
+        let mut sample_buf: Option<(SampleBuffer<f32>, u64, symphonia::core::audio::SignalSpec)> =
+            None;
         let mut stereo_tmp: Vec<f32> = Vec::with_capacity(8192);
         let mut resampled_tmp: Vec<f32> = Vec::with_capacity(12288);
         let mut resampler = LinearStereoResampler::new(initial_src_rate, out_rate);
@@ -905,8 +908,27 @@ mod imp {
 
             let packet = match format.next_packet() {
                 Ok(pkt) => pkt,
-                Err(SymphoniaError::IoError(_)) => {
+                Err(SymphoniaError::IoError(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
                     if shared.loop_enabled.load(Ordering::Acquire) {
+                        if let Err(e) = format.seek(
+                            SeekMode::Accurate,
+                            SeekTo::Time {
+                                time: Time::new(0, 0.0),
+                                track_id: Some(track_id),
+                            },
+                        ) {
+                            shared.set_decode_error(format!("Audio loop seek failed: {}", e));
+                            shared.playing.store(false, Ordering::Release);
+                            break;
+                        }
+                        decoder.reset();
+                        resampler.reset();
+                        shared.position_ms.store(0, Ordering::Release);
+                        continue;
+                    } else {
+                        // Rewind to start while paused so subsequent play() restarts cleanly.
                         let _ = format.seek(
                             SeekMode::Accurate,
                             SeekTo::Time {
@@ -917,12 +939,15 @@ mod imp {
                         decoder.reset();
                         resampler.reset();
                         shared.position_ms.store(0, Ordering::Release);
-                        continue;
-                    } else {
                         shared.playing.store(false, Ordering::Release);
                         thread::sleep(Duration::from_millis(16));
                         continue;
                     }
+                }
+                Err(SymphoniaError::IoError(io_err)) => {
+                    shared.set_decode_error(format!("Audio file read error: {}", io_err));
+                    shared.playing.store(false, Ordering::Release);
+                    break;
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     decoder.reset();
@@ -978,7 +1003,18 @@ mod imp {
             resampler.set_rates(spec.rate.max(8_000), dst_rate);
 
             let capacity = decoded.capacity() as u64;
-            let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(capacity, spec));
+            let needs_new_buf = match sample_buf.as_ref() {
+                Some((_, cap, prev_spec)) => {
+                    capacity > *cap
+                        || prev_spec.rate != spec.rate
+                        || prev_spec.channels != spec.channels
+                }
+                None => true,
+            };
+            if needs_new_buf {
+                sample_buf = Some((SampleBuffer::<f32>::new(capacity, spec), capacity, spec));
+            }
+            let (buf, _, _) = sample_buf.as_mut().unwrap();
             buf.copy_interleaved_ref(decoded);
             let interleaved = buf.samples();
             let frames = interleaved.len() / channels;
@@ -1147,5 +1183,24 @@ mod tests {
         assert!(after_stop.active_path.is_none());
         assert!(after_stop.last_error.is_none());
         assert!(!ctrl.shared.has_seek_request.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sample_visualizer_frame_drains_without_panicking_when_empty_or_populated() {
+        let ctrl = NativeAudioController::new();
+        let mut pipeline = NativeAudioVisualizerPipeline::new(48_000, 1024);
+        let empty = ctrl.sample_visualizer_frame(&mut pipeline);
+        assert!(empty.bass.is_finite() && empty.mid.is_finite() && empty.high.is_finite());
+
+        let tone: Vec<f32> = (0..512)
+            .flat_map(|i| {
+                let s = ((i as f32) * 0.08).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        assert_eq!(ctrl.analysis_ring.push_interleaved(&tone), 512);
+        let active = ctrl.sample_visualizer_frame(&mut pipeline);
+        assert!(active.bass.is_finite() && active.mid.is_finite() && active.high.is_finite());
+        assert!(!active.bins.is_empty());
     }
 }

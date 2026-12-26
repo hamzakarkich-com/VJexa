@@ -134,7 +134,7 @@ pub const fn is_ndi_compiled() -> bool {
 pub fn sanitize_sender_name(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && *c != '\\' && *c != '/')
         .take(64)
         .collect();
     let trimmed = cleaned.trim();
@@ -155,6 +155,7 @@ pub fn locate_ndi_runtime_dll() -> Option<PathBuf> {
         .into_iter()
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .collect();
     let fallbacks = [
         PathBuf::from(r"C:\Program Files\NDI\NDI 6 Runtime\v6"),
@@ -169,6 +170,9 @@ where
     I: IntoIterator<Item = &'a Path>,
 {
     for dir in dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(dll_name);
         if candidate.is_file() {
             return Some(candidate);
@@ -678,8 +682,11 @@ pub mod ndi_win {
             width: u32,
             height: u32,
         ) -> Result<(), String> {
-            let w = width.max(1);
-            let h = height.max(1);
+            if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                return Err(format!("NDI staging invalid dimensions: {}x{}", width, height));
+            }
+            let w = width;
+            let h = height;
             let needs_staging = match self.staging.as_ref() {
                 Some((_, sw, sh)) => *sw != w || *sh != h,
                 None => true,
@@ -729,13 +736,19 @@ pub mod ndi_win {
                     return Err("NDI staging mapped pointer was null".to_string());
                 }
                 let src_pitch = mapped.RowPitch as usize;
+                if src_pitch < row_bytes {
+                    context.Unmap(&staging_res, 0);
+                    return Err(format!(
+                        "NDI staging RowPitch ({}) smaller than row bytes ({})",
+                        src_pitch, row_bytes
+                    ));
+                }
                 let src_base = mapped.pData as *const u8;
-                let copy_len = row_bytes.min(src_pitch);
                 for row in 0..(h as usize) {
                     ptr::copy_nonoverlapping(
                         src_base.add(row * src_pitch),
                         self.frame_buf.as_mut_ptr().add(row * row_bytes),
-                        copy_len,
+                        row_bytes,
                     );
                 }
                 context.Unmap(&staging_res, 0);
@@ -852,5 +865,16 @@ mod tests {
         assert!(spout_registry_remove(&mut table, "VJexa Output"));
         assert_eq!(table[0], 0);
         assert!(!spout_registry_remove(&mut table, "VJexa Output"));
+    }
+
+    #[test]
+    fn sender_name_strips_path_separators_and_ndi_lookup_ignores_relative_dirs() {
+        assert_eq!(
+            sanitize_sender_name(r"Global\My/Sender", "VJexa Output"),
+            "GlobalMySender"
+        );
+        assert_eq!(sanitize_sender_name(r"\\//", "VJexa Output"), "VJexa Output");
+        let rel = Path::new("relative/ndi/dir");
+        assert!(find_ndi_dll_in_dirs([rel], "Processing.NDI.Lib.x64.dll").is_none());
     }
 }

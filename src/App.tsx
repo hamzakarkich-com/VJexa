@@ -1029,12 +1029,12 @@ function VJexaStudio() {
           d3d11IpcQueueRef.current.invalidate();
           try {
             await d3d11IpcQueueRef.current.enqueueForce(async () => {
-              await nativeRendererSyncVisualizers([]);
-              await nativeRendererSyncTextLayers([]);
+              await nativeRendererSyncVisualizers([]).catch(() => {});
+              await nativeRendererSyncTextLayers([]).catch(() => {});
               await nativeRendererCloseOutput().catch(() => {});
-              await nativeStopMultiLayers();
-              await nativeEngineControl({ type: 'stop' });
-              await nativeSetPreferredMediaBackend('webview2-html5');
+              await nativeStopMultiLayers().catch(() => {});
+              await nativeEngineControl({ type: 'stop' }).catch(() => {});
+              await nativeSetPreferredMediaBackend('webview2-html5').catch(() => {});
             });
             d3d11SyncCacheRef.current = createD3d11SyncCache();
             d3d11MultiLayerSigRef.current = '';
@@ -1051,6 +1051,7 @@ function VJexaStudio() {
             setD3d11TextReady(false);
 
             if (health === 'closed-externally') {
+              outputMetricsRef.current = null;
               outputControllerRef.current.clearPending();
               nativeOutputActiveRef.current = false;
               outputOpenRef.current = false;
@@ -1121,12 +1122,12 @@ function VJexaStudio() {
       void (async () => {
         try {
           await d3d11IpcQueueRef.current.enqueueForce(async () => {
-            await nativeRendererSyncVisualizers([]);
-            await nativeRendererSyncTextLayers([]);
+            await nativeRendererSyncVisualizers([]).catch(() => {});
+            await nativeRendererSyncTextLayers([]).catch(() => {});
             await nativeRendererCloseOutput().catch(() => {});
-            await nativeStopMultiLayers();
-            await nativeEngineControl({ type: 'stop' });
-            await nativeSetPreferredMediaBackend('webview2-html5');
+            await nativeStopMultiLayers().catch(() => {});
+            await nativeEngineControl({ type: 'stop' }).catch(() => {});
+            await nativeSetPreferredMediaBackend('webview2-html5').catch(() => {});
           });
           d3d11SyncCacheRef.current = createD3d11SyncCache();
           d3d11MultiLayerSigRef.current = '';
@@ -1666,6 +1667,13 @@ function VJexaStudio() {
     const timer = window.setInterval(() => {
       const activeId = nativeAudioSyncRef.current.activeLayerId;
       if (!activeId || inFlight || !nativeAudioSyncRef.current.lastPlaying) return;
+      const needsAudioFft = layersRef.current.some(
+        (l) =>
+          l.enabled &&
+          ((l.mediaType === 'audio' && l.visualizerConfig?.source !== 'mic') ||
+            hasActiveAudioMod(l.audioMod))
+      );
+      if (!needsAudioFft) return;
       inFlight = true;
       void nativeAudioVisualizerFrame()
         .then((frame) => {
@@ -2974,8 +2982,21 @@ function VJexaStudio() {
             true,
             settings.outputAlwaysOnTop !== false
           );
-          await new Promise((resolve) => window.setTimeout(resolve, 140));
-          const rStatus = await nativeGetRendererStatus();
+          // Poll briefly (up to ~1.2s) for cold GPU driver / DirectWrite initialization
+          // before declaring failure and falling back to WebView2.
+          let rStatus = await nativeGetRendererStatus();
+          for (let attempt = 0; attempt < 20; attempt += 1) {
+            if (
+              !rStatus ||
+              !rStatus.d3d11Compiled ||
+              rStatus.lastError ||
+              (rStatus.deviceCreated && rStatus.swapchainActive)
+            ) {
+              break;
+            }
+            await new Promise((resolve) => window.setTimeout(resolve, 60));
+            rStatus = await nativeGetRendererStatus();
+          }
           const vizReady = Boolean(rStatus?.visualizerShaderReady);
           const textReady = Boolean(rStatus?.textRasterizerReady);
           d3d11TextErrorRef.current = rStatus?.textError ?? null;
@@ -3115,12 +3136,12 @@ function VJexaStudio() {
       d3d11IpcQueueRef.current.invalidate();
       try {
         await d3d11IpcQueueRef.current.enqueueForce(async () => {
-          await nativeRendererSyncVisualizers([]);
-          await nativeRendererSyncTextLayers([]);
+          await nativeRendererSyncVisualizers([]).catch(() => {});
+          await nativeRendererSyncTextLayers([]).catch(() => {});
           await nativeRendererCloseOutput();
-          await nativeStopMultiLayers();
-          await nativeEngineControl({ type: 'stop' });
-          await nativeSetPreferredMediaBackend('webview2-html5');
+          await nativeStopMultiLayers().catch(() => {});
+          await nativeEngineControl({ type: 'stop' }).catch(() => {});
+          await nativeSetPreferredMediaBackend('webview2-html5').catch(() => {});
         });
       } catch (err) {
         closeFailed = true;
@@ -3331,8 +3352,14 @@ function VJexaStudio() {
       const norm = normalizeKeyString(seq);
 
       if (normalizeKeyString(shortcuts['Blackout output']) === norm) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+        const targetEl = e.target as HTMLElement | null;
+        const tag = targetEl?.tagName;
+        if (
+          tag !== 'INPUT' &&
+          tag !== 'TEXTAREA' &&
+          tag !== 'SELECT' &&
+          !targetEl?.isContentEditable
+        ) {
           e.preventDefault();
           actions['Blackout output']();
           return;

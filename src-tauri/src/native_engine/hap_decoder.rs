@@ -1072,6 +1072,15 @@ fn parse_mov_trak(trak: &[u8]) -> Result<Option<HapStreamIndex>, HapError> {
     let stsc_count = read_be_u32(stsc_data, 4)
         .ok_or_else(|| HapError::InvalidContainer("Truncated stsc".into()))?
         as usize;
+    let stsc_bytes_needed = stsc_count
+        .checked_mul(12)
+        .and_then(|n| n.checked_add(8))
+        .ok_or(HapError::OutputTooLarge)?;
+    if stsc_count > MAX_HAP_INDEX_SAMPLES || stsc_bytes_needed > stsc_data.len() {
+        return Err(HapError::InvalidContainer(
+            "Invalid or oversized stsc table".into(),
+        ));
+    }
     let mut stsc_entries = Vec::with_capacity(stsc_count);
     for i in 0..stsc_count {
         let first_chunk = read_be_u32(stsc_data, 8 + i * 12)
@@ -1124,8 +1133,10 @@ fn parse_mov_trak(trak: &[u8]) -> Result<Option<HapStreamIndex>, HapError> {
     let mut sample_durations = vec![0u32; sample_count];
     if let Some(d) = stts {
         let entry_count = read_be_u32(d, 4).unwrap_or(0) as usize;
+        let max_entries = d.len().saturating_sub(8) / 8;
+        let bounded_entries = entry_count.min(MAX_HAP_INDEX_SAMPLES).min(max_entries);
         let mut cursor = 0usize;
-        for i in 0..entry_count {
+        for i in 0..bounded_entries {
             let Some(cnt) = read_be_u32(d, 8 + i * 8) else {
                 break;
             };
@@ -1872,5 +1883,56 @@ mod tests {
         assert!(is_hap_file_candidate("clip.MOV"));
         assert!(is_hap_file_candidate("clip.avi"));
         assert!(!is_hap_file_candidate("clip.mp4"));
+    }
+
+    #[test]
+    fn mov_parser_rejects_oversized_or_truncated_stsc_without_panicking() {
+        let mut crafted = Vec::new();
+        let make_box = |kind: &[u8; 4], payload: &[u8]| {
+            let mut b = Vec::with_capacity(8 + payload.len());
+            b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            b.extend_from_slice(kind);
+            b.extend_from_slice(payload);
+            b
+        };
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let mut hap_entry = vec![0u8; 78];
+        hap_entry[0..4].copy_from_slice(&78u32.to_be_bytes());
+        hap_entry[4..8].copy_from_slice(b"Hap1");
+        hap_entry[32..34].copy_from_slice(&64u16.to_be_bytes());
+        hap_entry[34..36].copy_from_slice(&64u16.to_be_bytes());
+        stsd_payload.extend_from_slice(&hap_entry);
+
+        let mut stsz_payload = vec![0u8; 12];
+        stsz_payload[4..8].copy_from_slice(&16u32.to_be_bytes()); // constant sample size
+        stsz_payload[8..12].copy_from_slice(&1u32.to_be_bytes()); // 1 sample
+
+        let mut stco_payload = vec![0u8; 12];
+        stco_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stco_payload[8..12].copy_from_slice(&100u32.to_be_bytes());
+
+        // Claim 0xFFFF_FFFF stsc entries with only 8 bytes of payload.
+        let mut stsc_payload = vec![0u8; 8];
+        stsc_payload[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+
+        let mut stbl_payload = Vec::new();
+        stbl_payload.extend_from_slice(&make_box(b"stsd", &stsd_payload));
+        stbl_payload.extend_from_slice(&make_box(b"stsz", &stsz_payload));
+        stbl_payload.extend_from_slice(&make_box(b"stco", &stco_payload));
+        stbl_payload.extend_from_slice(&make_box(b"stsc", &stsc_payload));
+
+        let minf = make_box(b"minf", &make_box(b"stbl", &stbl_payload));
+        let mut mdhd_payload = vec![0u8; 20];
+        mdhd_payload[12..16].copy_from_slice(&30u32.to_be_bytes());
+        let mut mdia_payload = make_box(b"mdhd", &mdhd_payload);
+        mdia_payload.extend_from_slice(&minf);
+        let trak = make_box(b"trak", &make_box(b"mdia", &mdia_payload));
+        crafted.extend_from_slice(&make_box(b"moov", &trak));
+
+        match parse_mov_hap_index(&crafted) {
+            Err(HapError::InvalidContainer(msg)) => assert!(msg.contains("stsc"), "unexpected error: {}", msg),
+            other => panic!("expected stsc InvalidContainer error, got {:?}", other),
+        }
     }
 }

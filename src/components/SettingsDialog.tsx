@@ -335,6 +335,14 @@ export function SettingsDialog({
     const width = Math.max(320, Math.min(7680, Math.round(safeW)));
     const height = Math.max(180, Math.min(4320, Math.round(safeH)));
     stopMicTest();
+    if (isTauri) {
+      void nativeSetExternalVideoIoConfig({
+        spout_sender_enabled: Boolean(draftSettings.spoutEnabled),
+        spout_sender_name: draftSettings.spoutSenderName ?? 'VJexa Output',
+        ndi_sender_enabled: Boolean(draftSettings.ndiEnabled),
+        ndi_sender_name: draftSettings.ndiSenderName ?? 'VJexa Output',
+      });
+    }
     onSaveSettings({ ...draftSettings, width, height });
     onSaveShortcuts(draftShortcuts);
     onClose();
@@ -598,18 +606,7 @@ export function SettingsDialog({
                 externalIoStatus?.ndi_compiled && externalIoStatus?.ndi_runtime_found
               );
               const syncExternalIo = (patch: Partial<OutputSettings>) => {
-                const next = { ...draftSettings, ...patch };
-                setDraftSettings(next);
-                if (isTauri) {
-                  void nativeSetExternalVideoIoConfig({
-                    spout_sender_enabled: Boolean(next.spoutEnabled),
-                    spout_sender_name: next.spoutSenderName ?? 'VJexa Output',
-                    ndi_sender_enabled: Boolean(next.ndiEnabled),
-                    ndi_sender_name: next.ndiSenderName ?? 'VJexa Output',
-                  }).then((st) => {
-                    if (mountedRef.current && st) setExternalIoStatus(st);
-                  });
-                }
+                setDraftSettings((prev) => ({ ...prev, ...patch }));
               };
               return (
                 <>
@@ -1434,11 +1431,11 @@ export function SettingsDialog({
               Media Engine Transparency Note
             </div>
             <p className="text-[11px] leading-relaxed">
-              VJexa v{APP_DISPLAY_VERSION} keeps the proven HTML5/WebView2 2D Canvas engine as the default
-              compositor and fallback, while offering selectable experimental Direct3D 11 native
-              output on Windows for single-video playback with GPU color effects and blend modes.
-              FFmpeg and ffprobe use LGPL v2.1+ static builds from BtbN/FFmpeg-Builds when bundled
-              or installed via Settings.
+              VJexa v{APP_DISPLAY_VERSION} defaults to native Direct3D 11 output on Windows with
+              multi-layer video, local static images, instanced audio visualizers, DirectWrite text,
+              transforms/effects, and multi-slice mapping, while automatically falling back to the
+              WebView2 HTML5 Canvas/WebGL engine whenever needed. FFmpeg and ffprobe use LGPL v2.1+
+              static builds from BtbN/FFmpeg-Builds when bundled or installed via Settings.
             </p>
             {capabilities && capabilities.notes.length > 0 && (
               <ul className="mt-2 list-disc space-y-1 pl-4 text-[11px] text-vj-text-secondary">
