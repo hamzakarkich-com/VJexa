@@ -423,10 +423,28 @@ pub mod mf_win {
     const DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A_0007u32 as i32);
     const RPC_E_CHANGED_MODE_HR: HRESULT = HRESULT(0x8001_0106u32 as i32);
 
+    const VT_I8: u16 = 20;
+
     #[link(name = "propsys")]
     extern "system" {
-        fn InitPropVariantFromInt64(llval: i64, ppropvar: *mut c_void) -> HRESULT;
         fn PropVariantToInt64(propvarin: *const c_void, pllret: *mut i64) -> HRESULT;
+    }
+
+    /// Initializes a default (`VT_EMPTY`) Win32 `PROPVARIANT` as `VT_I8` (`hVal = value`).
+    /// Replaces `InitPropVariantFromInt64`, which is an inline helper in
+    /// `propvarutil.h` and is not exported by `propsys.dll`.
+    /// Accepting `&mut T` defers type resolution until `IMFSourceReader` and
+    /// `PropVariantClear` constrain `pos_var` without raw-pointer method calls.
+    unsafe fn init_propvariant_i64<T>(ppropvar: &mut T, value: i64) -> Result<(), HwFallbackReason> {
+        let size = std::mem::size_of::<T>();
+        if size < 16 {
+            return Err(HwFallbackReason::DecoderInitFailed);
+        }
+        let base = std::ptr::addr_of_mut!(*ppropvar).cast::<u8>();
+        base.write_bytes(0, size);
+        base.cast::<u16>().write_unaligned(VT_I8);
+        base.add(8).cast::<i64>().write_unaligned(value);
+        Ok(())
     }
 
     fn map_mf_hresult(hr: HRESULT) -> HwFallbackReason {
@@ -536,20 +554,14 @@ pub mod mf_win {
             self.playback_speed = clamp_playback_speed(speed);
         }
 
-        /// Flushes queued samples and seeks to `target_100ns` using `propsys::InitPropVariantFromInt64`.
+        /// Flushes queued samples and seeks to `target_100ns` using a `VT_I8` `PROPVARIANT`.
         pub fn seek_100ns(&mut self, target_100ns: i64) -> Result<(), HwFallbackReason> {
             let clamped = target_100ns.max(0);
             let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
             unsafe {
                 let _ = self.reader.Flush(stream_idx);
                 let mut pos_var = Default::default();
-                let init_hr = InitPropVariantFromInt64(
-                    clamped,
-                    std::ptr::addr_of_mut!(pos_var).cast::<c_void>(),
-                );
-                if init_hr.is_err() {
-                    return Err(HwFallbackReason::DecoderInitFailed);
-                }
+                init_propvariant_i64(&mut pos_var, clamped)?;
                 let time_fmt = GUID::zeroed();
                 let seek_res = self.reader.SetCurrentPosition(&time_fmt, &pos_var);
                 let _ = PropVariantClear(&mut pos_var);
