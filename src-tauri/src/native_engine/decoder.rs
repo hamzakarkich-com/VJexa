@@ -1066,6 +1066,8 @@ impl DecoderWorker {
                             .format
                             .expected_byte_len(active.stream.width, active.stream.height)
                             .unwrap_or(active.frame_bytes);
+                        active.tried_sw_fallback =
+                            active.backend == DecoderBackendKind::SoftwareFallback;
                         let reason = format!(
                             "Native HAP demux error ({}); falling back to FFmpeg pipe.",
                             hap_err

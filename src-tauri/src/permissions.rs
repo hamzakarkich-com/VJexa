@@ -246,7 +246,9 @@ pub async fn resolve_media_permission_request(
         if remember {
             let existing = crate::read_preferences_raw(&app);
             let merged = merge_permission_into_prefs_json(existing.as_deref(), kind, policy);
-            let _ = crate::write_preferences_raw(&app, &merged);
+            if let Err(err) = crate::write_preferences_raw(&app, &merged) {
+                eprintln!("Failed to persist media permission preference: {}", err);
+            }
         }
     }
 

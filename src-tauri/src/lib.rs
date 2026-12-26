@@ -30,6 +30,7 @@ const AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "ogg", "m4a", "aac"];
 const SCENE_SYNC_EVENT: &str = "vjexa-scene-sync";
 const FFMPEG_INSTALL_PROGRESS_EVENT: &str = "vjexa-ffmpeg-install-progress";
 const MAX_PROJECT_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_PREFERENCES_BYTES: u64 = 1 * 1024 * 1024;
 const MAX_SCAN_ENTRIES: usize = 10_000;
 const ALLOWED_UPDATER_HOSTS: &[&str] = &[
     "github.com",
@@ -1241,7 +1242,15 @@ fn prefs_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 pub(crate) fn read_preferences_raw(app: &AppHandle) -> Option<String> {
     let path = prefs_path(app).ok()?;
-    if !path.exists() {
+    if !path.is_file() {
+        return None;
+    }
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > MAX_PREFERENCES_BYTES {
+        eprintln!(
+            "Preferences file exceeds {} byte safety limit; ignoring.",
+            MAX_PREFERENCES_BYTES
+        );
         return None;
     }
     fs::read_to_string(path).ok()
@@ -1260,8 +1269,12 @@ fn save_preferences(app: AppHandle, contents: String) -> Result<(), String> {
 #[tauri::command]
 fn load_preferences(app: AppHandle) -> Result<Option<String>, String> {
     let path = prefs_path(&app)?;
-    if !path.exists() {
+    if !path.is_file() {
         return Ok(None);
+    }
+    let meta = fs::metadata(&path).map_err(|e| format!("Could not stat preferences: {}", e))?;
+    if meta.len() > MAX_PREFERENCES_BYTES {
+        return Err("Preferences file exceeds the 1 MB safety limit.".into());
     }
     fs::read_to_string(path).map(Some).map_err(|e| e.to_string())
 }

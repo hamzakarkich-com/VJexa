@@ -1,5 +1,5 @@
 import type { FitMode, LayerEffects, SceneSyncMessage, TextLayerConfig } from '../types';
-import { hasActiveAudioMod, hasActiveEffects } from './media';
+import { hasActiveAudioMod, hasActiveEffects, hasActiveTransform } from './media';
 import { isIdentityOutputMapping } from './outputMapping';
 
 /**
@@ -239,13 +239,15 @@ export function computeVisibleLayers<T extends CullableLayer>(
     if (!isOpaqueMedia) continue;
 
     const hasBlur = (l.effects?.blur ?? 0) > 0.001;
+    const isTransformed = hasActiveTransform(l.effects);
     const isOpaqueFullBlend =
       l.blendMode === 'normal' &&
       l.opacity >= 99.9 &&
       masterOpacity >= 99.9 &&
       rawFade >= 0.999 &&
       !l.fadingOut &&
-      !hasBlur;
+      !hasBlur &&
+      !isTransformed;
     if (!isOpaqueFullBlend) continue;
 
     if (cw <= 0 || ch <= 0) continue;

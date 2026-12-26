@@ -928,6 +928,23 @@ mod imp {
                         shared.position_ms.store(0, Ordering::Release);
                         continue;
                     } else {
+                        // Drain remaining ring-buffered audio tail before pausing/rewinding,
+                        // unless interrupted by shutdown, pause, seek, or loop toggle.
+                        let mut interrupted = false;
+                        while ring.available_read_frames() > 0 {
+                            if shutdown.load(Ordering::Acquire)
+                                || !shared.playing.load(Ordering::Acquire)
+                                || shared.has_seek_request.load(Ordering::Acquire)
+                                || shared.loop_enabled.load(Ordering::Acquire)
+                            {
+                                interrupted = true;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(8));
+                        }
+                        if interrupted {
+                            continue;
+                        }
                         // Rewind to start while paused so subsequent play() restarts cleanly.
                         let _ = format.seek(
                             SeekMode::Accurate,
@@ -1014,7 +1031,10 @@ mod imp {
             if needs_new_buf {
                 sample_buf = Some((SampleBuffer::<f32>::new(capacity, spec), capacity, spec));
             }
-            let (buf, _, _) = sample_buf.as_mut().unwrap();
+            let (buf, _, _) = match sample_buf.as_mut() {
+                Some(entry) => entry,
+                None => continue,
+            };
             buf.copy_interleaved_ref(decoded);
             let interleaved = buf.samples();
             let frames = interleaved.len() / channels;

@@ -111,7 +111,7 @@
               "Real-time audio visualizers (waveform, bars, circle, mirror-bars) with mic/Line-In/Stereo Mix device selector, live level meter, sensitivity, and Tap BPM",
               "Zero-setup bundled LGPL v2.1+ FFmpeg & ffprobe in Windows installers plus SHA-256 verified in-app download for Portable builds",
               "Always-on-Top borderless dual-monitor fullscreen output without stealing focus from Screen 1, with zero-copy direct media fast-path and pre-scaled LRU image cache",
-              "Experimental native Direct3D 11 Windows x64 video output with automatic WebView2 fallback",
+              "Native Direct3D 11 Windows x64 video output (default) with automatic WebView2 fallback",
               "Adaptive Performance Mode (Auto, Low-End, High) and Eco Preview throttling for Intel Integrated Graphics and low-RAM laptops",
               "Web MIDI API Learn & Note/CC controller mappings, Blackout (B), Master Mute (F6), and Emergency Stop",
               "Custom Accept/Deny permission dialogs, Error Boundary crash protection, atomic JSON v2 projects, missing-file relinking, and autosave recovery",
@@ -191,7 +191,7 @@
                 "name": "What is the difference between WebView2 Output and Direct3D 11 Output?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "WebView2 Output is the default, stable multi-layer compositor supporting video, image, text, camera, audio visualizers, blend modes, and transitions—including a zero-copy direct media fast-path for single clean video or image layers. Direct3D 11 Output is an experimental native Windows x64 renderer for single active video layers with effects; if an unsupported layer type is shown or initialization fails, VJexa automatically falls back to WebView2 Output."
+                  "text": "Direct3D 11 Output is the default native Windows x64 renderer for low-latency video, image, text, and audio visualizer output. If an unsupported layer type (such as live camera or animated GIF) is shown or D3D11 initialization fails, VJexa automatically falls back to WebView2 Output, which also provides a zero-copy direct media fast-path for single clean video or image layers."
                 }
               },
               {
@@ -227,7 +227,7 @@
           <li>Blend modes (Normal, Screen, Add, Multiply), transitions (Cut, Crossfade, Dip to Black, Additive Fade, Horizontal Wipe), effects, speed (0.25x–2.0x), and in/out loop points</li>
           <li>Real-time audio visualizers (waveform, bars, circle, mirror-bars) plus optional Mic/Line-In/Stereo Mix device selector, sensitivity, live level meter, and Tap BPM (local-only analysis)</li>
           <li>Zero-setup bundled LGPL v2.1+ FFmpeg &amp; ffprobe in Setup.exe and MSI installers; SHA-256 verified one-click download for Portable builds</li>
-          <li>Always-on-Top dual-monitor fullscreen output (focus-safe, hover-only Exit Output), zero-copy direct media fast-path, pre-scaled LRU image cache, and experimental Direct3D 11 output with WebView2 fallback</li>
+          <li>Always-on-Top dual-monitor fullscreen output (focus-safe, hover-only Exit Output), native Direct3D 11 output by default on Windows with automatic WebView2 fallback, zero-copy direct media fast-path, and pre-scaled LRU image cache</li>
           <li>Adaptive Performance Mode (Auto / Low-End / High) and Eco Preview throttling for Intel Integrated Graphics and low-RAM laptops</li>
           <li>Web MIDI Learn (Note/CC), Blackout (B), Master Mute (F6), Emergency Stop, custom Accept/Deny permission dialogs, Error Boundary protection, atomic JSON v2 saves, and autosave recovery</li>
           <li>Rolling GitHub stable releases with minisign-verified HTTPS auto-updates when configured</li>

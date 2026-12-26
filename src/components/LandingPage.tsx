@@ -73,7 +73,7 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
   {
     question: 'What is the difference between WebView2 Output and Direct3D 11 Output?',
     answer:
-      'WebView2 Output is the default, stable multi-layer compositor supporting video, image, text, camera, audio visualizers, blend modes, and transitions—including a zero-copy direct media fast-path for single clean video or image layers. Direct3D 11 Output is an experimental native Windows x64 renderer for single active video layers with effects; if an unsupported layer type is shown or initialization fails, VJexa automatically falls back to WebView2 Output.',
+      'Direct3D 11 Output is the default native Windows x64 renderer for low-latency video, image, text, and audio visualizer output. If an unsupported layer type (such as live camera or animated GIF) is shown or D3D11 initialization fails, VJexa automatically falls back to WebView2 Output, which also provides a zero-copy direct media fast-path for single clean video or image layers.',
   },
   {
     question: 'How do software updates work?',
@@ -427,8 +427,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         Route borderless fullscreen output to Screen 2 or a projector, reliably
                         pinned above the taskbar and notifications without stealing focus from
                         Screen 1. Includes zero-copy direct video/image display plus an{' '}
-                        <strong className="font-medium text-vj-text">experimental Direct3D 11</strong>{' '}
-                        Windows renderer with automatic WebView2 fallback.
+                        <strong className="font-medium text-vj-text">native Direct3D 11</strong>{' '}
+                        Windows default renderer with automatic WebView2 fallback.
                       </p>
                     </div>
                     <p className="mt-6 text-[13px] text-vj-text-muted">

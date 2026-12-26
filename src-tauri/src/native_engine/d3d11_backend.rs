@@ -3533,9 +3533,20 @@ mod win_impl {
                                                     }
                                                     Err(err) => {
                                                         if let Ok(mut s) = status.lock() {
+                                                            s.device_created = true;
+                                                            s.adapter_name =
+                                                                Some(new_p.adapter_name.clone());
+                                                            s.gpu_class = Some(new_p.gpu_class);
+                                                            s.is_hardware_adapter =
+                                                                new_p.is_hardware;
+                                                            s.nv12_srv_supported =
+                                                                new_p.nv12_srv_supported;
                                                             s.swapchain_active = false;
                                                             s.visualizer_shader_ready = false;
+                                                            s.visualizer_error =
+                                                                new_p.visualizer_init_error.clone();
                                                             s.text_rasterizer_ready = false;
+                                                            s.text_error = new_p.text_error();
                                                             s.spout_active = false;
                                                             s.spout_error = None;
                                                             s.ndi_active = false;
@@ -3652,6 +3663,7 @@ mod win_impl {
                     if !unsafe { IsWindow(h).as_bool() } {
                         if let Some(p) = pipeline.as_mut() {
                             p.clear_layer_textures();
+                            p.release_external_io();
                             p.release_visualizer_pass();
                             p.release_mapping_pass();
                             p.release_text_pass();
@@ -3663,6 +3675,10 @@ mod win_impl {
                         lifecycle.handle_hwnd_invalidated();
                         dirty = false;
                         if let Ok(mut s) = status.lock() {
+                            s.spout_active = false;
+                            s.spout_error = None;
+                            s.ndi_active = false;
+                            s.ndi_error = None;
                             s.swapchain_active = false;
                             s.output_hwnd_active = false;
                             s.presented_fps = 0.0;

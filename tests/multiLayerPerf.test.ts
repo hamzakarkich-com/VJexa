@@ -193,6 +193,28 @@ describe('computeVisibleLayers occlusion culling', () => {
     expect(res.visible.map((l) => l.id)).toEqual(['active']);
     expect(res.culledCount).toBe(0);
   });
+
+  it('keeps lower layers visible when an opaque top layer has an active 2D transform', () => {
+    const bg = makeLayer({ id: 'bg', zIndex: 1 });
+    const transforms = [
+      { offsetX: 20 },
+      { offsetY: -15 },
+      { scaleX: 0.5 },
+      { scaleY: 0.8 },
+      { rotationDeg: 15 },
+    ];
+    for (const fx of transforms) {
+      const res = computeVisibleLayers(
+        [bg, makeLayer({ id: 'top', zIndex: 2, effects: fx })],
+        1920,
+        1080,
+        'cover'
+      );
+      expect(res.occluderId).toBe('bg');
+      expect(res.culledCount).toBe(0);
+      expect(res.visible.map((l) => l.id)).toEqual(['bg', 'top']);
+    }
+  });
 });
 
 describe('createVsyncRenderScheduler single-VSync coalescing', () => {

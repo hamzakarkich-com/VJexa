@@ -710,7 +710,7 @@ pub mod dwrite_win {
             let anchor_y = resolve_text_anchor_y(&spec.position, h, spec.offset_y);
             let offset_x = resolve_text_offset_x(w, spec.offset_x);
             let origin_x = w * 0.04 + offset_x;
-            let origin_y = (anchor_y - box_h * 0.5).clamp(0.0, h);
+            let origin_y = (anchor_y - box_h * 0.5).clamp(0.0, (h - box_h).max(0.0));
 
             unsafe {
                 rt.BeginDraw();

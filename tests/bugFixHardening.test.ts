@@ -589,4 +589,47 @@ describe('deep audit regression checks', () => {
     expect(app).toContain("resolvedLower === 'y'");
     expect(app).toContain('RESERVED_KEYS.has(resolvedKey)');
   });
+
+  it('keeps exhaustive audit fixes intact across Rust backend and landing/SEO copy', () => {
+    const libRs = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
+    expect(libRs).toContain('const MAX_PREFERENCES_BYTES: u64 = 1 * 1024 * 1024;');
+    expect(libRs).toContain('Preferences file exceeds the 1 MB safety limit.');
+
+    const perms = readFileSync(resolve(process.cwd(), 'src-tauri/src/permissions.rs'), 'utf8');
+    expect(perms).toContain('Failed to persist media permission preference:');
+
+    const audio = readFileSync(
+      resolve(process.cwd(), 'src-tauri/src/native_engine/native_audio_backend.rs'),
+      'utf8'
+    );
+    expect(audio).toContain('while ring.available_read_frames() > 0');
+    expect(audio).not.toContain('sample_buf.as_mut().unwrap()');
+
+    const d3d11 = readFileSync(
+      resolve(process.cwd(), 'src-tauri/src/native_engine/d3d11_backend.rs'),
+      'utf8'
+    );
+    expect(d3d11).toMatch(/!unsafe \{ IsWindow\(h\)\.as_bool\(\) \}[\s\S]{0,240}release_external_io\(\)/);
+
+    const decoder = readFileSync(
+      resolve(process.cwd(), 'src-tauri/src/native_engine/decoder.rs'),
+      'utf8'
+    );
+    expect(decoder).toMatch(/Native HAP demux error[\s\S]{0,120}/);
+    expect(decoder.match(/active\.tried_sw_fallback =\s*active\.backend == DecoderBackendKind::SoftwareFallback;/g)?.length).toBeGreaterThanOrEqual(2);
+
+    const dwrite = readFileSync(
+      resolve(process.cwd(), 'src-tauri/src/native_engine/text_overlay_dwrite.rs'),
+      'utf8'
+    );
+    expect(dwrite).toContain('(anchor_y - box_h * 0.5).clamp(0.0, (h - box_h).max(0.0))');
+
+    const indexHtml = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+    expect(indexHtml.toLowerCase()).not.toContain('experimental native direct3d 11');
+    expect(indexHtml.toLowerCase()).not.toContain('experimental direct3d 11');
+
+    const landing = readFileSync(resolve(process.cwd(), 'src/components/LandingPage.tsx'), 'utf8');
+    expect(landing.toLowerCase()).not.toContain('experimental direct3d 11');
+    expect(landing).not.toContain('WebView2 Output is the default');
+  });
 });
