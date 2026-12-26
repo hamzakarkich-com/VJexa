@@ -520,7 +520,9 @@ pub mod dwrite_win {
     };
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+        D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1_RENDER_TARGET_USAGE_NONE,
     };
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Device, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
@@ -606,15 +608,15 @@ pub mod dwrite_win {
                 .map_err(|e| format!("DirectWrite IDXGISurface cast failed: {}", e))?;
 
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: Default::default(),
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
                 dpiX: 96.0,
                 dpiY: 96.0,
-                usage: Default::default(),
-                minLevel: Default::default(),
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
             let rt = unsafe { self.d2d_factory.CreateDxgiSurfaceRenderTarget(&surface, &rt_props) }
                 .map_err(|e| format!("CreateDxgiSurfaceRenderTarget failed: {}", e))?;

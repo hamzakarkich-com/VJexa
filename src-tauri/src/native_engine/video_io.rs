@@ -551,7 +551,7 @@ pub mod ndi_win {
     use std::ffi::{c_void, CString, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
-    use windows::core::{s, PCSTR, PCWSTR};
+    use windows::core::{s, Interface, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,

@@ -67,5 +67,6 @@ windows_mf = { package = "windows", version = "0.58", optional = true, features 
 ] }
 # Optional shared-memory Win32 feature unified into windows 0.58 only when --features spout is enabled.
 windows_spout = { package = "windows", version = "0.58", optional = true, features = [
+    "Win32_Security",
     "Win32_System_Memory",
 ] }

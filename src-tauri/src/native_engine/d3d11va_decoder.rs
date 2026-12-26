@@ -600,7 +600,6 @@ pub mod mf_win {
                 .map_err(|_| HwFallbackReason::DecoderInitFailed)?;
 
             let mut tex_ptr: *mut c_void = std::ptr::null_mut();
-            let mut subresource_index = 0u32;
             unsafe {
                 dxgi_buf
                     .GetResource(&ID3D11Texture2D::IID, &mut tex_ptr)
@@ -609,8 +608,8 @@ pub mod mf_win {
                     return Err(HwFallbackReason::DecoderInitFailed);
                 }
                 let texture = ID3D11Texture2D::from_raw(tex_ptr);
-                dxgi_buf
-                    .GetSubresourceIndex(&mut subresource_index)
+                let subresource_index = dxgi_buf
+                    .GetSubresourceIndex()
                     .map_err(|e| map_mf_hresult(e.code()))?;
                 Ok(Some(D3d11vaFrame {
                     texture,

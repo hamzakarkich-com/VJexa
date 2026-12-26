@@ -562,10 +562,12 @@ mod imp {
     use symphonia::core::probe::Hint;
     use symphonia::core::units::Time;
 
+    use std::sync::mpsc;
+
     pub struct ActiveAudioRuntime {
         shutdown: Arc<AtomicBool>,
         decoder_thread: Option<JoinHandle<()>>,
-        _stream: Stream,
+        audio_thread: Option<JoinHandle<()>>,
     }
 
     impl ActiveAudioRuntime {
@@ -576,99 +578,157 @@ mod imp {
             analysis_ring: Arc<AudioRingBuffer>,
             start_ms: u64,
         ) -> Result<Self, String> {
-            let host = cpal::default_host();
-            let device = host
-                .default_output_device()
-                .ok_or_else(|| "No default audio output device available.".to_string())?;
-            let supported = device
-                .default_output_config()
-                .map_err(|e| format!("Could not query audio output config: {}", e))?;
-            let sample_format = supported.sample_format();
-            let out_channels = supported.channels().max(1) as usize;
-            let sample_rate = supported.sample_rate().0;
-            shared.sample_rate_hz.store(sample_rate, Ordering::Relaxed);
-            let config = supported.into();
-
             let shutdown = Arc::new(AtomicBool::new(false));
+            let audio_shutdown = Arc::clone(&shutdown);
+            let audio_shared = Arc::clone(&shared);
+            let audio_ring = Arc::clone(&ring);
+            let audio_analysis = Arc::clone(&analysis_ring);
+
+            // In cpal 0.15, `cpal::Stream` is `!Send + !Sync` on Windows WASAPI.
+            // Keep the host, device, and stream strictly on a dedicated output thread
+            // so `ActiveAudioRuntime` (and `NativeEngineManager`) remain `Send + Sync`.
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let audio_thread = thread::Builder::new()
+                .name("vjexa-native-audio-output".to_string())
+                .spawn(move || {
+                    let host = cpal::default_host();
+                    let device = match host.default_output_device() {
+                        Some(d) => d,
+                        None => {
+                            let _ = ready_tx
+                                .send(Err("No default audio output device available.".to_string()));
+                            return;
+                        }
+                    };
+                    let supported = match device.default_output_config() {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!(
+                                "Could not query audio output config: {}",
+                                e
+                            )));
+                            return;
+                        }
+                    };
+                    let sample_format = supported.sample_format();
+                    let out_channels = supported.channels().max(1) as usize;
+                    let sample_rate = supported.sample_rate().0;
+                    audio_shared
+                        .sample_rate_hz
+                        .store(sample_rate, Ordering::Relaxed);
+                    let config: cpal::StreamConfig = supported.into();
+
+                    let cb_shared = Arc::clone(&audio_shared);
+                    let err_shared = Arc::clone(&audio_shared);
+                    let err_fn = move |err: cpal::StreamError| {
+                        let code = match err {
+                            cpal::StreamError::DeviceNotAvailable => {
+                                STREAM_ERR_DEVICE_NOT_AVAILABLE
+                            }
+                            _ => STREAM_ERR_BACKEND_SPECIFIC,
+                        };
+                        err_shared.set_stream_error_code(code);
+                    };
+
+                    let stream_res = match sample_format {
+                        SampleFormat::F32 => build_stream::<f32>(
+                            &device,
+                            &config,
+                            out_channels,
+                            audio_ring,
+                            audio_analysis,
+                            cb_shared,
+                            err_fn,
+                        ),
+                        SampleFormat::I16 => build_stream::<i16>(
+                            &device,
+                            &config,
+                            out_channels,
+                            audio_ring,
+                            audio_analysis,
+                            cb_shared,
+                            err_fn,
+                        ),
+                        SampleFormat::U16 => build_stream::<u16>(
+                            &device,
+                            &config,
+                            out_channels,
+                            audio_ring,
+                            audio_analysis,
+                            cb_shared,
+                            err_fn,
+                        ),
+                        other => Err(format!("Unsupported WASAPI sample format: {:?}", other)),
+                    };
+
+                    let stream = match stream_res {
+                        Ok(s) => s,
+                        Err(msg) => {
+                            let _ = ready_tx.send(Err(msg));
+                            return;
+                        }
+                    };
+
+                    if let Err(e) = stream.play() {
+                        let _ = ready_tx
+                            .send(Err(format!("Failed to start audio output stream: {}", e)));
+                        return;
+                    }
+
+                    let _ = ready_tx.send(Ok(()));
+                    while !audio_shutdown.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(16));
+                    }
+                    drop(stream);
+                })
+                .map_err(|e| format!("Could not spawn native audio output thread: {}", e))?;
+
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    shutdown.store(true, Ordering::Release);
+                    let _ = audio_thread.join();
+                    return Err(msg);
+                }
+                Err(_) => {
+                    shutdown.store(true, Ordering::Release);
+                    let _ = audio_thread.join();
+                    return Err("Native audio output thread exited unexpectedly.".to_string());
+                }
+            }
+
+            // Spawn the decode thread only after the output thread has published the
+            // actual WASAPI output sample rate into `shared.sample_rate_hz`.
             let dec_shutdown = Arc::clone(&shutdown);
             let dec_shared = Arc::clone(&shared);
             let dec_ring = Arc::clone(&ring);
 
-            let decoder_thread = thread::Builder::new()
+            let decoder_thread = match thread::Builder::new()
                 .name("vjexa-native-audio-decode".to_string())
                 .spawn(move || {
                     run_decode_loop(&path, dec_shutdown, dec_shared, dec_ring, start_ms);
-                })
-                .map_err(|e| format!("Could not spawn native audio decode thread: {}", e))?;
-
-            let cb_ring = Arc::clone(&ring);
-            let cb_analysis = Arc::clone(&analysis_ring);
-            let cb_shared = Arc::clone(&shared);
-            let err_shared = Arc::clone(&shared);
-            let err_fn = move |err: cpal::StreamError| {
-                let code = match err {
-                    cpal::StreamError::DeviceNotAvailable => STREAM_ERR_DEVICE_NOT_AVAILABLE,
-                    _ => STREAM_ERR_BACKEND_SPECIFIC,
-                };
-                err_shared.set_stream_error_code(code);
-            };
-
-            let stream_res = match sample_format {
-                SampleFormat::F32 => build_stream::<f32>(
-                    &device,
-                    &config,
-                    out_channels,
-                    cb_ring,
-                    cb_analysis,
-                    cb_shared,
-                    err_fn,
-                ),
-                SampleFormat::I16 => build_stream::<i16>(
-                    &device,
-                    &config,
-                    out_channels,
-                    cb_ring,
-                    cb_analysis,
-                    cb_shared,
-                    err_fn,
-                ),
-                SampleFormat::U16 => build_stream::<u16>(
-                    &device,
-                    &config,
-                    out_channels,
-                    cb_ring,
-                    cb_analysis,
-                    cb_shared,
-                    err_fn,
-                ),
-                other => Err(format!("Unsupported WASAPI sample format: {:?}", other)),
-            };
-
-            let stream = match stream_res {
-                Ok(s) => s,
-                Err(msg) => {
+                }) {
+                Ok(h) => h,
+                Err(e) => {
                     shutdown.store(true, Ordering::Release);
-                    let _ = decoder_thread.join();
-                    return Err(msg);
+                    let _ = audio_thread.join();
+                    return Err(format!("Could not spawn native audio decode thread: {}", e));
                 }
             };
-
-            if let Err(e) = stream.play() {
-                shutdown.store(true, Ordering::Release);
-                let _ = decoder_thread.join();
-                return Err(format!("Failed to start audio output stream: {}", e));
-            }
 
             Ok(Self {
                 shutdown,
                 decoder_thread: Some(decoder_thread),
-                _stream: stream,
+                audio_thread: Some(audio_thread),
             })
         }
 
         pub fn stop(&mut self) {
             self.shutdown.store(true, Ordering::Release);
             if let Some(handle) = self.decoder_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.audio_thread.take() {
                 let _ = handle.join();
             }
         }
