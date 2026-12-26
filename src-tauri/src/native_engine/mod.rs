@@ -199,6 +199,9 @@ struct ManagerInner {
     on_output_closed: Option<CloseRequestedCallback>,
     texture_pool: GpuTexturePool,
     output_surface: CompositorSurface,
+    external_io: video_io::ExternalVideoIoConfig,
+    native_audio: native_audio_backend::NativeAudioController,
+    d3d11va_pool: d3d11va_decoder::D3d11vaDecoderPool,
     last_playing: bool,
     last_loop_enabled: bool,
     last_speed: f64,
@@ -233,6 +236,9 @@ impl NativeEngineManager {
                 on_output_closed: None,
                 texture_pool: GpuTexturePool::new(max_vram),
                 output_surface: CompositorSurface::new("output", 1920, 1080, 1.0, false),
+                external_io: video_io::ExternalVideoIoConfig::default(),
+                native_audio: native_audio_backend::NativeAudioController::new(),
+                d3d11va_pool: d3d11va_decoder::D3d11vaDecoderPool::for_gpu(config.gpu_class),
                 last_playing: false,
                 last_loop_enabled: false,
                 last_speed: 1.0,
@@ -925,11 +931,139 @@ impl NativeEngineManager {
         }
         Ok(())
     }
+
+    /// Returns honest status of optional Spout2 / NDI external video I/O senders.
+    pub fn external_video_io_status(&self) -> Result<video_io::ExternalVideoIoStatus, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        Ok(video_io::query_external_io_status(&guard.external_io))
+    }
+
+    /// Updates sanitized Spout2 / NDI sender preferences and returns honest status.
+    pub fn set_external_video_io_config(
+        &self,
+        cfg: video_io::ExternalVideoIoConfig,
+    ) -> Result<video_io::ExternalVideoIoStatus, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        guard.external_io = video_io::ExternalVideoIoConfig {
+            spout_sender_enabled: cfg.spout_sender_enabled,
+            spout_sender_name: video_io::sanitize_sender_name(
+                &cfg.spout_sender_name,
+                "VJexa Output",
+            ),
+            ndi_sender_enabled: cfg.ndi_sender_enabled,
+            ndi_sender_name: video_io::sanitize_sender_name(&cfg.ndi_sender_name, "VJexa Output"),
+        };
+        Ok(video_io::query_external_io_status(&guard.external_io))
+    }
+
+    /// Returns honest status of the optional native WASAPI audio engine.
+    pub fn native_audio_status(&self) -> Result<native_audio_backend::NativeAudioStatus, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        Ok(guard.native_audio.status())
+    }
+
+    /// Opens an audio track on the optional native WASAPI engine (honest Err when feature disabled).
+    pub fn native_audio_open(
+        &self,
+        path: &str,
+        autoplay: bool,
+        loop_enabled: bool,
+        start_ms: u64,
+    ) -> Result<native_audio_backend::NativeAudioStatus, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        guard
+            .native_audio
+            .open_track(path, autoplay, loop_enabled, start_ms)
+    }
+
+    /// Applies transport or mix updates to the native audio controller.
+    #[allow(clippy::too_many_arguments)]
+    pub fn native_audio_control(
+        &self,
+        playing: Option<bool>,
+        loop_enabled: Option<bool>,
+        seek_ms: Option<u64>,
+        layer_volume: Option<f32>,
+        layer_mute: Option<bool>,
+        master_volume: Option<f32>,
+        master_mute: Option<bool>,
+        blackout: Option<bool>,
+    ) -> Result<native_audio_backend::NativeAudioStatus, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if let Some(p) = playing {
+            if p {
+                guard.native_audio.play();
+            } else {
+                guard.native_audio.pause();
+            }
+        }
+        if let Some(l) = loop_enabled {
+            guard.native_audio.set_loop(l);
+        }
+        if let Some(ms) = seek_ms {
+            guard.native_audio.seek(ms);
+        }
+        let cur = guard.native_audio.status();
+        guard.native_audio.set_mix_state(
+            layer_volume.unwrap_or(cur.volume),
+            layer_mute.unwrap_or(cur.mute),
+            master_volume.unwrap_or(100.0),
+            master_mute.unwrap_or(false),
+            blackout.unwrap_or(cur.blackout),
+        );
+        Ok(guard.native_audio.status())
+    }
+
+    /// Stops any active native audio playback cleanly and returns honest status.
+    pub fn native_audio_stop(&self) -> Result<native_audio_backend::NativeAudioStatus, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        guard.native_audio.stop();
+        Ok(guard.native_audio.status())
+    }
+
+    /// Returns honest pool budget and compilation status for zero-copy D3D11VA hardware decode.
+    pub fn d3d11va_pool_status(&self) -> Result<d3d11va_decoder::D3d11vaPoolStatus, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        Ok(guard.d3d11va_pool.status())
+    }
+
+    /// Returns honest readiness status for native DirectWrite text rasterization.
+    pub fn text_rasterizer_status(&self) -> text_overlay_dwrite::TextRasterizerStatus {
+        text_overlay_dwrite::TextRasterizerStatus::default()
+    }
+
+    /// Returns whether the optional HAP codec feature flag is compiled into this build.
+    pub const fn hap_codec_compiled() -> bool {
+        cfg!(feature = "hap")
+    }
 }
 
 impl Drop for NativeEngineManager {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.inner.lock() {
+            guard.native_audio.stop();
+            guard.d3d11va_pool.release_all();
             if let Some(mut presenter) = guard.presenter.take() {
                 presenter.shutdown();
             }

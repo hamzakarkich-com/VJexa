@@ -48,9 +48,12 @@ import {
   formatBinarySourceLabel,
   isTauriRuntime,
   nativeCheckEngineCapabilities,
+  nativeGetExternalVideoIoStatus,
   nativeGetRendererStatus,
   nativeInstallFfmpegRuntime,
+  nativeSetExternalVideoIoConfig,
   subscribeFfmpegInstallProgress,
+  type ExternalVideoIoStatusPayload,
 } from '../lib/tauriBridge';
 import {
   AudioReactiveEngine,
@@ -137,6 +140,7 @@ export function SettingsDialog({
   const [testMicError, setTestMicError] = useState<string | null>(null);
   const [testMicNoSignal, setTestMicNoSignal] = useState(false);
   const [liveMetrics, setLiveMetrics] = useState<EngineMetrics>(engineMetrics);
+  const [externalIoStatus, setExternalIoStatus] = useState<ExternalVideoIoStatusPayload | null>(null);
   const isTauri = isTauriRuntime();
 
   const [testEngine] = useState<AudioReactiveEngine>(() => new AudioReactiveEngine());
@@ -196,6 +200,11 @@ export function SettingsDialog({
   useEffect(() => {
     mountedRef.current = true;
     void refreshAudioDevices();
+    if (isTauri) {
+      void nativeGetExternalVideoIoStatus().then((st) => {
+        if (mountedRef.current && st) setExternalIoStatus(st);
+      });
+    }
     const unsubDevices = subscribeAudioDeviceChange(() => {
       void refreshAudioDevices();
     });
@@ -204,7 +213,7 @@ export function SettingsDialog({
       unsubDevices();
       testEngine.stop();
     };
-  }, [refreshAudioDevices, testEngine]);
+  }, [isTauri, refreshAudioDevices, testEngine]);
 
   useEffect(() => {
     testEngine.setSensitivity(
@@ -549,7 +558,7 @@ export function SettingsDialog({
             </select>
             <p className="mt-2 text-[11px] leading-relaxed text-vj-text-muted">
               {(draftSettings.outputEngine ?? 'webview2') === 'd3d11'
-                ? 'Opens a native borderless Direct3D 11 output window driven by FFmpeg decoding (single active video layer + effects & blend modes). Falls back automatically to WebView2 if unavailable or if initialization fails. Note: the “NVIDIA Overlay (Alt+Z)” toast is an external driver overlay — VJexa reuses its output window to avoid re-triggering it on re-open; to hide it on first launch, disable the overlay for vjexa.exe in the NVIDIA App.'
+                ? 'Opens a native borderless Direct3D 11 output window supporting multi-layer video (via FFmpeg subprocess pipes), local static images, instanced audio visualizers, transforms/effects, blend modes, and multi-slice mapping. Camera, text, animated GIFs, and remote URLs fall back automatically to WebView2. Note: the “NVIDIA Overlay (Alt+Z)” toast is an external driver overlay — disable it for vjexa.exe in the NVIDIA App if desired.'
                 : 'Uses the proven multi-layer WebView2 HTML5 canvas compositor supporting video, image, text, camera, transitions, and blend modes.'}
             </p>
           </div>
@@ -579,63 +588,105 @@ export function SettingsDialog({
                 External Video I/O (Windows)
               </div>
               <div className="mt-0.5 text-[11px] text-vj-text-muted">
-                Optional zero-copy output sharing preferences for Spout2 and NDI (disabled by default; requires compatible Windows build/runtime).
+                Optional output sharing preferences saved with your project. Active streaming requires the matching Windows build feature and installed runtime.
               </div>
             </div>
 
-            <div className="space-y-2">
-              <label className="flex items-center gap-2.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(draftSettings.spoutEnabled)}
-                  onChange={(e) =>
-                    setDraftSettings((s) => ({ ...s, spoutEnabled: e.target.checked }))
-                  }
-                  className="vj-check shrink-0"
-                />
-                Spout2 Sender (DXGI shared texture)
-              </label>
-              {draftSettings.spoutEnabled && (
-                <input
-                  type="text"
-                  maxLength={64}
-                  aria-label="Spout2 sender name"
-                  placeholder="VJexa Output"
-                  value={draftSettings.spoutSenderName ?? 'VJexa Output'}
-                  onChange={(e) =>
-                    setDraftSettings((s) => ({ ...s, spoutSenderName: e.target.value }))
-                  }
-                  className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
-                />
-              )}
-            </div>
+            {(() => {
+              const spoutReady = Boolean(externalIoStatus?.spout_compiled);
+              const ndiReady = Boolean(
+                externalIoStatus?.ndi_compiled && externalIoStatus?.ndi_runtime_found
+              );
+              const syncExternalIo = (patch: Partial<OutputSettings>) => {
+                const next = { ...draftSettings, ...patch };
+                setDraftSettings(next);
+                if (isTauri) {
+                  void nativeSetExternalVideoIoConfig({
+                    spout_sender_enabled: Boolean(next.spoutEnabled),
+                    spout_sender_name: next.spoutSenderName ?? 'VJexa Output',
+                    ndi_sender_enabled: Boolean(next.ndiEnabled),
+                    ndi_sender_name: next.ndiSenderName ?? 'VJexa Output',
+                  }).then((st) => {
+                    if (mountedRef.current && st) setExternalIoStatus(st);
+                  });
+                }
+              };
+              return (
+                <>
+                  <div className="space-y-1.5">
+                    <label
+                      className={`flex items-center gap-2.5 text-[12px] ${
+                        spoutReady
+                          ? 'text-vj-text-secondary hover:text-vj-text cursor-pointer'
+                          : 'text-vj-text-faint cursor-not-allowed'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!spoutReady}
+                        checked={spoutReady && Boolean(draftSettings.spoutEnabled)}
+                        onChange={(e) => syncExternalIo({ spoutEnabled: e.target.checked })}
+                        className="vj-check shrink-0 disabled:opacity-50"
+                      />
+                      <span>Spout2 Sender (DXGI shared texture)</span>
+                    </label>
+                    {!spoutReady && (
+                      <p className="pl-6 text-[10px] text-vj-text-muted">
+                        Not included in this build (requires Windows build with `--features spout`).
+                      </p>
+                    )}
+                    {spoutReady && draftSettings.spoutEnabled && (
+                      <input
+                        type="text"
+                        maxLength={64}
+                        aria-label="Spout2 sender name"
+                        placeholder="VJexa Output"
+                        value={draftSettings.spoutSenderName ?? 'VJexa Output'}
+                        onChange={(e) => syncExternalIo({ spoutSenderName: e.target.value })}
+                        className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
+                      />
+                    )}
+                  </div>
 
-            <div className="space-y-2 border-t border-vj-border/70 pt-2.5">
-              <label className="flex items-center gap-2.5 text-[12px] text-vj-text-secondary hover:text-vj-text cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(draftSettings.ndiEnabled)}
-                  onChange={(e) =>
-                    setDraftSettings((s) => ({ ...s, ndiEnabled: e.target.checked }))
-                  }
-                  className="vj-check shrink-0"
-                />
-                NDI Sender (uses installed NDI runtime)
-              </label>
-              {draftSettings.ndiEnabled && (
-                <input
-                  type="text"
-                  maxLength={64}
-                  aria-label="NDI sender name"
-                  placeholder="VJexa Output"
-                  value={draftSettings.ndiSenderName ?? 'VJexa Output'}
-                  onChange={(e) =>
-                    setDraftSettings((s) => ({ ...s, ndiSenderName: e.target.value }))
-                  }
-                  className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
-                />
-              )}
-            </div>
+                  <div className="space-y-1.5 border-t border-vj-border/70 pt-2.5">
+                    <label
+                      className={`flex items-center gap-2.5 text-[12px] ${
+                        ndiReady
+                          ? 'text-vj-text-secondary hover:text-vj-text cursor-pointer'
+                          : 'text-vj-text-faint cursor-not-allowed'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!ndiReady}
+                        checked={ndiReady && Boolean(draftSettings.ndiEnabled)}
+                        onChange={(e) => syncExternalIo({ ndiEnabled: e.target.checked })}
+                        className="vj-check shrink-0 disabled:opacity-50"
+                      />
+                      <span>NDI Sender (uses installed NDI runtime)</span>
+                    </label>
+                    {!ndiReady && (
+                      <p className="pl-6 text-[10px] text-vj-text-muted">
+                        {externalIoStatus?.ndi_compiled && !externalIoStatus?.ndi_runtime_found
+                          ? 'NDI runtime DLL not found on this machine.'
+                          : 'Not included in this build (requires Windows build with `--features ndi` and NDI runtime).'}
+                      </p>
+                    )}
+                    {ndiReady && draftSettings.ndiEnabled && (
+                      <input
+                        type="text"
+                        maxLength={64}
+                        aria-label="NDI sender name"
+                        placeholder="VJexa Output"
+                        value={draftSettings.ndiSenderName ?? 'VJexa Output'}
+                        onChange={(e) => syncExternalIo({ ndiSenderName: e.target.value })}
+                        className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
+                      />
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

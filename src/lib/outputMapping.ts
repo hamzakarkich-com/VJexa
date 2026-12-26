@@ -485,3 +485,65 @@ export function buildSliceCssMatrix3d(
   ];
   return `matrix3d(${colMajor.map((n) => Number(n.toFixed(7))).join(',')})`;
 }
+
+/**
+ * Builds a CSS `mask-image` string approximating soft-edge blending (with gamma midpoint)
+ * for the WebView2 fallback window. Returns `null` when disabled or all margins are 0.
+ */
+export function buildSoftEdgeCssMask(
+  cfg?: Partial<OutputMappingConfig> | null,
+  activeSlice?: OutputSliceConfig | null
+): string | null {
+  if (!cfg || !cfg.enabled) return null;
+  const src = activeSlice ?? normalizeOutputMapping(cfg);
+  const left = clampRange(src.softEdgeLeft, 0, 0.4, 0);
+  const right = clampRange(src.softEdgeRight, 0, 0.4, 0);
+  const top = clampRange(src.softEdgeTop, 0, 0.4, 0);
+  const bottom = clampRange(src.softEdgeBottom, 0, 0.4, 0);
+  if (left <= 1e-4 && right <= 1e-4 && top <= 1e-4 && bottom <= 1e-4) {
+    return null;
+  }
+  const gamma = clampRange(src.softEdgeGamma, 0.5, 3.0, 2.0);
+  const midAlpha = Number(Math.pow(0.5, gamma).toFixed(3));
+  const pct = (v: number) => `${Number((v * 100).toFixed(2))}%`;
+
+  const layers: string[] = [];
+  if (left > 1e-4 || right > 1e-4) {
+    const stops: string[] = [];
+    if (left > 1e-4) {
+      stops.push(`rgba(0,0,0,0) 0%`, `rgba(0,0,0,${midAlpha}) ${pct(left * 0.5)}`, `rgba(0,0,0,1) ${pct(left)}`);
+    } else {
+      stops.push(`rgba(0,0,0,1) 0%`);
+    }
+    if (right > 1e-4) {
+      stops.push(
+        `rgba(0,0,0,1) ${pct(1 - right)}`,
+        `rgba(0,0,0,${midAlpha}) ${pct(1 - right * 0.5)}`,
+        `rgba(0,0,0,0) 100%`
+      );
+    } else {
+      stops.push(`rgba(0,0,0,1) 100%`);
+    }
+    layers.push(`linear-gradient(to right, ${stops.join(', ')})`);
+  }
+  if (top > 1e-4 || bottom > 1e-4) {
+    const stops: string[] = [];
+    if (top > 1e-4) {
+      stops.push(`rgba(0,0,0,0) 0%`, `rgba(0,0,0,${midAlpha}) ${pct(top * 0.5)}`, `rgba(0,0,0,1) ${pct(top)}`);
+    } else {
+      stops.push(`rgba(0,0,0,1) 0%`);
+    }
+    if (bottom > 1e-4) {
+      stops.push(
+        `rgba(0,0,0,1) ${pct(1 - bottom)}`,
+        `rgba(0,0,0,${midAlpha}) ${pct(1 - bottom * 0.5)}`,
+        `rgba(0,0,0,0) 100%`
+      );
+    } else {
+      stops.push(`rgba(0,0,0,1) 100%`);
+    }
+    layers.push(`linear-gradient(to bottom, ${stops.join(', ')})`);
+  }
+  return layers.join(', ');
+}
+

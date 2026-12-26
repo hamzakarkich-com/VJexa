@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { BlendMode, CompositorBackend, LayerEffects, SceneSyncMessage } from '../types';
 import {
   DEFAULT_LAYER_EFFECTS,
@@ -17,6 +17,7 @@ import {
 import {
   buildCssMatrix3d,
   buildSliceCssMatrix3d,
+  buildSoftEdgeCssMask,
   type OutputMappingConfig,
 } from '../lib/outputMapping';
 import {
@@ -1105,21 +1106,37 @@ export function RemoteOutputWindow() {
     outputMapping?.enabled && outputMapping.slices && outputMapping.slices.length > 0
       ? outputMapping.slices.filter((s) => s.enabled && !s.bypass)
       : null;
-  const mappingTransform =
-    activeSlices && activeSlices.length === 1
-      ? buildSliceCssMatrix3d(activeSlices[0], dims.width, dims.height)
-      : buildCssMatrix3d(outputMapping, dims.width, dims.height);
+  const singleSlice = activeSlices && activeSlices.length === 1 ? activeSlices[0] : null;
+  const mappingTransform = singleSlice
+    ? buildSliceCssMatrix3d(singleSlice, dims.width, dims.height)
+    : buildCssMatrix3d(outputMapping, dims.width, dims.height);
+  const softEdgeMask = buildSoftEdgeCssMask(outputMapping, singleSlice);
   const showTestPattern = Boolean(outputMapping?.enabled && outputMapping.testPattern);
+  const wrapperStyle: CSSProperties | undefined =
+    mappingTransform || softEdgeMask
+      ? {
+          ...(mappingTransform
+            ? { transform: mappingTransform, transformOrigin: '0 0', willChange: 'transform' }
+            : {}),
+          ...(softEdgeMask
+            ? {
+                maskImage: softEdgeMask,
+                WebkitMaskImage: softEdgeMask,
+                maskComposite: softEdgeMask.includes('to bottom') && softEdgeMask.includes('to right') ? 'intersect' : undefined,
+                WebkitMaskComposite:
+                  softEdgeMask.includes('to bottom') && softEdgeMask.includes('to right')
+                    ? 'source-in'
+                    : undefined,
+              }
+            : {}),
+        }
+      : undefined;
 
   return (
     <div className="group fixed inset-0 flex items-center justify-center bg-black cursor-none overflow-hidden">
       <div
         className="relative flex h-full w-full items-center justify-center"
-        style={
-          mappingTransform
-            ? { transform: mappingTransform, transformOrigin: '0 0', willChange: 'transform' }
-            : undefined
-        }
+        style={wrapperStyle}
       >
       <div
         ref={hostRef}

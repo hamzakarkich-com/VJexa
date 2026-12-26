@@ -1488,6 +1488,85 @@ fn native_renderer_sync_clock(
     state.sync_native_target_clock(position_ms, playing, speed)
 }
 
+#[tauri::command]
+fn get_external_video_io_status(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::video_io::ExternalVideoIoStatus, String> {
+    state.external_video_io_status()
+}
+
+#[tauri::command]
+fn set_external_video_io_config(
+    state: tauri::State<'_, NativeEngineManager>,
+    config: native_engine::video_io::ExternalVideoIoConfig,
+) -> Result<native_engine::video_io::ExternalVideoIoStatus, String> {
+    state.set_external_video_io_config(config)
+}
+
+#[tauri::command]
+fn native_audio_status(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::native_audio_backend::NativeAudioStatus, String> {
+    state.native_audio_status()
+}
+
+#[tauri::command]
+fn native_audio_open(
+    state: tauri::State<'_, NativeEngineManager>,
+    path: String,
+    autoplay: bool,
+    loop_enabled: bool,
+    start_ms: u64,
+) -> Result<native_engine::native_audio_backend::NativeAudioStatus, String> {
+    state.native_audio_open(&path, autoplay, loop_enabled, start_ms)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn native_audio_control(
+    state: tauri::State<'_, NativeEngineManager>,
+    playing: Option<bool>,
+    loop_enabled: Option<bool>,
+    seek_ms: Option<u64>,
+    layer_volume: Option<f32>,
+    layer_mute: Option<bool>,
+    master_volume: Option<f32>,
+    master_mute: Option<bool>,
+    blackout: Option<bool>,
+) -> Result<native_engine::native_audio_backend::NativeAudioStatus, String> {
+    state.native_audio_control(
+        playing,
+        loop_enabled,
+        seek_ms,
+        layer_volume,
+        layer_mute,
+        master_volume,
+        master_mute,
+        blackout,
+    )
+}
+
+#[tauri::command]
+fn native_audio_stop(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::native_audio_backend::NativeAudioStatus, String> {
+    state.native_audio_stop()
+}
+
+#[tauri::command]
+fn get_d3d11va_pool_status(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::d3d11va_decoder::D3d11vaPoolStatus, String> {
+    state.d3d11va_pool_status()
+}
+
+#[tauri::command]
+fn get_native_text_status(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> native_engine::text_overlay_dwrite::TextRasterizerStatus {
+    state.text_rasterizer_status()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -1565,6 +1644,14 @@ pub fn run() {
             native_renderer_set_effects,
             native_renderer_set_output_mapping,
             native_renderer_sync_clock,
+            get_external_video_io_status,
+            set_external_video_io_config,
+            native_audio_status,
+            native_audio_open,
+            native_audio_control,
+            native_audio_stop,
+            get_d3d11va_pool_status,
+            get_native_text_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VJexa desktop application");

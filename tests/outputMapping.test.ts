@@ -5,6 +5,7 @@ import {
   MAX_OUTPUT_SLICES,
   buildCssMatrix3d,
   buildSliceCssMatrix3d,
+  buildSoftEdgeCssMask,
   createDefaultOutputSlice,
   invertMat3,
   isIdentityOutputMapping,
@@ -226,5 +227,18 @@ describe('outputMapping homography solver', () => {
       outputMapping: normalized,
     });
     expect(persistedMulti.outputMapping?.slices).toHaveLength(MAX_OUTPUT_SLICES);
+
+    expect(buildSoftEdgeCssMask(DEFAULT_OUTPUT_MAPPING)).toBeNull();
+    expect(buildSoftEdgeCssMask({ ...DEFAULT_OUTPUT_MAPPING, enabled: true })).toBeNull();
+    const mask = buildSoftEdgeCssMask({
+      ...DEFAULT_OUTPUT_MAPPING,
+      enabled: true,
+      softEdgeLeft: 0.2,
+      softEdgeBottom: 0.1,
+      softEdgeGamma: 2.0,
+    });
+    expect(mask).toContain('linear-gradient(to right');
+    expect(mask).toContain('linear-gradient(to bottom');
+    expect(mask).toContain('rgba(0,0,0,0.25)');
   });
 });

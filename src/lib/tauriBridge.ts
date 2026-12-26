@@ -1133,3 +1133,102 @@ export function subscribeNativeFileDrop(handlers: NativeFileDropHandlers): () =>
     cleanups.forEach((fn) => fn());
   };
 }
+
+export interface ExternalVideoIoConfigPayload {
+  spout_sender_enabled: boolean;
+  spout_sender_name: string;
+  ndi_sender_enabled: boolean;
+  ndi_sender_name: string;
+}
+
+export interface ExternalVideoIoStatusPayload {
+  spout_compiled: boolean;
+  spout_active: boolean;
+  spout_sender_name: string;
+  ndi_compiled: boolean;
+  ndi_runtime_found: boolean;
+  ndi_runtime_path: string | null;
+  ndi_active: boolean;
+  ndi_sender_name: string;
+}
+
+export interface NativeAudioStatusPayload {
+  compiledWithNativeAudio: boolean;
+  available: boolean;
+  backend: string;
+  activePath: string | null;
+  playing: boolean;
+  loopEnabled: boolean;
+  positionMs: number;
+  durationMs: number;
+  sampleRateHz: number;
+  volume: number;
+  mute: boolean;
+  blackout: boolean;
+  lastError: string | null;
+}
+
+export async function nativeGetExternalVideoIoStatus(): Promise<ExternalVideoIoStatusPayload | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<ExternalVideoIoStatusPayload>('get_external_video_io_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeSetExternalVideoIoConfig(
+  config: ExternalVideoIoConfigPayload
+): Promise<ExternalVideoIoStatusPayload | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<ExternalVideoIoStatusPayload>('set_external_video_io_config', {
+      config,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeAudioStatus(): Promise<NativeAudioStatusPayload | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<NativeAudioStatusPayload>('native_audio_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeAudioOpen(
+  path: string,
+  autoplay: boolean,
+  loopEnabled: boolean,
+  startMs = 0
+): Promise<NativeAudioStatusPayload | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<NativeAudioStatusPayload>('native_audio_open', {
+      path,
+      autoplay,
+      loopEnabled,
+      startMs: Math.max(0, Math.round(startMs)),
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeAudioStop(): Promise<NativeAudioStatusPayload | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<NativeAudioStatusPayload>('native_audio_stop');
+  } catch {
+    return null;
+  }
+}
+
