@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-26T11:42:11Z",
+  "updatedAt": "2026-12-26T11:53:49Z",
   "updatePolicy": {
-    "recommendedVersion": "0.2.82",
+    "recommendedVersion": "0.2.83",
     "minimumSafeVersion": null,
     "disabledVersions": [],
     "criticalVersions": [],
@@ -26,8 +26,8 @@
   },
   "announcements": [
     {
-      "id": "vjexa-0-2-82-release",
-      "title": "VJexa 0.2.82",
+      "id": "vjexa-0-2-83-release",
+      "title": "VJexa 0.2.83",
       "message": "Bundled FFmpeg runtime, PTS-paced Direct3D 11 output, zero-copy image display, audio visualizers, and stability hardening on the rolling stable release channel.",
       "date": "2026-12-26",
       "severity": "feature",
