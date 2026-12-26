@@ -476,7 +476,7 @@ export class AudioReactiveEngine {
     const AudioCtx = resolveAudioContextCtor();
     if (!AudioCtx) {
       stream.getTracks().forEach((t) => t.stop());
-      throw new Error('Web Audio API is unavailable.');
+      throw new Error('Live audio input is unavailable on this device.');
     }
 
     let ctx: AudioContext | null = null;

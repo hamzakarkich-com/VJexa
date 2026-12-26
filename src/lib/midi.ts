@@ -142,7 +142,7 @@ export class MidiController {
 
   public async connect(): Promise<MidiInputInfo[]> {
     if (!isWebMidiSupported()) {
-      throw new Error('Web MIDI API is not supported in this browser or WebView.');
+      throw new Error('MIDI controllers are not supported on this device.');
     }
     const seq = ++this.connectSeq;
     this.unbindAccess();

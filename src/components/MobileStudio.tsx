@@ -294,7 +294,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         ws = new WebSocket(url);
       } catch (err) {
         setConnStatus('error');
-        setConnError(err instanceof Error ? err.message : 'Unable to open WebSocket connection.');
+        setConnError(err instanceof Error ? err.message : 'Unable to connect to Desktop.');
         return;
       }
 
@@ -364,7 +364,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const handleApplyLinkString = () => {
     const parsed = parseRemoteConnectionString(remoteLinkInput, remotePort);
     if (!parsed) {
-      setConnError('Paste a valid ws://IP:PORT/ws?token=PIN link.');
+      setConnError('Paste the connection link copied from VJexa Desktop.');
       setConnStatus('error');
       return;
     }
@@ -453,6 +453,23 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       setQrError('Camera permission denied. Allow camera access or enter IP & PIN manually.');
     }
   }, [connectRemote, remotePin, remotePort, stopQrScanner]);
+
+  useEffect(() => {
+    if (!qrScanning) return;
+    const video = qrVideoRef.current;
+    const stream = qrStreamRef.current;
+    if (video && stream) {
+      video.srcObject = stream;
+      void video.play().catch(() => {});
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') stopQrScanner();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [qrScanning, stopQrScanner]);
 
   useEffect(() => {
     if (tab !== 'connect' && qrScanning) {
@@ -658,7 +675,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
   const handleAddCamera = async () => {
     if (!navigator.mediaDevices?.getUserMedia) {
-      showNotice('Camera API unavailable');
+      showNotice('Camera unavailable on this device');
       return;
     }
     try {
@@ -691,10 +708,21 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
   const statusColorClass =
     outputStatusText === 'Live' || outputStatusText === 'Active'
-      ? 'text-vj-success-text'
+      ? 'text-vj-primary-text'
       : outputStatusText === 'Offline'
         ? 'text-vj-danger-text'
         : 'text-vj-text-muted';
+
+  const connStatusLabel =
+    connStatus === 'connected'
+      ? 'Connected'
+      : connStatus === 'connecting'
+        ? 'Connecting…'
+        : connStatus === 'auth-error'
+          ? 'Wrong PIN'
+          : connStatus === 'error'
+            ? 'Offline'
+            : 'Disconnected';
 
   return (
     <div
@@ -861,27 +889,29 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           )}
         </div>
 
-        {/* 3 Large Touch Action Buttons: Blackout · Flash · Audio */}
+        {/* 3 Large Touch Action Buttons: Blackout · Flash · Audio (Matches Desktop) */}
         <div className="mt-2.5 grid grid-cols-3 gap-2">
           <button
             type="button"
+            aria-pressed={effectiveBlackout}
             onClick={handleToggleBlackout}
-            className={`flex h-11 items-center justify-center gap-1.5 rounded-lg border text-[13px] font-semibold transition-colors cursor-pointer ${
+            className={`vj-btn h-11 rounded-lg text-[13px] font-semibold ${
               effectiveBlackout
-                ? 'border-vj-danger bg-vj-danger text-white'
-                : 'border-vj-border-strong bg-vj-surface-elevated text-vj-text active:bg-vj-surface-hover'
+                ? 'vj-btn-danger'
+                : 'vj-btn-secondary hover:border-vj-danger hover:bg-vj-danger-soft'
             }`}
           >
-            <span>Blackout</span>
+            <span>{effectiveBlackout ? 'Restore' : 'Blackout'}</span>
           </button>
 
           <button
             type="button"
+            aria-pressed={effectiveFlash}
             onClick={handleFlashTap}
-            className={`flex h-11 items-center justify-center gap-1.5 rounded-lg border text-[13px] font-semibold transition-colors cursor-pointer ${
+            className={`vj-btn h-11 rounded-lg text-[13px] font-semibold ${
               effectiveFlash
-                ? 'border-vj-secondary bg-vj-secondary text-vj-on-secondary'
-                : 'border-vj-border-strong bg-vj-surface-elevated text-vj-secondary-text active:bg-vj-surface-hover'
+                ? 'border border-white bg-white text-black'
+                : 'vj-btn-secondary text-vj-secondary-text hover:border-vj-secondary'
             }`}
           >
             <Zap className="h-4 w-4" />
@@ -890,11 +920,12 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
           <button
             type="button"
+            aria-pressed={effectiveMute}
             onClick={handleToggleMute}
-            className={`flex h-11 items-center justify-center gap-1.5 rounded-lg border text-[13px] font-semibold transition-colors cursor-pointer ${
+            className={`vj-btn h-11 rounded-lg text-[13px] font-semibold ${
               effectiveMute
-                ? 'border-vj-danger-border bg-vj-danger-soft text-vj-danger-text'
-                : 'border-vj-border-strong bg-vj-surface-elevated text-vj-text active:bg-vj-surface-hover'
+                ? 'border border-vj-secondary bg-vj-secondary-soft text-vj-secondary-text'
+                : 'vj-btn-secondary text-vj-text-secondary hover:border-vj-primary hover:text-vj-text'
             }`}
           >
             {effectiveMute ? (
@@ -917,7 +948,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
         {/* OUTPUT CONTROLS (Mirrors user screenshot) */}
         {tab === 'output' && (
-          <div className="rounded-xl border border-vj-border bg-vj-surface p-3.5 space-y-3">
+          <div className="rounded-lg border border-vj-border bg-vj-surface p-3.5 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-[14px] font-semibold text-vj-text">Output Controls</h2>
               <span className={`text-[12px] font-medium ${statusColorClass}`}>
@@ -981,15 +1012,16 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
               <button
                 type="button"
+                aria-pressed={effectiveParallel}
                 onClick={handleToggleParallel}
-                className={`flex h-11 items-center justify-center gap-2 rounded-lg border text-[13px] font-medium transition-colors cursor-pointer ${
+                className={`vj-btn h-11 w-full rounded-lg text-[13px] font-medium ${
                   effectiveParallel
-                    ? 'border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
-                    : 'border-vj-border-strong bg-vj-surface-elevated text-vj-text'
+                    ? 'border border-vj-primary bg-vj-primary-soft text-vj-text'
+                    : 'vj-btn-secondary text-vj-text-secondary'
                 }`}
               >
-                <Layers className="h-4 w-4" />
-                <span>{effectiveParallel ? 'Multi' : 'Single'}</span>
+                <Layers className={`h-4 w-4 shrink-0 ${effectiveParallel ? 'text-vj-primary' : ''}`} />
+                <span>{effectiveParallel ? 'Multi-layer' : 'Single'}</span>
               </button>
             </div>
 
@@ -1012,24 +1044,22 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               <button
                 type="button"
                 onClick={handleTapBpm}
-                className="flex h-11 items-center justify-center gap-2 rounded-lg border border-vj-border-strong bg-vj-surface-elevated text-[13px] font-semibold text-vj-text cursor-pointer active:bg-vj-surface-hover"
+                className="vj-btn vj-btn-secondary h-11 w-full rounded-lg font-mono text-[13px] tabular-nums hover:border-vj-secondary"
               >
-                <span>Tap BPM</span>
-                <span className="font-mono text-[11px] tabular-nums text-vj-primary-text">
-                  {effectiveBpm}
-                </span>
+                {effectiveBpm > 0 ? `${effectiveBpm} BPM` : 'Tap BPM'}
               </button>
 
               <button
                 type="button"
+                aria-pressed={effectiveAudioReact}
                 onClick={handleToggleAudioReact}
-                className={`flex h-11 items-center justify-center gap-2 rounded-lg border text-[13px] font-semibold transition-colors cursor-pointer ${
+                className={`vj-btn h-11 w-full rounded-lg text-[13px] font-semibold ${
                   effectiveAudioReact
-                    ? 'border-vj-primary-border bg-vj-primary-soft text-vj-primary-text'
-                    : 'border-vj-border-strong bg-vj-surface-elevated text-vj-text'
+                    ? 'border border-vj-primary bg-vj-primary-soft text-vj-primary-text'
+                    : 'vj-btn-secondary text-vj-text-secondary'
                 }`}
               >
-                <Activity className="h-4 w-4" />
+                <Activity className="h-4 w-4 shrink-0" />
                 <span>Audio React</span>
               </button>
             </div>
@@ -1047,7 +1077,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 max={100}
                 value={effectiveOpacity}
                 onChange={(e) => handleMasterOpacity(Number(e.target.value))}
-                className="vj-slider h-2"
+                className="vj-slider h-1.5"
               />
             </div>
 
@@ -1055,7 +1085,9 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             <div className="pt-1">
               <div className="mb-2 flex items-center justify-between text-[13px]">
                 <span className="text-vj-text-secondary">Master volume</span>
-                <span className="font-mono tabular-nums text-vj-text">{effectiveVolume}%</span>
+                <span className="font-mono tabular-nums text-vj-text">
+                  {effectiveMute ? 'Muted' : `${effectiveVolume}%`}
+                </span>
               </div>
               <input
                 type="range"
@@ -1064,7 +1096,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 max={100}
                 value={effectiveVolume}
                 onChange={(e) => handleMasterVolume(Number(e.target.value))}
-                className="vj-slider h-2"
+                className="vj-slider h-1.5"
               />
             </div>
           </div>
@@ -1096,7 +1128,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
             </div>
 
             {layersList.length === 0 ? (
-              <div className="rounded-xl border border-vj-border bg-vj-surface p-6 text-center">
+              <div className="rounded-lg border border-vj-border bg-vj-surface p-6 text-center">
                 <Layers className="mx-auto mb-2 h-6 w-6 text-vj-text-faint" />
                 <p className="text-[13px] font-medium text-vj-text-secondary">No active layers</p>
                 <p className="mt-1 text-[11px] text-vj-text-muted">
@@ -1109,7 +1141,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               layersList.map((layer) => (
                 <div
                   key={layer.id}
-                  className="rounded-xl border border-vj-border bg-vj-surface p-3 space-y-2.5"
+                  className="rounded-lg border border-vj-border bg-vj-surface p-3 space-y-2.5"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -1246,7 +1278,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 )}
 
                 {!activeRemoteDeck || activeRemoteDeck.clips.length === 0 ? (
-                  <div className="rounded-xl border border-vj-border bg-vj-surface p-6 text-center">
+                  <div className="rounded-lg border border-vj-border bg-vj-surface p-6 text-center">
                     <LayoutGrid className="mx-auto mb-2 h-6 w-6 text-vj-text-faint" />
                     <p className="text-[13px] font-medium text-vj-text-secondary">
                       {connStatus === 'connected'
@@ -1299,7 +1331,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 )}
               </>
             ) : localClips.length === 0 ? (
-              <div className="rounded-xl border border-vj-border bg-vj-surface p-6 text-center space-y-3">
+              <div className="rounded-lg border border-vj-border bg-vj-surface p-6 text-center space-y-3">
                 <FolderPlus className="mx-auto h-7 w-7 text-vj-primary" />
                 <div>
                   <p className="text-[13px] font-semibold text-vj-text">Your mobile deck is empty</p>
@@ -1361,7 +1393,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         {tab === 'media' && (
           <div className="space-y-3">
             {isRemote ? (
-              <div className="rounded-xl border border-vj-border bg-vj-surface p-5 text-center space-y-2">
+              <div className="rounded-lg border border-vj-border bg-vj-surface p-5 text-center space-y-2">
                 <Monitor className="mx-auto h-6 w-6 text-vj-primary" />
                 <p className="text-[13px] font-medium text-vj-text">Remote Mode Active</p>
                 <p className="text-[11px] text-vj-text-muted">
@@ -1373,7 +1405,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-vj-primary-border bg-vj-primary-soft text-[13px] font-semibold text-vj-primary-text cursor-pointer"
+                  className="flex h-12 w-full items-center justify-center gap-2 rounded-lg border border-vj-primary-border bg-vj-primary-soft text-[13px] font-semibold text-vj-primary-text cursor-pointer"
                 >
                   <Upload className="h-4 w-4" />
                   <span>Import Video / Image from Phone</span>
@@ -1383,7 +1415,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                   <button
                     type="button"
                     onClick={handleAddCamera}
-                    className="flex h-14 flex-col items-center justify-center gap-1 rounded-xl border border-vj-border bg-vj-surface text-[12px] font-medium text-vj-text cursor-pointer active:bg-vj-surface-elevated"
+                    className="flex h-14 flex-col items-center justify-center gap-1 rounded-lg border border-vj-border bg-vj-surface text-[12px] font-medium text-vj-text cursor-pointer active:bg-vj-surface-elevated"
                   >
                     <Camera className="h-4 w-4 text-vj-primary" />
                     <span>Live Camera</span>
@@ -1392,14 +1424,14 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                   <button
                     type="button"
                     onClick={handleAddVisualizer}
-                    className="flex h-14 flex-col items-center justify-center gap-1 rounded-xl border border-vj-border bg-vj-surface text-[12px] font-medium text-vj-text cursor-pointer active:bg-vj-surface-elevated"
+                    className="flex h-14 flex-col items-center justify-center gap-1 rounded-lg border border-vj-border bg-vj-surface text-[12px] font-medium text-vj-text cursor-pointer active:bg-vj-surface-elevated"
                   >
                     <Music className="h-4 w-4 text-vj-secondary" />
                     <span>Audio Visualizer</span>
                   </button>
                 </div>
 
-                <div className="rounded-xl border border-vj-border bg-vj-surface p-3.5 space-y-2.5">
+                <div className="rounded-lg border border-vj-border bg-vj-surface p-3.5 space-y-2.5">
                   <div className="flex items-center gap-2 text-[13px] font-semibold text-vj-text">
                     <Type className="h-4 w-4 text-vj-primary" />
                     <span>Text Overlay</span>
@@ -1427,7 +1459,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         {/* CONNECT TAB (QR Code + PIN primary, Manual IP collapsible) */}
         {tab === 'connect' && (
           <div className="space-y-3">
-            <div className="rounded-xl border border-vj-border bg-vj-surface p-3.5 space-y-3">
+            <div className="rounded-lg border border-vj-border bg-vj-surface p-3.5 space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   {connStatus === 'connected' ? (
@@ -1448,44 +1480,20 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                           : 'text-vj-text-faint'
                   }`}
                 >
-                  {connStatus}
+                  {connStatusLabel}
                 </span>
               </div>
 
-              {/* Camera QR Scanner Viewport */}
-              {qrScanning ? (
-                <div className="relative overflow-hidden rounded-lg border border-vj-primary-border bg-black">
-                  <video
-                    ref={qrVideoRef}
-                    playsInline
-                    muted
-                    className="aspect-square w-full object-cover"
-                  />
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                    <div className="h-48 w-48 rounded-xl border-2 border-vj-primary shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]" />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={stopQrScanner}
-                    aria-label="Close QR scanner"
-                    className="absolute right-2.5 top-2.5 flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/70 text-white cursor-pointer"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 to-transparent px-3 py-2 text-center text-[11px] text-white/90">
-                    Point camera at the QR Code in VJexa Desktop Settings
-                  </div>
-                </div>
-              ) : connStatus !== 'connected' ? (
+              {connStatus !== 'connected' && (
                 <button
                   type="button"
-                  onClick={startQrScanner}
+                  onClick={qrScanning ? stopQrScanner : startQrScanner}
                   className="flex h-12 w-full items-center justify-center gap-2 rounded-lg border border-vj-primary-border bg-vj-primary-soft text-[13px] font-semibold text-vj-primary-text cursor-pointer active:opacity-90"
                 >
                   <QrCode className="h-4.5 w-4.5" />
-                  <span>Scan Desktop QR Code</span>
+                  <span>{qrScanning ? 'Scanning QR Code…' : 'Scan Desktop QR Code'}</span>
                 </button>
-              ) : null}
+              )}
 
               {qrError && (
                 <div className="rounded-lg border border-vj-danger-border bg-vj-danger-soft px-3 py-2 text-[11px] text-vj-danger-text">
@@ -1527,7 +1535,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
                         type="text"
                         value={remoteLinkInput}
                         onChange={(e) => setRemoteLinkInput(e.target.value)}
-                        placeholder="ws://192.168.1.15:8787/ws?token=123456"
+                        placeholder="Paste link from VJexa Desktop"
                         className="vj-input h-9 flex-1 font-mono text-[11px]"
                       />
                       <button
@@ -1612,19 +1620,13 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
               )}
             </div>
 
-            <div className="rounded-xl border border-vj-border bg-vj-surface p-3.5 text-[11px] leading-relaxed text-vj-text-muted space-y-1.5">
+            <div className="rounded-lg border border-vj-border bg-vj-surface p-3.5 text-[11px] leading-relaxed text-vj-text-muted space-y-1.5">
               <div className="text-[12px] font-semibold text-vj-text-secondary">
                 How to connect
               </div>
               <p>1. Open VJexa Desktop → Settings → Mobile Remote → Start Server.</p>
-              <p>2. Tap Scan Desktop QR Code (or enter the IP &amp; 6-digit PIN).</p>
-              <p>
-                3. Keep both devices on the same Wi-Fi network, hotspot, or USB{' '}
-                <code className="rounded bg-vj-canvas px-1 py-0.5 font-mono text-[10px] text-vj-primary-text">
-                  adb reverse tcp:8787 tcp:8787
-                </code>
-                .
-              </p>
+              <p>2. Tap Scan Desktop QR Code (or enter the IP and 6-digit PIN).</p>
+              <p>3. Keep both devices on the same Wi-Fi network or hotspot.</p>
             </div>
           </div>
         )}
@@ -1662,6 +1664,65 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
           );
         })}
       </nav>
+
+      {/* Full-Screen QR Code Camera Scanner Overlay (Zero Scrollbar) */}
+      {qrScanning && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Scan Desktop QR Code"
+          className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-black"
+        >
+          <video
+            ref={qrVideoRef}
+            playsInline
+            autoPlay
+            muted
+            className="absolute inset-0 h-full w-full object-cover"
+          />
+
+          {/* Top Bar */}
+          <div
+            className="relative z-10 flex items-center justify-between px-4 pb-3"
+            style={{ paddingTop: 'calc(env(safe-area-inset-top) + 12px)' }}
+          >
+            <div className="flex items-center gap-2 rounded-lg border border-white/15 bg-black/65 px-3 py-1.5 backdrop-blur-sm">
+              <QrCode className="h-4 w-4 text-vj-primary" />
+              <span className="text-[13px] font-semibold text-white">Scan Desktop QR Code</span>
+            </div>
+            <button
+              type="button"
+              onClick={stopQrScanner}
+              aria-label="Close QR scanner"
+              className="flex h-10 w-10 items-center justify-center rounded-full border border-white/20 bg-black/70 text-white backdrop-blur-sm cursor-pointer active:scale-95"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+
+          {/* Centered Scan Frame */}
+          <div className="pointer-events-none relative z-10 flex flex-1 items-center justify-center p-6">
+            <div className="h-64 w-64 max-h-[68vw] max-w-[68vw] rounded-xl border-2 border-vj-primary shadow-[0_0_0_9999px_rgba(0,0,0,0.58)]" />
+          </div>
+
+          {/* Bottom Safe-Area Hint */}
+          <div
+            className="relative z-10 flex flex-col items-center gap-3 px-6 pt-3 text-center"
+            style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 20px)' }}
+          >
+            <p className="text-[13px] font-medium text-white/95 drop-shadow">
+              Point camera at the QR Code in VJexa Desktop Settings
+            </p>
+            <button
+              type="button"
+              onClick={stopQrScanner}
+              className="vj-btn vj-btn-secondary h-10 px-5 border-white/20 bg-black/65 text-white backdrop-blur-sm"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

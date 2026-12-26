@@ -15,10 +15,10 @@ on:
         description: "Google Play release track"
         required: false
         type: choice
-        default: internal
+        default: alpha
         options:
-          - internal
           - alpha
+          - internal
           - beta
           - production
 
@@ -195,33 +195,36 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Prepare Release Artifacts
+      - name: Prepare Production Artifacts
         env:
-          BUILD_VER: ${{ steps.ver.outputs.build_ver }}
           CAN_SIGN: ${{ steps.signing.outputs.can_sign }}
           SIGNED_APK: ${{ steps.sign_apk.outputs.signedReleaseFile }}
           SIGNED_AAB: ${{ steps.sign_aab.outputs.signedReleaseFile }}
         run: |
           mkdir -p release-builds
           if [ "$CAN_SIGN" = "true" ]; then
-            cp "$SIGNED_APK" "release-builds/VJexa-${BUILD_VER}.apk"
-            cp "$SIGNED_AAB" "release-builds/VJexa-${BUILD_VER}.aab"
-            keytool -printcert -jarfile "release-builds/VJexa-${BUILD_VER}.apk" > release-builds/sha1-keys.txt || true
-            grep -E "SHA1:|SHA256:" release-builds/sha1-keys.txt || true
+            cp "$SIGNED_APK" release-builds/vjexa.apk
+            cp "$SIGNED_AAB" release-builds/vjexa.aab
+            ls -lh release-builds/
+            keytool -printcert -jarfile release-builds/vjexa.apk > release-builds/sha1-keys.txt || true
+            echo "========================================="
+            echo "SHA-256 FINGERPRINT FOR PLAY CONSOLE:"
+            grep -i "SHA256:" release-builds/sha1-keys.txt || true
+            echo "========================================="
           else
-            cp android/app/build/outputs/apk/debug/app-debug.apk "release-builds/VJexa-${BUILD_VER}-debug.apk"
+            cp android/app/build/outputs/apk/debug/app-debug.apk release-builds/vjexa-debug.apk
+            ls -lh release-builds/
           fi
-          ls -lh release-builds
 
-      - name: Upload Android artifact
+      - name: Upload Signed Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VJexa-Android
+          name: vjexa
           path: release-builds/
           retention-days: 7
           if-no-files-found: error
 
-      - name: Publish AAB to Google Play Console
+      - name: Upload AAB to Google Play (Closed Testing)
         if: >-
           steps.signing.outputs.can_sign == 'true' &&
           steps.signing.outputs.has_play_json == 'true' &&
@@ -230,8 +233,8 @@ jobs:
         with:
           serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
           packageName: com.vjexa.app
-          releaseFiles: release-builds/*.aab
-          track: ${{ github.event_name == 'workflow_dispatch' && inputs.play_track || 'internal' }}
+          releaseFiles: release-builds/vjexa.aab
+          track: ${{ github.event_name == 'workflow_dispatch' && inputs.play_track || 'alpha' }}
           status: completed
 
       - name: Attach APK to GitHub release
@@ -239,7 +242,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          files: release-builds/*.apk
+          files: release-builds/vjexa.apk
           fail_on_unmatched_files: false
 
   cleanup-old-runs:
@@ -247,21 +250,37 @@ jobs:
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - name: Keep only the latest 2 workflow runs
+      - name: Keep only the 2 most recent GitHub Actions runs
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          KEEP: "1"
         run: |
-          RUN_IDS=$(gh run list \
-            --repo "${{ github.repository }}" \
+          set -euo pipefail
+          echo "Checking old runs for android.yml (keeping current run #$CURRENT_RUN_ID + $KEEP most recent completed run)..."
+          IDS=$(gh run list \
+            --repo "$REPO" \
             --workflow "android.yml" \
-            --limit 20 \
-            --json databaseId \
-            --jq '.[2:] | .[].databaseId')
-          if [ -z "$RUN_IDS" ]; then
-            echo "No old runs to delete."
+            --limit 100 \
+            --json databaseId,status \
+            | jq -r --arg current "$CURRENT_RUN_ID" --argjson keep "$KEEP" '
+                map(select((.databaseId | tostring) != $current and .status == "completed"))
+                | sort_by(.databaseId) | reverse
+                | .[$keep:][]
+                | .databaseId
+              ')
+          if [ -z "$IDS" ]; then
+            echo "No old completed runs to delete."
             exit 0
           fi
-          for id in $RUN_IDS; do
-            echo "Deleting old workflow run: $id"
-            gh run delete "$id" --repo "${{ github.repository }}" || true
+          COUNT=0
+          for id in $IDS; do
+            echo "Deleting old workflow run #$id..."
+            if gh run delete "$id" --repo "$REPO"; then
+              COUNT=$((COUNT + 1))
+            else
+              echo "WARN: Failed to delete workflow run #$id."
+            fi
           done
+          echo "GitHub Actions cleanup complete: deleted $COUNT old run(s)."
