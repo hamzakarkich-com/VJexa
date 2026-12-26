@@ -1,0 +1,323 @@
+name: Microsoft Store MSIX
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_to_store:
+        description: "Publish MSIX update to Microsoft Store (use only after first manual submission is live)"
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-msix-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-msix:
+    name: Build VJexa MSIX (Windows x64)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Resolve & validate 4-part MSIX version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $raw = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version.Trim()
+          if ($raw -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+            throw "MSIX packaging requires a strict X.Y.Z version in src-tauri/tauri.conf.json, got '$raw'."
+          }
+          $msixVersion = "$raw.0"
+          Write-Host "Packaging VJexa MSIX version: $msixVersion"
+          "app_version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "msix_version=$msixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Download, verify & stage bundled LGPL FFmpeg (Windows x64)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          $releaseBase = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+          $checksumsPath = Join-Path $env:RUNNER_TEMP "ffmpeg-checksums.sha256"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-lgpl.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          $destDir = "src-tauri/resources/ffmpeg"
+
+          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+          if (Test-Path $destDir) { Remove-Item $destDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $extractDir, $destDir | Out-Null
+
+          function Select-LgplWin64FromLines {
+            param([string[]]$Lines)
+            $cands = @()
+            foreach ($line in $Lines) {
+              $trim = $line.Trim()
+              if (-not $trim -or $trim.StartsWith("#")) { continue }
+              if ($trim -match '^([0-9a-fA-F]{64})\s+\*?([^\s/\\]+\.zip)$') {
+                $hash = $Matches[1].ToLower()
+                $name = $Matches[2]
+                $lower = $name.ToLower()
+                if ($lower.Contains("win64-lgpl") -and -not $lower.Contains("shared")) {
+                  $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
+                  $cands += [PSCustomObject]@{ Priority = $prio; Name = $name; Hash = $hash }
+                }
+              }
+            }
+            return ($cands | Sort-Object Priority, Name | Select-Object -First 1)
+          }
+
+          $picked = $null
+          $zipUrl = $null
+          try {
+            Invoke-WebRequest -Uri "$releaseBase/checksums.sha256" -OutFile $checksumsPath -UseBasicParsing -TimeoutSec 60
+            $picked = Select-LgplWin64FromLines -Lines (Get-Content $checksumsPath)
+            if ($picked) { $zipUrl = "$releaseBase/$($picked.Name)" }
+          } catch {
+            Write-Warning "Could not read latest checksums.sha256: $($_.Exception.Message)"
+          }
+
+          if (-not $picked) {
+            $headers = @{ "User-Agent" = "VJexa-MSIX-Build" }
+            if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $env:GH_TOKEN" }
+            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=10" -Headers $headers -TimeoutSec 60
+            foreach ($rel in @($releases | Where-Object { -not $_.draft })) {
+              $cands = @()
+              foreach ($asset in @($rel.assets)) {
+                $lower = [string]$asset.name.ToLower()
+                $digest = [string]$asset.digest
+                if ($lower.EndsWith(".zip") -and $lower.Contains("win64-lgpl") -and -not $lower.Contains("shared") -and $digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                  $prio = if ($lower.Contains("ffmpeg-n7.1-")) { 0 } elseif ($lower.Contains("ffmpeg-n8.")) { 1 } elseif ($lower.Contains("ffmpeg-n")) { 2 } else { 3 }
+                  $cands += [PSCustomObject]@{ Priority = $prio; Name = $asset.name; Hash = $Matches[1].ToLower(); Url = $asset.browser_download_url }
+                }
+              }
+              $best = $cands | Sort-Object Priority, Name | Select-Object -First 1
+              if ($best) {
+                $picked = $best
+                $zipUrl = $best.Url
+                break
+              }
+            }
+          }
+
+          if (-not $picked -or -not $zipUrl) {
+            throw "Could not locate a verified static win64-lgpl FFmpeg ZIP build."
+          }
+
+          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 180
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          if ($actualHash -ne $picked.Hash) {
+            throw "FFmpeg SHA-256 mismatch! Expected $($picked.Hash), got $actualHash."
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          $licenseTxt = Get-ChildItem -Path $extractDir -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
+          if (-not $ffmpegExe -or -not $ffprobeExe) {
+            throw "FFmpeg archive missing ffmpeg.exe or ffprobe.exe."
+          }
+
+          Copy-Item $ffmpegExe.FullName -Destination (Join-Path $destDir "ffmpeg.exe") -Force
+          Copy-Item $ffprobeExe.FullName -Destination (Join-Path $destDir "ffprobe.exe") -Force
+          if ($licenseTxt) {
+            Copy-Item $licenseTxt.FullName -Destination (Join-Path $destDir "LICENSE.txt") -Force
+          }
+
+          $sourceNote = @(
+            "VJexa Bundled FFmpeg Runtime Notice"
+            "Archive: $($picked.Name)"
+            "Source URL: $zipUrl"
+            "SHA-256: $actualHash"
+            "License: LGPL v2.1+ (static win64-lgpl build from BtbN/FFmpeg-Builds)"
+            "Project: https://github.com/BtbN/FFmpeg-Builds"
+          ) -join "`n"
+          Set-Content -Path (Join-Path $destDir "FFMPEG_SOURCE.txt") -Value $sourceNote -Encoding UTF8
+
+          "VJEXA_FFMPEG_ZIP_URL=$zipUrl" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          "VJEXA_FFMPEG_SHA256=$actualHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+          Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Build Tauri v2 desktop binary (Store mode, no NSIS/MSI bundle)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # tauri build --no-bundle enables custom-protocol and embeds ../dist properly (unlike raw cargo build).
+          npx @tauri-apps/cli@2 build --no-bundle --features msix-store
+
+      - name: Stage MSIX layout and generate Store PNG assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "msix-stage"
+          $assets = Join-Path $stage "Assets"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $assets | Out-Null
+
+          $exePath = "src-tauri/target/release/vjexa.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected release binary not found at $exePath"
+          }
+          Copy-Item $exePath -Destination (Join-Path $stage "vjexa.exe") -Force
+
+          # Copy WebView2Loader.dll if emitted beside binary
+          $wv2Dll = "src-tauri/target/release/WebView2Loader.dll"
+          if (Test-Path $wv2Dll) {
+            Copy-Item $wv2Dll -Destination (Join-Path $stage "WebView2Loader.dll") -Force
+          }
+
+          # Stage verified LGPL FFmpeg next to vjexa.exe (matches runtime.rs lookup: exe_dir/resources/ffmpeg/*)
+          $ffmpegDir = "src-tauri/resources/ffmpeg"
+          if (Test-Path $ffmpegDir) {
+            $dstFfmpeg = Join-Path $stage "resources/ffmpeg"
+            New-Item -ItemType Directory -Force -Path $dstFfmpeg | Out-Null
+            Copy-Item "$ffmpegDir/*" -Destination $dstFfmpeg -Recurse -Force
+          }
+
+          # Generate required MSIX tile/logo PNG assets from src-tauri/icons/icon.png
+          Add-Type -AssemblyName System.Drawing
+          $srcImg = [System.Drawing.Image]::FromFile((Resolve-Path "src-tauri/icons/icon.png"))
+          try {
+            function Save-StoreAsset([int]$w, [int]$h, [string]$fileName) {
+              $bmp = New-Object System.Drawing.Bitmap($w, $h)
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              try {
+                $g.Clear([System.Drawing.Color]::FromArgb(255, 14, 16, 21))
+                $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+                $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                $side = [int]([Math]::Min($w, $h) * 0.86)
+                $x = [int](($w - $side) / 2)
+                $y = [int](($h - $side) / 2)
+                $g.DrawImage($srcImg, $x, $y, $side, $side)
+              } finally {
+                $g.Dispose()
+              }
+              $bmp.Save((Join-Path $assets $fileName), [System.Drawing.Imaging.ImageFormat]::Png)
+              $bmp.Dispose()
+            }
+            Save-StoreAsset 50 50 "StoreLogo.png"
+            Save-StoreAsset 44 44 "Square44x44Logo.png"
+            Save-StoreAsset 150 150 "Square150x150Logo.png"
+            Save-StoreAsset 310 150 "Wide310x150Logo.png"
+          } finally {
+            $srcImg.Dispose()
+          }
+
+          $manifest = Get-Content "src-tauri/msix/AppxManifest.xml" -Raw
+          $manifest = $manifest.Replace("__MSIX_VERSION__", "${{ steps.ver.outputs.msix_version }}")
+          if ($manifest.Contains("__MSIX_VERSION__")) {
+            throw "Failed to stamp MSIX version in AppxManifest.xml"
+          }
+          Set-Content -Path (Join-Path $stage "AppxManifest.xml") -Value $manifest -Encoding utf8
+
+      - name: Pack MSIX with MakeAppx.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $makeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "makeappx.exe" |
+            Where-Object { $_.FullName -like "*\x64\makeappx.exe" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $makeAppx) {
+            throw "MakeAppx.exe (Windows SDK) not found on runner."
+          }
+          $outFile = "VJexa-${{ steps.ver.outputs.app_version }}-x64.msix"
+          & $makeAppx.FullName pack /d "$env:RUNNER_TEMP\msix-stage" /p $outFile /o
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outFile)) {
+            throw "MakeAppx.exe failed to create $outFile"
+          }
+          (Get-FileHash -Path $outFile -Algorithm SHA256).Hash.ToLower() + "  $outFile" | Set-Content -Path "$outFile.sha256" -Encoding utf8
+          "msix_file=$outFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Get-Item $outFile | Select-Object Name, Length
+        id: pack
+
+      - name: Upload MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VJexa-MSIX
+          path: |
+            ${{ steps.pack.outputs.msix_file }}
+            ${{ steps.pack.outputs.msix_file }}.sha256
+          if-no-files-found: error
+
+      - name: Check Microsoft Store secrets availability
+        id: creds
+        shell: pwsh
+        env:
+          MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
+          MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
+          MS_SELLER_ID: ${{ secrets.MS_SELLER_ID }}
+          MS_PRODUCT_ID: ${{ secrets.MS_PRODUCT_ID }}
+        run: |
+          $ready = (
+            -not [string]::IsNullOrWhiteSpace($env:MS_TENANT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:MS_CLIENT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:MS_CLIENT_SECRET) -and
+            -not [string]::IsNullOrWhiteSpace($env:MS_SELLER_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:MS_PRODUCT_ID)
+          )
+          $readyStr = if ($ready) { "true" } else { "false" }
+          "ready=$readyStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if (-not $ready) {
+            Write-Host "Skipping automatic Microsoft Store submission (one or more MS_* GitHub Secrets are not set yet)."
+          }
+
+      - name: Publish MSIX update to Microsoft Store
+        if: |
+          (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_to_store == true) &&
+          steps.creds.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          MS_TENANT_ID: ${{ secrets.MS_TENANT_ID }}
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
+          MS_CLIENT_SECRET: ${{ secrets.MS_CLIENT_SECRET }}
+          MS_SELLER_ID: ${{ secrets.MS_SELLER_ID }}
+          MS_PRODUCT_ID: ${{ secrets.MS_PRODUCT_ID }}
+          MSIX_FILE: ${{ steps.pack.outputs.msix_file }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          winget install --id Microsoft.MSStoreCLI --exact --source winget --accept-source-agreements --accept-package-agreements
+          $cliBin = Get-ChildItem -Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter "msstore.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($cliBin) {
+            $env:PATH = "$($cliBin.DirectoryName);$env:PATH"
+          }
+          msstore reconfigure `
+            --tenantId "$env:MS_TENANT_ID" `
+            --sellerId "$env:MS_SELLER_ID" `
+            --clientId "$env:MS_CLIENT_ID" `
+            --clientSecret "$env:MS_CLIENT_SECRET"
+          msstore publish "$env:MSIX_FILE" --productId "$env:MS_PRODUCT_ID"

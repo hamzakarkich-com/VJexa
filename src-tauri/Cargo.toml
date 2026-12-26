@@ -30,6 +30,8 @@ spout = [
     "windows/Win32_System_Memory",
 ]
 ndi = []
+# Opt-in build flag for Microsoft Store MSIX packages: disables in-app self-updater per Store policy.
+msix-store = []
 
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }

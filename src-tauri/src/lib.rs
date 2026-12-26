@@ -133,6 +133,13 @@ fn is_allowed_https_updater_url(raw: &str) -> bool {
 }
 
 fn read_updater_config(app: &AppHandle) -> (bool, Option<String>, Option<String>) {
+    if cfg!(feature = "msix-store") {
+        return (
+            false,
+            None,
+            Some("Updates are managed automatically by the Microsoft Store.".into()),
+        );
+    }
     let plugins = &app.config().plugins.0;
     let Some(updater) = plugins.get("updater") else {
         return (
