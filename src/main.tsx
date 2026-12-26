@@ -13,12 +13,22 @@ const RemoteOutputWindow = lazy(() =>
 const LandingPage = lazy(() =>
   import('./components/LandingPage').then((module) => ({ default: module.LandingPage }))
 );
+const PrivacyPage = lazy(() =>
+  import('./components/PrivacyPage').then((module) => ({ default: module.PrivacyPage }))
+);
 
-function shouldOpenStudio(): boolean {
-  if (isTauriRuntime()) return true;
-  if (typeof window === 'undefined') return false;
+type AppRoute = 'landing' | 'privacy' | 'studio';
+
+function resolveRoute(): AppRoute {
+  if (isTauriRuntime()) return 'studio';
+  if (typeof window === 'undefined') return 'landing';
   const params = new URLSearchParams(window.location.search);
-  return params.get('app') === '1';
+  if (params.get('app') === '1') return 'studio';
+  const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (pathname === '/privacy' || params.get('page') === 'privacy') {
+    return 'privacy';
+  }
+  return 'landing';
 }
 
 function ViewFallback() {
@@ -38,11 +48,11 @@ function ViewFallback() {
 
 function Root() {
   const [outputMode] = useState<boolean>(isOutputWindow);
-  const [studioMode, setStudioMode] = useState<boolean>(shouldOpenStudio);
+  const [route, setRoute] = useState<AppRoute>(resolveRoute);
 
   useEffect(() => {
     const onPopState = () => {
-      setStudioMode(shouldOpenStudio());
+      setRoute(resolveRoute());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -58,20 +68,28 @@ function Root() {
     );
   }
 
-  const launchStudio = () => {
+  const navigate = (nextRoute: AppRoute, path: string) => {
     if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      url.searchParams.set('app', '1');
-      window.history.pushState({}, '', url.toString());
+      window.history.pushState({}, '', path);
       window.scrollTo({ top: 0 });
     }
-    setStudioMode(true);
+    setRoute(nextRoute);
   };
+
+  const launchStudio = () => navigate('studio', '/?app=1');
+  const openPrivacy = () => navigate('privacy', '/privacy');
+  const goHome = () => navigate('landing', '/');
 
   return (
     <ErrorBoundary title="VJexa hit an unexpected error">
       <Suspense fallback={<ViewFallback />}>
-        {studioMode ? <App /> : <LandingPage onLaunchStudio={launchStudio} />}
+        {route === 'studio' ? (
+          <App />
+        ) : route === 'privacy' ? (
+          <PrivacyPage onBackHome={goHome} />
+        ) : (
+          <LandingPage onLaunchStudio={launchStudio} onOpenPrivacy={openPrivacy} />
+        )}
       </Suspense>
     </ErrorBoundary>
   );

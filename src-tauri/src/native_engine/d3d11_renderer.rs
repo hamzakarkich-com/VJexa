@@ -35,9 +35,11 @@ pub fn plan_frame_transfer(
     is_hardware_surface: bool,
     supports_nv12_srv: bool,
 ) -> FrameTransferStrategy {
-    if is_hardware_surface && format == PixelFormat::Nv12 && supports_nv12_srv {
+    if is_hardware_surface && matches!(format, PixelFormat::Nv12 | PixelFormat::P010) && supports_nv12_srv {
         FrameTransferStrategy::ZeroCopyD3d11vaShared
-    } else if matches!(format, PixelFormat::Nv12 | PixelFormat::Yuv420p) && supports_nv12_srv {
+    } else if matches!(format, PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Yuv420p)
+        && supports_nv12_srv
+    {
         FrameTransferStrategy::DynamicPlaneUpload
     } else if matches!(
         format,
@@ -150,26 +152,45 @@ impl FramePacingConfig {
     }
 }
 
+/// Default consecutive healthy presented frames required before resetting
+/// device-loss retry counters so a single fluke frame cannot mask a crash loop.
+pub const DEFAULT_RECOVERY_HEALTHY_FRAMES: u32 = 60;
+
 /// Bounded recovery state machine for `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceLossRecovery {
     pub max_retries: u32,
     pub attempts: u32,
     pub fallen_back: bool,
+    #[serde(default)]
+    pub healthy_streak: u32,
+    #[serde(default = "default_healthy_threshold")]
+    pub healthy_threshold: u32,
+}
+
+fn default_healthy_threshold() -> u32 {
+    DEFAULT_RECOVERY_HEALTHY_FRAMES
 }
 
 impl DeviceLossRecovery {
     pub fn new(max_retries: u32) -> Self {
+        Self::with_healthy_threshold(max_retries, DEFAULT_RECOVERY_HEALTHY_FRAMES)
+    }
+
+    pub fn with_healthy_threshold(max_retries: u32, healthy_threshold: u32) -> Self {
         Self {
             max_retries,
             attempts: 0,
             fallen_back: false,
+            healthy_streak: 0,
+            healthy_threshold: healthy_threshold.max(1),
         }
     }
 
     /// Returns `true` if D3D11 device recreation should be attempted, or `false`
     /// once retries are exhausted (caller should switch to software/WebView2).
     pub fn record_device_lost(&mut self) -> bool {
+        self.healthy_streak = 0;
         if self.fallen_back || self.attempts >= self.max_retries {
             self.fallen_back = true;
             return false;
@@ -178,8 +199,25 @@ impl DeviceLossRecovery {
         true
     }
 
+    /// Records one healthy presented frame. Only clears `attempts` once
+    /// `healthy_threshold` consecutive healthy frames have succeeded.
+    /// Returns `true` on the frame that resets the retry budget.
+    pub fn record_healthy_frame(&mut self) -> bool {
+        if self.attempts == 0 {
+            return false;
+        }
+        self.healthy_streak = self.healthy_streak.saturating_add(1);
+        if self.healthy_streak >= self.healthy_threshold.max(1) {
+            self.attempts = 0;
+            self.healthy_streak = 0;
+            return true;
+        }
+        false
+    }
+
     pub fn record_recovered(&mut self) {
         self.attempts = 0;
+        self.healthy_streak = 0;
     }
 
     /// Exponential backoff delay in milliseconds (capped at 2000ms).
@@ -227,8 +265,10 @@ pub fn plan_compositor_passes(
             .then_with(|| a.layer_id.cmp(&b.layer_id))
     });
     let transfer = plan_frame_transfer(format, is_hardware_surface, supports_nv12_srv);
-    let use_nv12_shader =
-        matches!(format, PixelFormat::Nv12 | PixelFormat::Yuv420p) && supports_nv12_srv;
+    let use_nv12_shader = matches!(
+        format,
+        PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Yuv420p
+    ) && supports_nv12_srv;
 
     ordered
         .into_iter()
@@ -255,9 +295,122 @@ pub trait D3d11DeviceBridge: Send {
     fn present(&mut self, sync_interval: u32) -> Result<(), String>;
 }
 
-/// Reports whether a compiled native Direct3D 11 swapchain renderer is active.
-pub const fn is_native_d3d11_active() -> bool {
-    false
+static NATIVE_D3D11_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Updates the live runtime flag reflecting whether a native Direct3D 11 swapchain
+/// is currently active and presenting frames.
+pub fn set_native_d3d11_active(active: bool) {
+    NATIVE_D3D11_ACTIVE.store(active, std::sync::atomic::Ordering::Release);
+}
+
+/// Reports whether a compiled native Direct3D 11 swapchain renderer is actively running.
+pub fn is_native_d3d11_active() -> bool {
+    NATIVE_D3D11_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Supported YUV-to-RGB color matrices and quantization ranges for GPU decoding shaders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum YuvColorSpace {
+    #[default]
+    Bt709Limited,
+    Bt709Full,
+    Bt601Limited,
+    Bt601Full,
+    Bt2020Limited,
+    Bt2020Full,
+}
+
+/// 64-byte, 16-byte-aligned constant buffer bound at pixel shader slot `b1`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct YuvColorParams {
+    /// Row 0: `(r_y, r_u, r_v, 0.0)`.
+    pub matrix_row0: [f32; 4],
+    /// Row 1: `(g_y, g_u, g_v, 0.0)`.
+    pub matrix_row1: [f32; 4],
+    /// Row 2: `(b_y, b_u, b_v, 0.0)`.
+    pub matrix_row2: [f32; 4],
+    /// `(y_offset, y_scale, c_offset, c_scale)` applied in normalized `[0..1]` space.
+    pub yuv_offset_scale: [f32; 4],
+}
+
+impl Default for YuvColorParams {
+    fn default() -> Self {
+        yuv_color_params(YuvColorSpace::Bt709Limited)
+    }
+}
+
+/// Returns the YUV-to-RGB conversion matrix and range normalization constants.
+pub fn yuv_color_params(cs: YuvColorSpace) -> YuvColorParams {
+    let (kr, kb) = match cs {
+        YuvColorSpace::Bt601Limited | YuvColorSpace::Bt601Full => (0.299_f32, 0.114_f32),
+        YuvColorSpace::Bt2020Limited | YuvColorSpace::Bt2020Full => (0.2627_f32, 0.0593_f32),
+        YuvColorSpace::Bt709Limited | YuvColorSpace::Bt709Full => (0.2126_f32, 0.0722_f32),
+    };
+    let kg = 1.0 - kr - kb;
+    let r_v = 2.0 * (1.0 - kr);
+    let b_u = 2.0 * (1.0 - kb);
+    let g_u = -2.0 * kb * (1.0 - kb) / kg;
+    let g_v = -2.0 * kr * (1.0 - kr) / kg;
+    let full = matches!(
+        cs,
+        YuvColorSpace::Bt601Full | YuvColorSpace::Bt709Full | YuvColorSpace::Bt2020Full
+    );
+    let yuv_offset_scale = if full {
+        [0.0, 1.0, 128.0 / 255.0, 1.0]
+    } else {
+        [16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0]
+    };
+    YuvColorParams {
+        matrix_row0: [1.0, 0.0, r_v, 0.0],
+        matrix_row1: [1.0, g_u, g_v, 0.0],
+        matrix_row2: [1.0, b_u, 0.0, 0.0],
+        yuv_offset_scale,
+    }
+}
+
+/// Resolves a `YuvColorSpace` from FFprobe/container metadata, defaulting safely to
+/// `Bt709Limited` when metadata is missing (or `Bt601Limited` for explicit SD tags).
+pub fn color_space_from_metadata(
+    color_space: Option<&str>,
+    color_range: Option<&str>,
+    width: u32,
+    height: u32,
+) -> YuvColorSpace {
+    let cs = color_space.unwrap_or("").trim().to_ascii_lowercase();
+    let range = color_range.unwrap_or("").trim().to_ascii_lowercase();
+    let is_full = range == "pc" || range == "jpeg" || range == "full";
+    if cs.contains("2020") {
+        if is_full {
+            YuvColorSpace::Bt2020Full
+        } else {
+            YuvColorSpace::Bt2020Limited
+        }
+    } else if cs.contains("601") || cs.contains("170m") || cs.contains("470") {
+        if is_full {
+            YuvColorSpace::Bt601Full
+        } else {
+            YuvColorSpace::Bt601Limited
+        }
+    } else if cs.contains("709") {
+        if is_full {
+            YuvColorSpace::Bt709Full
+        } else {
+            YuvColorSpace::Bt709Limited
+        }
+    } else if width > 0 && height > 0 && height <= 576 && width <= 768 {
+        if is_full {
+            YuvColorSpace::Bt601Full
+        } else {
+            YuvColorSpace::Bt601Limited
+        }
+    } else if is_full {
+        YuvColorSpace::Bt709Full
+    } else {
+        YuvColorSpace::Bt709Limited
+    }
 }
 
 /// 48-byte, 16-byte-aligned constant buffer for `COMPOSITE_LAYER_VS_HLSL`.
@@ -384,8 +537,9 @@ VSOut main(uint vid : SV_VertexID) {
 }
 "#;
 
-/// Pixel shader converting NV12 (BT.709 limited range) directly on the GPU with
-/// premultiplied-alpha Resolume-style effects (defaults are exact no-ops).
+/// Pixel shader converting NV12/P010 directly on the GPU with configurable
+/// BT.601 / BT.709 / BT.2020 limited/full color matrix (`b1`) and premultiplied-alpha
+/// Resolume-style effects (`b0`, defaults are exact no-ops).
 pub const NV12_EFFECTS_PS_HLSL: &str = r#"
 Texture2D<float>  tex_y  : register(t0);
 Texture2D<float2> tex_uv : register(t1);
@@ -402,15 +556,21 @@ cbuffer LayerEffects : register(b0) {
     float rgb_split;
 };
 
+cbuffer ColorMatrix : register(b1) {
+    float4 matrix_row0;
+    float4 matrix_row1;
+    float4 matrix_row2;
+    float4 yuv_offset_scale; // x=y_offset, y=y_scale, z=c_offset, w=c_scale
+};
+
 float3 sample_nv12_rgb(float2 uv) {
-    float y  = (tex_y.Sample(samp, uv) - (16.0 / 255.0)) * (255.0 / 219.0);
-    float2 c = tex_uv.Sample(samp, uv) - (128.0 / 255.0);
-    float u  = c.x * (255.0 / 224.0);
-    float v  = c.y * (255.0 / 224.0);
+    float y  = (tex_y.Sample(samp, uv) - yuv_offset_scale.x) * yuv_offset_scale.y;
+    float2 c = (tex_uv.Sample(samp, uv) - yuv_offset_scale.z) * yuv_offset_scale.w;
+    float3 yuv = float3(y, c.x, c.y);
     return saturate(float3(
-        y + 1.5748 * v,
-        y - 0.1873 * u - 0.4681 * v,
-        y + 1.8556 * u
+        dot(matrix_row0.xyz, yuv),
+        dot(matrix_row1.xyz, yuv),
+        dot(matrix_row2.xyz, yuv)
     ));
 }
 
@@ -613,10 +773,64 @@ mod tests {
     }
 
     #[test]
+    fn device_loss_recovery_requires_consecutive_healthy_frames() {
+        let mut r = DeviceLossRecovery::with_healthy_threshold(3, 4);
+        assert!(r.record_device_lost());
+        assert_eq!(r.attempts, 1);
+        assert!(!r.record_healthy_frame());
+        assert!(!r.record_healthy_frame());
+        assert!(!r.record_healthy_frame());
+        assert_eq!(r.attempts, 1);
+        // Device loss before threshold resets the streak.
+        assert!(r.record_device_lost());
+        assert_eq!(r.attempts, 2);
+        assert_eq!(r.healthy_streak, 0);
+        // Four consecutive healthy frames reset attempts back to 0.
+        assert!(!r.record_healthy_frame());
+        assert!(!r.record_healthy_frame());
+        assert!(!r.record_healthy_frame());
+        assert!(r.record_healthy_frame());
+        assert_eq!(r.attempts, 0);
+        assert_eq!(r.healthy_streak, 0);
+    }
+
+    #[test]
+    fn yuv_color_params_are_64_byte_aligned_and_map_metadata_accurately() {
+        assert_eq!(std::mem::size_of::<YuvColorParams>(), 64);
+        assert_eq!(std::mem::size_of::<YuvColorParams>() % 16, 0);
+        assert_eq!(
+            color_space_from_metadata(None, None, 1920, 1080),
+            YuvColorSpace::Bt709Limited
+        );
+        assert_eq!(
+            color_space_from_metadata(Some("smpte170m"), Some("pc"), 720, 480),
+            YuvColorSpace::Bt601Full
+        );
+        assert_eq!(
+            color_space_from_metadata(Some("bt2020nc"), Some("tv"), 3840, 2160),
+            YuvColorSpace::Bt2020Limited
+        );
+        assert_eq!(
+            color_space_from_metadata(None, None, 640, 480),
+            YuvColorSpace::Bt601Limited
+        );
+        let bt709 = yuv_color_params(YuvColorSpace::Bt709Limited);
+        let bt601 = yuv_color_params(YuvColorSpace::Bt601Limited);
+        assert!((bt709.matrix_row0[2] - 1.5748).abs() < 0.001);
+        assert!((bt601.matrix_row0[2] - 1.402).abs() < 0.001);
+        assert_eq!(yuv_color_params(YuvColorSpace::Bt709Full).yuv_offset_scale[0], 0.0);
+    }
+
+    #[test]
     fn hlsl_shaders_contain_expected_entry_points() {
         assert!(COMPOSITE_LAYER_VS_HLSL.contains("SV_VertexID"));
         assert!(NV12_EFFECTS_PS_HLSL.contains("tex_uv"));
+        assert!(NV12_EFFECTS_PS_HLSL.contains("ColorMatrix"));
+        set_native_d3d11_active(false);
         assert!(!is_native_d3d11_active());
+        set_native_d3d11_active(true);
+        assert!(is_native_d3d11_active());
+        set_native_d3d11_active(false);
     }
 
     #[test]

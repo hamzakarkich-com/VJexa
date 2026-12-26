@@ -137,8 +137,9 @@ pub fn should_hide_cursor_for_hit_test(hit_test_lparam: isize) -> bool {
     (hit_test_lparam & 0xFFFF) as u32 == HTCLIENT_CODE
 }
 
-/// Pixel shader converting 3-plane YUV420p (BT.709 limited range) on the GPU with
-/// premultiplied-alpha Resolume-style effects (defaults are exact no-ops).
+/// Pixel shader converting 3-plane YUV420p on the GPU with configurable color-space
+/// matrix/range (`cbuffer ColorMatrix : register(b1)`) and premultiplied-alpha
+/// Resolume-style effects (defaults are exact no-ops).
 pub const YUV420P_EFFECTS_PS_HLSL: &str = r#"
 Texture2D<float> tex_y : register(t0);
 Texture2D<float> tex_u : register(t1);
@@ -156,14 +157,22 @@ cbuffer LayerEffects : register(b0) {
     float rgb_split;
 };
 
+cbuffer ColorMatrix : register(b1) {
+    float4 matrix_row0;
+    float4 matrix_row1;
+    float4 matrix_row2;
+    float4 yuv_offset_scale; // x=y_offset, y=y_scale, z=c_offset, w=c_scale
+};
+
 float3 sample_yuv_rgb(float2 uv) {
-    float y = (tex_y.Sample(samp, uv) - (16.0 / 255.0)) * (255.0 / 219.0);
-    float u = (tex_u.Sample(samp, uv) - (128.0 / 255.0)) * (255.0 / 224.0);
-    float v = (tex_v.Sample(samp, uv) - (128.0 / 255.0)) * (255.0 / 224.0);
+    float y = (tex_y.Sample(samp, uv) - yuv_offset_scale.x) * yuv_offset_scale.y;
+    float u = (tex_u.Sample(samp, uv) - yuv_offset_scale.z) * yuv_offset_scale.w;
+    float v = (tex_v.Sample(samp, uv) - yuv_offset_scale.z) * yuv_offset_scale.w;
+    float3 yuv = float3(y, u, v);
     return saturate(float3(
-        y + 1.5748 * v,
-        y - 0.1873 * u - 0.4681 * v,
-        y + 1.8556 * u
+        dot(matrix_row0.xyz, yuv),
+        dot(matrix_row1.xyz, yuv),
+        dot(matrix_row2.xyz, yuv)
     ));
 }
 
@@ -287,6 +296,14 @@ pub struct NativeRendererStatus {
     pub ndi_active: bool,
     #[serde(default)]
     pub ndi_error: Option<String>,
+    #[serde(default)]
+    pub hw_decode_verified: bool,
+    #[serde(default)]
+    pub hw_active_sources: usize,
+    #[serde(default)]
+    pub hw_failed_paths: Vec<String>,
+    #[serde(default)]
+    pub vram_used_bytes: usize,
     pub last_error: Option<String>,
 }
 
@@ -395,6 +412,7 @@ pub enum PresenterCommand {
         speed: f64,
     },
     SetBlackout(bool),
+    SetFlash(bool),
     SetFitCover(bool),
     SetMirror(bool),
     SetBlendMode(String),
@@ -418,6 +436,113 @@ pub enum PresenterCommand {
     SetComputeMode(crate::native_engine::ComputeMode),
     CloseOutput,
     Shutdown,
+}
+
+/// Returns `true` when a command carries critical control/lifecycle state that
+/// must never be dropped when the presenter command queue experiences backpressure.
+pub fn is_critical_presenter_command(cmd: &PresenterCommand) -> bool {
+    !matches!(
+        cmd,
+        PresenterCommand::SetVisualizerLayers(_)
+            | PresenterCommand::SetTargetClock { .. }
+            | PresenterCommand::SetEffects { .. }
+    )
+}
+
+/// Bounded command queue that coalesces high-frequency updates (`SetVisualizerLayers`,
+/// `SetTargetClock`, `SetEffects`) and drops oldest coalescable updates before ever
+/// discarding critical control commands.
+pub struct CoalescingCommandQueue {
+    items: std::collections::VecDeque<PresenterCommand>,
+    max_len: usize,
+}
+
+impl CoalescingCommandQueue {
+    pub fn new(max_len: usize) -> Self {
+        Self {
+            items: std::collections::VecDeque::new(),
+            max_len: max_len.max(8),
+        }
+    }
+
+    pub fn push(&mut self, cmd: PresenterCommand) {
+        match cmd {
+            PresenterCommand::SetVisualizerLayers(_) => {
+                if let Some(slot) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|c| matches!(c, PresenterCommand::SetVisualizerLayers(_)))
+                {
+                    *slot = cmd;
+                    return;
+                }
+            }
+            PresenterCommand::SetTargetClock { .. } => {
+                if let Some(slot) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|c| matches!(c, PresenterCommand::SetTargetClock { .. }))
+                {
+                    *slot = cmd;
+                    return;
+                }
+            }
+            PresenterCommand::SetEffects { .. } => {
+                if let Some(slot) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|c| matches!(c, PresenterCommand::SetEffects { .. }))
+                {
+                    *slot = cmd;
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        if self.items.len() >= self.max_len {
+            if let Some(drop_idx) = self
+                .items
+                .iter()
+                .position(|c| !is_critical_presenter_command(c))
+            {
+                self.items.remove(drop_idx);
+            } else {
+                self.items.pop_front();
+            }
+        }
+        self.items.push_back(cmd);
+    }
+
+    pub fn pop_front(&mut self) -> Option<PresenterCommand> {
+        self.items.pop_front()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Maps a D3D11VA hardware surface format to its truthful runtime `PixelFormat`.
+pub fn hw_format_to_pixel_format(
+    fmt: crate::native_engine::d3d11va_decoder::D3d11vaSurfaceFormat,
+) -> PixelFormat {
+    match fmt {
+        crate::native_engine::d3d11va_decoder::D3d11vaSurfaceFormat::P010 => PixelFormat::P010,
+        crate::native_engine::d3d11va_decoder::D3d11vaSurfaceFormat::Nv12 => PixelFormat::Nv12,
+        crate::native_engine::d3d11va_decoder::D3d11vaSurfaceFormat::Bgra8 => PixelFormat::Bgra8,
+    }
 }
 
 /// Returns `true` when compiled with the real Windows D3D11 backend.
@@ -454,11 +579,13 @@ pub fn viewport_to_ndc_rect(
 #[cfg(windows)]
 mod win_impl {
     use super::*;
+    use crate::native_engine::compositor::GpuTexturePool;
     use crate::native_engine::d3d11_renderer::{
-        blend_mode_shader_id, compute_fit_rect, DeviceLossRecovery, LayerEffectsConstants,
-        LayerTransformConstants, COMPOSITE_LAYER_VS_HLSL, NV12_EFFECTS_PS_HLSL,
+        blend_mode_shader_id, compute_fit_rect, set_native_d3d11_active, yuv_color_params,
+        DeviceLossRecovery, LayerEffectsConstants, LayerTransformConstants, YuvColorParams,
+        YuvColorSpace, COMPOSITE_LAYER_VS_HLSL, NV12_EFFECTS_PS_HLSL,
     };
-    use crate::native_engine::layer_pool::NativeLayerBinding;
+    use crate::native_engine::layer_pool::{NativeLayerBinding, NativeLayerSourceKind};
     use crate::native_engine::output_mapping::{
         build_slice_mapping_constants, OutputMappingConstants, OUTPUT_MAPPING_PS_HLSL,
         OUTPUT_MAPPING_VS_HLSL,
@@ -476,7 +603,7 @@ mod win_impl {
     #[cfg(feature = "d3d11va-mf")]
     use crate::native_engine::d3d11va_decoder::{
         mf_win::{try_activate_hw_reader, D3d11vaFrame, MfHwReader},
-        D3d11vaDecoderPool, D3d11vaSurfaceFormat, HwFallbackReason,
+        D3d11vaDecoderPool, D3d11vaSurfaceFormat, HwFallbackReason, HwPtsPacer,
     };
     #[cfg(feature = "native-directwrite")]
     use crate::native_engine::text_overlay_dwrite::{
@@ -497,13 +624,13 @@ mod win_impl {
     use std::time::{Duration, Instant};
     use windows::core::{s, w, Interface, HRESULT, PCSTR};
     use windows::Win32::Foundation::{
-        ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+        ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{
-        ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_SRV_DIMENSION_BUFFEREX,
-        D3D_SRV_DIMENSION_TEXTURE2D,
+        ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+        D3D_SRV_DIMENSION_BUFFEREX, D3D_SRV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
@@ -522,15 +649,16 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
-        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
-        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     #[cfg(feature = "d3d11va-mf")]
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
-    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
     use windows::Win32::Graphics::Dxgi::{
-        IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory1,
+        IDXGIFactory2, IDXGIFactory6, IDXGISwapChain1, IDXGISwapChain2,
+        DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MWA_NO_ALT_ENTER,
         DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
         DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
@@ -539,17 +667,71 @@ mod win_impl {
     const DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A_0007u32 as i32);
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsIconic, IsWindow,
-        LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetWindowPos, ShowWindow,
-        TranslateMessage, HCURSOR, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE,
-        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-        SW_SHOWNOACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_SETCURSOR, WM_SYSCOMMAND, WNDCLASSW,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
+        IsIconic, IsWindow, LoadCursorW, PeekMessageW, RegisterClassW, SetCursor,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HCURSOR,
+        HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_NCDESTROY, WM_SETCURSOR, WM_SYSCOMMAND,
+        WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
-    /// Set by `output_wnd_proc` on `Esc`, `Alt+F4`, or `WM_CLOSE` and consumed by the
-    /// presenter loop on the same dedicated thread.
-    static OUTPUT_CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+    /// Per-window state attached via `GWLP_USERDATA` (`Arc::into_raw`) and freed on `WM_NCDESTROY`.
+    /// Replaces process-global atomics so monitor layout changes and window recreation stay race-free.
+    #[derive(Default)]
+    struct OutputWindowState {
+        close_requested: AtomicBool,
+        pending_display_change: AtomicBool,
+        pending_dpi_rect: Mutex<Option<(i32, i32, u32, u32)>>,
+    }
+
+    fn max_vram_bytes_for_gpu(gpu_class: GpuClass) -> usize {
+        match gpu_class {
+            GpuClass::DedicatedNvidia | GpuClass::DedicatedAmd => 1024 * 1024 * 1024,
+            GpuClass::IntegratedIntel | GpuClass::IntegratedAmd => 384 * 1024 * 1024,
+            GpuClass::Software => 192 * 1024 * 1024,
+            GpuClass::Unknown => 512 * 1024 * 1024,
+        }
+    }
+
+    fn select_preferred_adapter(mode: crate::native_engine::ComputeMode) -> Option<IDXGIAdapter> {
+        if mode.prefer_warp() {
+            return None;
+        }
+        let sw_flag = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+        if let Ok(factory6) = unsafe { CreateDXGIFactory1::<IDXGIFactory6>() } {
+            let mut idx = 0u32;
+            while let Ok(adapter1) = unsafe {
+                factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    idx,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                )
+            } {
+                idx = idx.saturating_add(1);
+                if let Ok(desc) = unsafe { adapter1.GetDesc1() } {
+                    if (desc.Flags & sw_flag) == 0 {
+                        if let Ok(adapter) = adapter1.cast::<IDXGIAdapter>() {
+                            return Some(adapter);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(factory1) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+            let mut idx = 0u32;
+            while let Ok(adapter1) = unsafe { factory1.EnumAdapters1(idx) } {
+                idx = idx.saturating_add(1);
+                if let Ok(desc) = unsafe { adapter1.GetDesc1() } {
+                    if (desc.Flags & sw_flag) == 0 {
+                        if let Ok(adapter) = adapter1.cast::<IDXGIAdapter>() {
+                            return Some(adapter);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 
     const OUTPUT_CLASS_NAME: windows::core::PCWSTR = w!("VJexaNativeD3d11Output");
 
@@ -823,6 +1005,8 @@ mod win_impl {
         blend_multiply: ID3D11BlendState,
         cb_transform: ID3D11Buffer,
         cb_effects: ID3D11Buffer,
+        cb_color_matrix: ID3D11Buffer,
+        flash_tex: Option<FrameTextures>,
         visualizer_pass: Option<VisualizerGpuPass>,
         visualizer_init_error: Option<String>,
         mapping_pass: Option<OutputMappingGpuPass>,
@@ -856,6 +1040,7 @@ mod win_impl {
         frame_tex: Option<FrameTextures>,
         layer_textures: HashMap<String, FrameTextures>,
         layer_texture_versions: HashMap<String, u64>,
+        vram_pool: GpuTexturePool,
         width: u32,
         height: u32,
         adapter_name: String,
@@ -869,12 +1054,16 @@ mod win_impl {
     struct HwSourceEntry {
         reader: MfHwReader,
         path: String,
+        wall_origin: Instant,
+        pacer: HwPtsPacer,
         next_frame_at: Instant,
+        pending_seek_100ns: Option<i64>,
+        last_seek_target_ms: Option<u64>,
     }
 
     #[cfg(feature = "d3d11va-mf")]
     enum HwPollResult {
-        FrameReady,
+        FrameReady(PixelFormat),
         Waiting,
         FallbackToFfmpeg,
         DeviceLost(String),
@@ -898,8 +1087,38 @@ mod win_impl {
                     msg == WM_CLOSE,
                     sys_wp,
                 ) {
-                    OUTPUT_CLOSE_REQUESTED.store(true, Ordering::Release);
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OutputWindowState;
+                    if !ptr.is_null() {
+                        (*ptr).close_requested.store(true, Ordering::Release);
+                    }
                     return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_DISPLAYCHANGE => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OutputWindowState;
+                if !ptr.is_null() {
+                    (*ptr).pending_display_change.store(true, Ordering::Release);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_DPICHANGED => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OutputWindowState;
+                let rect_ptr = lparam.0 as *const RECT;
+                if !ptr.is_null() && !rect_ptr.is_null() {
+                    let r = *rect_ptr;
+                    let w = r.right.saturating_sub(r.left).max(320) as u32;
+                    let h = r.bottom.saturating_sub(r.top).max(180) as u32;
+                    if let Ok(mut pending) = (*ptr).pending_dpi_rect.lock() {
+                        *pending = Some((r.left, r.top, w, h));
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_NCDESTROY => {
+                let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const OutputWindowState;
+                if !ptr.is_null() {
+                    drop(Arc::from_raw(ptr));
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -934,16 +1153,15 @@ mod win_impl {
         Ok(())
     }
 
-    /// Creates the borderless native output `HWND` hidden initially (no `WS_VISIBLE`).
-    /// The caller attaches the swapchain, presents one clean black frame, and only
-    /// then reveals it with `ShowWindow(hwnd, SW_SHOWNOACTIVATE)`.
+    /// Creates the borderless native output `HWND` hidden initially (no `WS_VISIBLE`)
+    /// and attaches an `Arc<OutputWindowState>` freed cleanly on `WM_NCDESTROY`.
     fn create_output_hwnd(
         x: i32,
         y: i32,
         width: u32,
         height: u32,
         always_on_top: bool,
-    ) -> Result<HWND, String> {
+    ) -> Result<(HWND, Arc<OutputWindowState>), String> {
         let hmod = unsafe { GetModuleHandleW(None) }
             .map_err(|e| format!("GetModuleHandleW failed: {}", e))?;
         let hinstance = HINSTANCE(hmod.0);
@@ -974,7 +1192,12 @@ mod win_impl {
         }
         .map_err(|e| format!("CreateWindowExW failed: {}", e))?;
 
-        Ok(hwnd)
+        let state = Arc::new(OutputWindowState::default());
+        let raw = Arc::into_raw(Arc::clone(&state));
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        }
+        Ok((hwnd, state))
     }
 
     fn hide_parked_output(hwnd: HWND) {
@@ -1216,12 +1439,17 @@ mod win_impl {
             let flags_video = D3D11_CREATE_DEVICE_FLAG(
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
             );
+            let preferred_adapter = select_preferred_adapter(mode);
             let mut hw_created = false;
             if !mode.prefer_warp() {
+                let (adapter_arg, driver_type) = match preferred_adapter.as_ref() {
+                    Some(adapter) => (Some(adapter), D3D_DRIVER_TYPE_UNKNOWN),
+                    None => (None, D3D_DRIVER_TYPE_HARDWARE),
+                };
                 let hw_video_res = unsafe {
                     D3D11CreateDevice(
-                        None,
-                        D3D_DRIVER_TYPE_HARDWARE,
+                        adapter_arg,
+                        driver_type,
                         None,
                         flags_video,
                         Some(&levels),
@@ -1238,8 +1466,8 @@ mod win_impl {
                     context_opt = None;
                     let hw_bgra_res = unsafe {
                         D3D11CreateDevice(
-                            None,
-                            D3D_DRIVER_TYPE_HARDWARE,
+                            adapter_arg,
+                            driver_type,
                             None,
                             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                             Some(&levels),
@@ -1249,7 +1477,27 @@ mod win_impl {
                             Some(&mut context_opt),
                         )
                     };
-                    hw_created = hw_bgra_res.is_ok();
+                    if hw_bgra_res.is_ok() {
+                        hw_created = true;
+                    } else if adapter_arg.is_some() {
+                        // Retry with default DXGI adapter selection if explicit adapter rejected creation.
+                        device_opt = None;
+                        context_opt = None;
+                        let fallback_hw = unsafe {
+                            D3D11CreateDevice(
+                                None,
+                                D3D_DRIVER_TYPE_HARDWARE,
+                                None,
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                Some(&levels),
+                                D3D11_SDK_VERSION,
+                                Some(&mut device_opt),
+                                None,
+                                Some(&mut context_opt),
+                            )
+                        };
+                        hw_created = fallback_hw.is_ok();
+                    }
                 }
             }
             let is_hardware = hw_created;
@@ -1289,6 +1537,15 @@ mod win_impl {
                 .unwrap_or(desc.Description.len());
             let adapter_name = String::from_utf16_lossy(&desc.Description[..name_len]);
             let gpu_class = GpuClass::from_adapter_name(&adapter_name);
+
+            // Tighten DXGI present queue latency (1 frame on iGPU/Software, 2 on dGPU).
+            let max_latency = match gpu_class {
+                GpuClass::IntegratedIntel | GpuClass::IntegratedAmd | GpuClass::Software => 1,
+                GpuClass::DedicatedNvidia | GpuClass::DedicatedAmd | GpuClass::Unknown => 2,
+            };
+            if let Ok(dxgi_dev1) = dxgi_device.cast::<IDXGIDevice1>() {
+                let _ = unsafe { dxgi_dev1.SetMaximumFrameLatency(max_latency) };
+            }
 
             let factory2: IDXGIFactory2 = unsafe { adapter.GetParent() }
                 .map_err(|e| format!("GetParent IDXGIFactory2 failed: {}", e))?;
@@ -1398,6 +1655,12 @@ mod win_impl {
 
             let cb_transform = create_constant_buffer::<LayerTransformCb>(&device)?;
             let cb_effects = create_constant_buffer::<LayerEffectsCb>(&device)?;
+            let cb_color_matrix = create_constant_buffer::<YuvColorParams>(&device)?;
+            let _ = write_constant_buffer(
+                &context,
+                &cb_color_matrix,
+                &yuv_color_params(YuvColorSpace::Bt709Limited),
+            );
 
             // Compile the instanced audio visualizer shaders gracefully: if compilation
             // fails on a driver, keep D3D11 video/image output running and leave WebView2
@@ -1458,6 +1721,14 @@ mod win_impl {
                 blend_multiply,
                 cb_transform,
                 cb_effects,
+                cb_color_matrix,
+                flash_tex: Self::create_frame_textures(&device, 1, 1, PixelFormat::Bgra8)
+                    .ok()
+                    .and_then(|ft| {
+                        upload_plane(&context, &ft.plane0, &[255, 255, 255, 255], 4, 1)
+                            .ok()
+                            .map(|()| ft)
+                    }),
                 visualizer_pass,
                 visualizer_init_error,
                 mapping_pass,
@@ -1491,6 +1762,7 @@ mod win_impl {
                 frame_tex: None,
                 layer_textures: HashMap::new(),
                 layer_texture_versions: HashMap::new(),
+                vram_pool: GpuTexturePool::new(max_vram_bytes_for_gpu(gpu_class)),
                 width: 1920,
                 height: 1080,
                 adapter_name,
@@ -1739,9 +2011,8 @@ mod win_impl {
             {
                 Ok((cached, _hit)) => cached.srv.clone(),
                 Err(err) => {
-                    // Fail honestly to WebView2 fallback without crashing D3D11 video output.
+                    // Fail honestly without permanently killing text_cache on a single transient error.
                     self.text_init_error = Some(err);
-                    self.text_cache = None;
                     return Ok(());
                 }
             };
@@ -1819,13 +2090,19 @@ mod win_impl {
             }
             if self.mapping_pass.is_none() && self.mapping_init_error.is_none() {
                 match OutputMappingGpuPass::new(&self.device) {
-                    Ok(pass) => self.mapping_pass = Some(pass),
+                    Ok(pass) => {
+                        self.mapping_pass = Some(pass);
+                        self.mapping_init_error = None;
+                    }
                     Err(err) => self.mapping_init_error = Some(err),
                 }
             }
             let mp = self.mapping_pass.as_mut()?;
             match mp.ensure_scene_target(&self.device, self.width, self.height) {
-                Ok(pair) => Some(pair),
+                Ok(pair) => {
+                    self.mapping_init_error = None;
+                    Some(pair)
+                }
                 Err(err) => {
                     self.mapping_init_error = Some(err);
                     None
@@ -1988,6 +2265,14 @@ mod win_impl {
                 .map_err(|e| format!("CreateSwapChainForHwnd failed: {}", e))?;
             // Prevent DXGI from intercepting Alt+Enter to trigger exclusive fullscreen mode switches.
             let _ = unsafe { self.factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) };
+            // Best-effort swapchain latency tightening (succeeds when waitable flag is enabled on driver).
+            if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
+                let latency = match self.gpu_class {
+                    GpuClass::IntegratedIntel | GpuClass::IntegratedAmd | GpuClass::Software => 1,
+                    GpuClass::DedicatedNvidia | GpuClass::DedicatedAmd | GpuClass::Unknown => 2,
+                };
+                let _ = unsafe { sc2.SetMaximumFrameLatency(latency) };
+            }
             self.swap_chain = Some(sc);
             self.width = w;
             self.height = h;
@@ -2067,6 +2352,19 @@ mod win_impl {
                         half_w,
                         half_h,
                         DXGI_FORMAT_R8G8_UNORM,
+                    )?),
+                    plane2: None,
+                }),
+                PixelFormat::P010 => Ok(FrameTextures {
+                    format,
+                    width,
+                    height,
+                    plane0: create_dynamic_texture(device, width, height, DXGI_FORMAT_R16_UNORM)?,
+                    plane1: Some(create_dynamic_texture(
+                        device,
+                        half_w,
+                        half_h,
+                        DXGI_FORMAT_R16G16_UNORM,
                     )?),
                     plane2: None,
                 }),
@@ -2160,6 +2458,20 @@ mod win_impl {
                         return Err("NV12 frame buffer too small".to_string());
                     }
                     upload_plane(context, &ft.plane0, &data[..y_len], w, h)?;
+                    if let Some(p1) = ft.plane1.as_ref() {
+                        let uv_slice = &data[y_len..y_len + uv_row * half_h];
+                        upload_plane(context, p1, uv_slice, uv_row, half_h)?;
+                    }
+                }
+                PixelFormat::P010 => {
+                    let y_row = w * 2;
+                    let y_len = y_row * h;
+                    let half_h = (h + 1) / 2;
+                    let uv_row = ((w + 1) / 2) * 4;
+                    if data.len() < y_len + uv_row * half_h {
+                        return Err("P010 frame buffer too small".to_string());
+                    }
+                    upload_plane(context, &ft.plane0, &data[..y_len], y_row, h)?;
                     if let Some(p1) = ft.plane1.as_ref() {
                         let uv_slice = &data[y_len..y_len + uv_row * half_h];
                         upload_plane(context, p1, uv_slice, uv_row, half_h)?;
@@ -2323,6 +2635,68 @@ mod win_impl {
                     self.d3d11va_pool.release_session(&key);
                 }
             }
+            self.sync_vram_accounting();
+        }
+
+        fn sync_vram_accounting(&mut self) {
+            self.vram_pool.clear();
+            if let Some(ft) = self.frame_tex.as_ref() {
+                let bytes = GpuTexturePool::estimate_pixel_bytes(ft.width, ft.height, ft.format);
+                self.vram_pool
+                    .set_external_bytes("__single_frame__", ft.width, ft.height, ft.format, bytes);
+            }
+            for (key, ft) in &self.layer_textures {
+                let bytes = GpuTexturePool::estimate_pixel_bytes(ft.width, ft.height, ft.format);
+                self.vram_pool.set_external_bytes(
+                    &format!("layer:{}", key),
+                    ft.width,
+                    ft.height,
+                    ft.format,
+                    bytes,
+                );
+            }
+            if let Some(mp) = self.mapping_pass.as_ref() {
+                if mp.width > 0 && mp.height > 0 {
+                    let bytes = GpuTexturePool::estimate_pixel_bytes(
+                        mp.width,
+                        mp.height,
+                        PixelFormat::Bgra8,
+                    );
+                    self.vram_pool.set_external_bytes(
+                        "__mapping_scene_rt__",
+                        mp.width,
+                        mp.height,
+                        PixelFormat::Bgra8,
+                        bytes,
+                    );
+                }
+            }
+        }
+
+        fn vram_used_bytes(&self) -> usize {
+            self.vram_pool.total_bytes()
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn hw_active_sources(&self) -> usize {
+            self.hw_sources.len()
+        }
+
+        #[cfg(not(feature = "d3d11va-mf"))]
+        fn hw_active_sources(&self) -> usize {
+            0
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn hw_failed_paths_snapshot(&self) -> Vec<String> {
+            let mut v: Vec<String> = self.hw_failed_paths.iter().cloned().collect();
+            v.sort();
+            v
+        }
+
+        #[cfg(not(feature = "d3d11va-mf"))]
+        fn hw_failed_paths_snapshot(&self) -> Vec<String> {
+            Vec::new()
         }
 
         fn clear_layer_textures(&mut self) {
@@ -2330,6 +2704,7 @@ mod win_impl {
             self.layer_texture_versions.clear();
             #[cfg(feature = "d3d11va-mf")]
             self.release_all_hw_sources();
+            self.sync_vram_accounting();
         }
 
         #[cfg(feature = "d3d11va-mf")]
@@ -2343,6 +2718,8 @@ mod win_impl {
         fn record_hw_device_lost(&mut self) {
             self.hw_sources.clear();
             self.hw_surface_formats.clear();
+            // Clear transient failures so clips re-attempt d3d11va-mf after driver reset.
+            self.hw_failed_paths.clear();
             self.d3d11va_pool.record_device_lost();
         }
 
@@ -2360,6 +2737,25 @@ mod win_impl {
             self.hw_speed = safe;
             for entry in self.hw_sources.values_mut() {
                 entry.reader.set_playback_speed(safe);
+                entry.pacer.reset();
+            }
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn queue_hw_seek_100ns(&mut self, position_ms: u64, force: bool) {
+            let target_100ns = (position_ms as i64).saturating_mul(10_000).max(0);
+            let now = Instant::now();
+            for entry in self.hw_sources.values_mut() {
+                let changed = entry
+                    .last_seek_target_ms
+                    .map(|prev| prev.abs_diff(position_ms) > 16)
+                    .unwrap_or(true);
+                if force || changed {
+                    entry.pending_seek_100ns = Some(target_100ns);
+                    entry.last_seek_target_ms = Some(position_ms);
+                    entry.pacer.reset();
+                    entry.next_frame_at = now;
+                }
             }
         }
 
@@ -2433,7 +2829,7 @@ mod win_impl {
             let half_w = (w / 2).max(1);
             let half_h = (h / 2).max(1);
             Ok(FrameTextures {
-                format: PixelFormat::Nv12,
+                format: hw_format_to_pixel_format(hw_format),
                 width: w,
                 height: h,
                 plane0: DynamicTexture {
@@ -2511,12 +2907,18 @@ mod win_impl {
                             LoopMode::Once
                         });
                         reader.set_playback_speed(self.hw_speed);
+                        let (fps_num, fps_den) = reader.frame_rate();
+                        let now = Instant::now();
                         self.hw_sources.insert(
                             source_key.to_string(),
                             HwSourceEntry {
                                 reader,
                                 path: path.to_string(),
-                                next_frame_at: Instant::now(),
+                                wall_origin: now,
+                                pacer: HwPtsPacer::new(fps_num, fps_den),
+                                next_frame_at: now,
+                                pending_seek_100ns: None,
+                                last_seek_target_ms: None,
                             },
                         );
                     }
@@ -2534,31 +2936,42 @@ mod win_impl {
                 }
             }
 
-            if !playing {
-                return HwPollResult::Waiting;
-            }
             let now = Instant::now();
             let desired_loop = if loop_enabled {
                 self.hw_loop_mode
             } else {
                 LoopMode::Once
             };
+            let mut decoded_pts_100ns: Option<i64> = None;
             let hw_opt: Result<Option<D3d11vaFrame>, HwFallbackReason> = {
                 let Some(entry) = self.hw_sources.get_mut(source_key) else {
                     return HwPollResult::FallbackToFfmpeg;
                 };
-                if now < entry.next_frame_at {
-                    return HwPollResult::Waiting;
-                }
                 entry.reader.set_loop_mode(desired_loop);
                 entry.reader.set_playback_speed(self.hw_speed);
-                entry.next_frame_at =
-                    now + Duration::from_secs_f64((1.0 / (60.0 * clamp_playback_speed(self.hw_speed))).max(0.004));
-                entry.reader.read_next_frame()
+
+                if let Some(target_100ns) = entry.pending_seek_100ns.take() {
+                    entry.pacer.reset();
+                    if !playing {
+                        // When paused, seek AND decode the exact target frame immediately for scrubbing.
+                        entry.reader.seek_and_decode_100ns(target_100ns)
+                    } else {
+                        let _ = entry.reader.seek_100ns(target_100ns);
+                        entry.reader.read_next_frame()
+                    }
+                } else if !playing {
+                    return HwPollResult::Waiting;
+                } else if now < entry.next_frame_at {
+                    return HwPollResult::Waiting;
+                } else {
+                    entry.reader.read_next_frame()
+                }
             };
 
             match hw_opt {
                 Ok(Some(hw)) => {
+                    decoded_pts_100ns = Some(hw.pts_100ns);
+                    let px_fmt = hw_format_to_pixel_format(hw.format);
                     let needs_recreate = match (
                         self.layer_textures.get(source_key),
                         self.hw_surface_formats.get(source_key).copied(),
@@ -2578,6 +2991,7 @@ mod win_impl {
                             Ok(ft) => {
                                 self.layer_textures.insert(source_key.to_string(), ft);
                                 self.hw_surface_formats.insert(source_key.to_string(), hw.format);
+                                self.sync_vram_accounting();
                             }
                             Err(_) => {
                                 self.hw_sources.remove(source_key);
@@ -2601,8 +3015,23 @@ mod win_impl {
                                 None,
                             );
                         }
+                        if let (Some(pts), Some(entry)) =
+                            (decoded_pts_100ns, self.hw_sources.get_mut(source_key))
+                        {
+                            if playing {
+                                let now_wall_us =
+                                    now.saturating_duration_since(entry.wall_origin).as_micros()
+                                        as u64;
+                                let wait_ms = entry.pacer.compute_next_wait_ms(
+                                    pts,
+                                    now_wall_us,
+                                    self.hw_speed,
+                                );
+                                entry.next_frame_at = now + Duration::from_millis(wait_ms);
+                            }
+                        }
                         self.has_frame = true;
-                        HwPollResult::FrameReady
+                        HwPollResult::FrameReady(px_fmt)
                     } else {
                         HwPollResult::FallbackToFfmpeg
                     }
@@ -2692,7 +3121,7 @@ mod win_impl {
                 self.context
                     .VSSetConstantBuffers(0, Some(&[Some(self.cb_transform.clone())]));
                 self.context
-                    .PSSetConstantBuffers(0, Some(&[Some(self.cb_effects.clone())]));
+                    .PSSetConstantBuffers(0, Some(&[Some(self.cb_effects.clone()), Some(self.cb_color_matrix.clone())]));
                 self.context
                     .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
                 let active_blend = match params.blend_mode {
@@ -2705,7 +3134,7 @@ mod win_impl {
                     .OMSetBlendState(Some(active_blend), None, 0xFFFF_FFFF);
 
                 match ft.format {
-                    PixelFormat::Nv12 => {
+                    PixelFormat::Nv12 | PixelFormat::P010 => {
                         self.context.PSSetShader(&self.ps_nv12, None);
                         let srvs = [
                             Some(ft.plane0.srv.clone()),
@@ -2749,9 +3178,23 @@ mod win_impl {
             Ok(())
         }
 
+        fn draw_flash_overlay(&self) -> Result<(), (bool, String)> {
+            let Some(ft) = self.flash_tex.as_ref() else {
+                return Ok(());
+            };
+            // Matches PlaybackEngine.ts:2704-2709 and webglCompositor.ts:116-119 (white @ 0.92 alpha).
+            let flash_params = LayerRenderParams {
+                opacity: 0.92,
+                cover: true,
+                ..LayerRenderParams::default()
+            };
+            self.draw_textured_quad(ft, flash_params)
+        }
+
         fn render_and_present(
             &mut self,
             blackout: bool,
+            flash_active: bool,
             params: LayerRenderParams,
             visualizers: &[NativeVisualizerLayerState],
             text_layers: &[NativeTextOverlayLayer],
@@ -2810,6 +3253,9 @@ mod win_impl {
                         self.draw_text_layer(txt)?;
                     }
                 }
+                if flash_active {
+                    self.draw_flash_overlay()?;
+                }
                 if let Some((_, scene_srv)) = offscreen.as_ref() {
                     self.draw_output_mapping_warp(&rtv, scene_srv, mapping)?;
                 }
@@ -2828,6 +3274,7 @@ mod win_impl {
         fn render_layers_and_present(
             &mut self,
             blackout: bool,
+            flash_active: bool,
             bindings: &[NativeLayerBinding],
             visualizers: &[NativeVisualizerLayerState],
             text_layers: &[NativeTextOverlayLayer],
@@ -2900,6 +3347,9 @@ mod win_impl {
                         _ => break,
                     }
                 }
+                if flash_active {
+                    self.draw_flash_overlay()?;
+                }
                 if let Some((_, scene_srv)) = offscreen.as_ref() {
                     self.draw_output_mapping_warp(&rtv, scene_srv, mapping)?;
                 }
@@ -2940,7 +3390,7 @@ mod win_impl {
         pub fn spawn_with_close_callback(
             on_close_requested: Option<CloseRequestedCallback>,
         ) -> Self {
-            let (tx, rx) = mpsc::sync_channel::<PresenterCommand>(32);
+            let (tx, rx) = mpsc::sync_channel::<PresenterCommand>(128);
             let status = Arc::new(Mutex::new(NativeRendererStatus {
                 d3d11_compiled: true,
                 ..NativeRendererStatus::default()
@@ -2977,6 +3427,7 @@ mod win_impl {
             *dirty = false;
             *fps_window_presents = 0;
             *fps_window_start = Instant::now();
+            set_native_d3d11_active(false);
             if let Ok(mut s) = status.lock() {
                 s.swapchain_active = false;
                 s.output_hwnd_active = false;
@@ -2987,6 +3438,8 @@ mod win_impl {
                 s.spout_error = None;
                 s.ndi_active = false;
                 s.ndi_error = None;
+                s.hw_active_sources = 0;
+                s.vram_used_bytes = pipeline.as_ref().map(D3d11Pipeline::vram_used_bytes).unwrap_or(0);
                 s.last_error = None;
             }
         }
@@ -2995,21 +3448,24 @@ mod win_impl {
             bindings: &[NativeLayerBinding],
             clocks: &mut HashMap<String, PresentationClock>,
         ) {
-            let mut playing_by_key: HashMap<String, bool> = HashMap::new();
+            let mut state_by_key: HashMap<String, (bool, f64)> = HashMap::new();
             for b in bindings {
                 // Static image layers have no frame_queue and must not keep the render loop awake.
                 if b.frame_queue.is_none() {
                     continue;
                 }
-                let entry = playing_by_key
+                let spd = clamp_playback_speed(b.speed);
+                let entry = state_by_key
                     .entry(b.source_key.clone())
-                    .or_insert(false);
-                *entry = *entry || b.playing;
+                    .or_insert((false, spd));
+                entry.0 = entry.0 || b.playing;
+                entry.1 = spd;
             }
-            clocks.retain(|k, _| playing_by_key.contains_key(k));
-            for (key, any_playing) in playing_by_key {
+            clocks.retain(|k, _| state_by_key.contains_key(k));
+            for (key, (any_playing, speed)) in state_by_key {
                 let clk = clocks.entry(key).or_default();
                 clk.set_playing(any_playing);
+                clk.set_speed(speed);
             }
         }
 
@@ -3020,6 +3476,7 @@ mod win_impl {
         ) {
             let mut pipeline: Option<D3d11Pipeline> = None;
             let mut hwnd: Option<HWND> = None;
+            let mut window_state: Option<Arc<OutputWindowState>> = None;
             let mut lifecycle = OutputWindowLifecycle::default();
             let mut frame_source: Option<Arc<DecodedFrameQueue>> = None;
             let mut layer_bindings: Vec<NativeLayerBinding> = Vec::new();
@@ -3028,6 +3485,7 @@ mod win_impl {
             let mut layer_clocks: HashMap<String, PresentationClock> = HashMap::new();
             let mut use_multi_layer = false;
             let mut blackout = false;
+            let mut flash_active = false;
             let mut params = LayerRenderParams::default();
             let mut output_mapping = OutputMappingConfig::default();
             let mut external_io_cfg = ExternalVideoIoConfig::default();
@@ -3039,8 +3497,7 @@ mod win_impl {
             let mut last_clock_tick = Instant::now();
             let mut fps_window_start = Instant::now();
             let mut fps_window_presents = 0u64;
-            let mut deferred_cmds: std::collections::VecDeque<PresenterCommand> =
-                std::collections::VecDeque::new();
+            let mut deferred_cmds = CoalescingCommandQueue::new(128);
 
             loop {
                 while let Some(cmd) = deferred_cmds.pop_front().or_else(|| rx.try_recv().ok()) {
@@ -3053,7 +3510,13 @@ mod win_impl {
                             always_on_top,
                         } => {
                             // Discard any stale Esc/WM_CLOSE signal from before this open.
-                            OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
+                            if let Some(ws) = window_state.as_ref() {
+                                ws.close_requested.store(false, Ordering::Release);
+                                ws.pending_display_change.store(false, Ordering::Release);
+                                if let Ok(mut pending) = ws.pending_dpi_rect.lock() {
+                                    *pending = None;
+                                }
+                            }
                             always_on_top_state = always_on_top;
                             if pipeline.is_none() {
                                 match D3d11Pipeline::new(compute_mode) {
@@ -3127,6 +3590,7 @@ mod win_impl {
                                                 p.has_frame = false;
                                                 let _ = p.render_and_present(
                                                     true,
+                                                    false,
                                                     params,
                                                     &[],
                                                     &[],
@@ -3146,6 +3610,7 @@ mod win_impl {
                                                 );
                                             }
                                             ready = p.swap_chain.is_some();
+                                            set_native_d3d11_active(ready);
                                             if let Ok(mut s) = status.lock() {
                                                 s.swapchain_active = ready;
                                                 s.output_hwnd_active = ready;
@@ -3156,11 +3621,13 @@ mod win_impl {
                                                 s.visualizer_error = viz_err;
                                                 s.text_rasterizer_ready = txt_ready;
                                                 s.text_error = txt_err;
+                                                s.vram_used_bytes = p.vram_used_bytes();
                                                 s.last_error = None;
                                             }
                                         }
                                         Err(err) => {
                                             lifecycle.handle_close();
+                                            set_native_d3d11_active(false);
                                             if let Ok(mut s) = status.lock() {
                                                 s.swapchain_active = false;
                                                 s.output_hwnd_active = false;
@@ -3172,8 +3639,9 @@ mod win_impl {
                                 dirty = ready;
                             } else {
                                 match create_output_hwnd(x, y, safe_w, safe_h, always_on_top) {
-                                    Ok(h) => {
+                                    Ok((h, ws)) => {
                                         hwnd = Some(h);
+                                        window_state = Some(ws);
                                         if let Some(p) = pipeline.as_mut() {
                                             match p.attach_hwnd(h, safe_w, safe_h) {
                                                 Ok(()) => {
@@ -3186,6 +3654,7 @@ mod win_impl {
                                                     p.has_frame = false;
                                                     let _ = p.render_and_present(
                                                         true,
+                                                        false,
                                                         params,
                                                         &[],
                                                         &[],
@@ -3201,6 +3670,7 @@ mod win_impl {
                                                         safe_h,
                                                         always_on_top,
                                                     );
+                                                    set_native_d3d11_active(true);
                                                     if let Ok(mut s) = status.lock() {
                                                         s.swapchain_active = true;
                                                         s.output_hwnd_active = true;
@@ -3211,6 +3681,7 @@ mod win_impl {
                                                         s.visualizer_error = viz_err;
                                                         s.text_rasterizer_ready = txt_ready;
                                                         s.text_error = txt_err;
+                                                        s.vram_used_bytes = p.vram_used_bytes();
                                                         s.last_error = None;
                                                     }
                                                     dirty = true;
@@ -3391,6 +3862,10 @@ mod win_impl {
                             clock.reset_for_seek(position_ms);
                             clock.set_playing(playing);
                             clock.set_speed(safe_speed);
+                            #[cfg(feature = "d3d11va-mf")]
+                            if let Some(p) = pipeline.as_mut() {
+                                p.queue_hw_seek_100ns(position_ms, true);
+                            }
                             last_clock_tick = Instant::now();
                             fps_window_start = Instant::now();
                             fps_window_presents = 0;
@@ -3407,8 +3882,15 @@ mod win_impl {
                         } => {
                             let safe_speed = clamp_playback_speed(speed);
                             clock.sync_external_clock(position_ms, playing, safe_speed);
+                            let drift = clock.last_drift_ms();
+                            #[cfg(feature = "d3d11va-mf")]
+                            if let Some(p) = pipeline.as_mut() {
+                                if !playing || drift.abs() > 400.0 {
+                                    p.queue_hw_seek_100ns(position_ms, false);
+                                }
+                            }
                             if let Ok(mut s) = status.lock() {
-                                s.clock_drift_ms = clock.last_drift_ms();
+                                s.clock_drift_ms = drift;
                                 if !playing {
                                     s.presented_fps = 0.0;
                                 }
@@ -3416,6 +3898,10 @@ mod win_impl {
                         }
                         PresenterCommand::SetBlackout(val) => {
                             blackout = val;
+                            dirty = true;
+                        }
+                        PresenterCommand::SetFlash(val) => {
+                            flash_active = val;
                             dirty = true;
                         }
                         PresenterCommand::SetFitCover(cover) => {
@@ -3503,6 +3989,7 @@ mod win_impl {
                                                 match new_p.attach_hwnd(h, prev_w, prev_h) {
                                                     Ok(()) => {
                                                         let active = lifecycle.visible;
+                                                        set_native_d3d11_active(active);
                                                         if let Ok(mut s) = status.lock() {
                                                             s.device_created = true;
                                                             s.swapchain_active = active;
@@ -3525,6 +4012,7 @@ mod win_impl {
                                                             s.spout_error = None;
                                                             s.ndi_active = false;
                                                             s.ndi_error = None;
+                                                            s.vram_used_bytes = new_p.vram_used_bytes();
                                                             s.last_error = None;
                                                         }
                                                         if active {
@@ -3532,6 +4020,7 @@ mod win_impl {
                                                         }
                                                     }
                                                     Err(err) => {
+                                                        set_native_d3d11_active(false);
                                                         if let Ok(mut s) = status.lock() {
                                                             s.device_created = true;
                                                             s.adapter_name =
@@ -3542,6 +4031,7 @@ mod win_impl {
                                                             s.nv12_srv_supported =
                                                                 new_p.nv12_srv_supported;
                                                             s.swapchain_active = false;
+                                                            s.output_hwnd_active = false;
                                                             s.visualizer_shader_ready = false;
                                                             s.visualizer_error =
                                                                 new_p.visualizer_init_error.clone();
@@ -3557,6 +4047,7 @@ mod win_impl {
                                                     }
                                                 }
                                             } else if let Ok(mut s) = status.lock() {
+                                                set_native_d3d11_active(false);
                                                 s.device_created = true;
                                                 s.swapchain_active = false;
                                                 s.output_hwnd_active = false;
@@ -3581,9 +4072,11 @@ mod win_impl {
                                         }
                                         Err(err) => {
                                             compute_mode = prev_mode;
+                                            set_native_d3d11_active(false);
                                             if let Ok(mut s) = status.lock() {
                                                 s.device_created = false;
                                                 s.swapchain_active = false;
+                                                s.output_hwnd_active = false;
                                                 s.visualizer_shader_ready = false;
                                                 s.text_rasterizer_ready = false;
                                                 s.spout_active = false;
@@ -3603,10 +4096,13 @@ mod win_impl {
                         PresenterCommand::CloseOutput => {
                             // Park/hide the HWND & swapchain instead of destroying them so
                             // re-opening does not re-trigger GPU overlay/DWM hooks or lag.
-                            OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
+                            if let Some(ws) = window_state.as_ref() {
+                                ws.close_requested.store(false, Ordering::Release);
+                            }
                             visualizer_layers.clear();
                             text_layers.clear();
                             layer_clocks.clear();
+                            flash_active = false;
                             Self::park_output_closed(
                                 hwnd,
                                 &mut pipeline,
@@ -3618,7 +4114,9 @@ mod win_impl {
                             );
                         }
                         PresenterCommand::Shutdown => {
-                            OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
+                            if let Some(ws) = window_state.as_ref() {
+                                ws.close_requested.store(false, Ordering::Release);
+                            }
                             layer_bindings.clear();
                             visualizer_layers.clear();
                             text_layers.clear();
@@ -3639,6 +4137,8 @@ mod win_impl {
                                     }
                                 }
                             }
+                            window_state = None;
+                            set_native_d3d11_active(false);
                             if let Ok(mut s) = status.lock() {
                                 s.spout_active = false;
                                 s.spout_error = None;
@@ -3649,6 +4149,8 @@ mod win_impl {
                                 s.device_created = false;
                                 s.visualizer_shader_ready = false;
                                 s.text_rasterizer_ready = false;
+                                s.hw_active_sources = 0;
+                                s.vram_used_bytes = 0;
                                 s.presented_fps = 0.0;
                             }
                             return;
@@ -3669,11 +4171,16 @@ mod win_impl {
                             p.release_text_pass();
                             p.detach_swapchain();
                         }
+                        visualizer_layers.clear();
+                        text_layers.clear();
                         layer_clocks.clear();
+                        flash_active = false;
                         hwnd = None;
+                        window_state = None;
                         let was_visible = lifecycle.visible;
                         lifecycle.handle_hwnd_invalidated();
                         dirty = false;
+                        set_native_d3d11_active(false);
                         if let Ok(mut s) = status.lock() {
                             s.spout_active = false;
                             s.spout_error = None;
@@ -3681,6 +4188,7 @@ mod win_impl {
                             s.ndi_error = None;
                             s.swapchain_active = false;
                             s.output_hwnd_active = false;
+                            s.hw_active_sources = 0;
                             s.presented_fps = 0.0;
                             s.last_error = None;
                         }
@@ -3692,9 +4200,56 @@ mod win_impl {
                     }
                 }
 
-                if OUTPUT_CLOSE_REQUESTED.swap(false, Ordering::AcqRel) {
+                // Handle mixed-DPI moves (`WM_DPICHANGED`) and display topology updates (`WM_DISPLAYCHANGE`).
+                if let Some(ws) = window_state.as_ref() {
+                    let dpi_rect = ws.pending_dpi_rect.lock().ok().and_then(|mut g| g.take());
+                    let display_changed = ws.pending_display_change.swap(false, Ordering::AcqRel);
+                    if let Some((nx, ny, nw, nh)) = dpi_rect {
+                        lifecycle.last_rect = Some((nx, ny, nw, nh));
+                        if lifecycle.visible {
+                            if let Some(h) = hwnd {
+                                show_output_noactivate(h, nx, ny, nw, nh, always_on_top_state);
+                            }
+                        }
+                        if let Some(p) = pipeline.as_mut() {
+                            if p.resize(nw, nh).is_ok() {
+                                if let Ok(mut s) = status.lock() {
+                                    s.width = p.width;
+                                    s.height = p.height;
+                                }
+                            }
+                        }
+                        if lifecycle.visible {
+                            dirty = true;
+                        }
+                    } else if display_changed && lifecycle.visible {
+                        if let (Some((lx, ly, lw, lh)), Some(p)) =
+                            (lifecycle.last_rect, pipeline.as_mut())
+                        {
+                            if let Some(h) = hwnd {
+                                show_output_noactivate(h, lx, ly, lw, lh, always_on_top_state);
+                            }
+                            if p.resize(lw, lh).is_ok() {
+                                if let Ok(mut s) = status.lock() {
+                                    s.width = p.width;
+                                    s.height = p.height;
+                                }
+                            }
+                            dirty = true;
+                        }
+                    }
+                }
+
+                let close_requested = window_state
+                    .as_ref()
+                    .map(|ws| ws.close_requested.swap(false, Ordering::AcqRel))
+                    .unwrap_or(false);
+                if close_requested {
                     if lifecycle.handle_user_close_request() {
+                        visualizer_layers.clear();
+                        text_layers.clear();
                         layer_clocks.clear();
+                        flash_active = false;
                         Self::park_output_closed(
                             hwnd,
                             &mut pipeline,
@@ -3762,39 +4317,55 @@ mod win_impl {
                             }
                             continue;
                         }
-                        let Some(frame_queue) = binding.frame_queue.as_ref() else {
-                            continue;
-                        };
                         #[cfg(feature = "d3d11va-mf")]
                         {
-                            if let Some(p) = pipeline.as_mut() {
-                                match p.poll_hw_frame_for_source(
-                                    &binding.source_key,
-                                    &binding.path,
-                                    binding.playing,
-                                    binding.loop_enabled,
-                                ) {
-                                    HwPollResult::FrameReady => {
-                                        dirty = true;
-                                        min_sleep_ms = min_sleep_ms.min(4);
-                                        if let Ok(mut s) = status.lock() {
-                                            s.last_frame_format = Some(PixelFormat::Nv12);
+                            // Bug B fix: poll d3d11va-mf BEFORE checking `binding.frame_queue`
+                            // so zero-copy MF layers run without spawning duplicate FFmpeg workers.
+                            if binding.source_kind == NativeLayerSourceKind::Video {
+                                if let Some(p) = pipeline.as_mut() {
+                                    match p.poll_hw_frame_for_source(
+                                        &binding.source_key,
+                                        &binding.path,
+                                        binding.playing,
+                                        binding.loop_enabled,
+                                    ) {
+                                        HwPollResult::FrameReady(px_fmt) => {
+                                            dirty = true;
+                                            min_sleep_ms = min_sleep_ms.min(4);
+                                            if let Ok(mut s) = status.lock() {
+                                                // Bug C fix: record truthful format (Nv12 vs P010).
+                                                s.last_frame_format = Some(px_fmt);
+                                                s.hw_decode_verified = true;
+                                                s.hw_active_sources = p.hw_active_sources();
+                                                s.hw_failed_paths = p.hw_failed_paths_snapshot();
+                                                s.vram_used_bytes = p.vram_used_bytes();
+                                            }
+                                            continue;
                                         }
-                                        continue;
-                                    }
-                                    HwPollResult::Waiting => {
-                                        min_sleep_ms = min_sleep_ms.min(4);
-                                        continue;
-                                    }
-                                    HwPollResult::DeviceLost(err) => {
-                                        if let Ok(mut s) = status.lock() {
-                                            s.last_error = Some(err);
+                                        HwPollResult::Waiting => {
+                                            min_sleep_ms = min_sleep_ms.min(4);
+                                            continue;
+                                        }
+                                        HwPollResult::DeviceLost(err) => {
+                                            if let Ok(mut s) = status.lock() {
+                                                s.hw_active_sources = p.hw_active_sources();
+                                                s.hw_failed_paths = p.hw_failed_paths_snapshot();
+                                                s.last_error = Some(err);
+                                            }
+                                        }
+                                        HwPollResult::FallbackToFfmpeg => {
+                                            if let Ok(mut s) = status.lock() {
+                                                s.hw_active_sources = p.hw_active_sources();
+                                                s.hw_failed_paths = p.hw_failed_paths_snapshot();
+                                            }
                                         }
                                     }
-                                    HwPollResult::FallbackToFfmpeg => {}
                                 }
                             }
                         }
+                        let Some(frame_queue) = binding.frame_queue.as_ref() else {
+                            continue;
+                        };
                         let clk = layer_clocks.entry(binding.source_key.clone()).or_default();
                         let poll = poll_next_frame_paced(frame_queue, clk);
                         min_sleep_ms = min_sleep_ms.min(poll.wait_ms.clamp(1, 16));
@@ -3865,6 +4436,7 @@ mod win_impl {
                         let present_res = if use_multi_layer {
                             p.render_layers_and_present(
                                 blackout,
+                                flash_active,
                                 &layer_bindings,
                                 &visualizer_layers,
                                 &text_layers,
@@ -3875,6 +4447,7 @@ mod win_impl {
                         } else {
                             p.render_and_present(
                                 blackout,
+                                flash_active,
                                 params,
                                 &visualizer_layers,
                                 &text_layers,
@@ -3889,7 +4462,7 @@ mod win_impl {
                         match present_res {
                             Ok(()) => {
                                 dirty = false;
-                                recovery.record_recovered();
+                                recovery.record_healthy_frame();
                                 fps_window_presents = fps_window_presents.saturating_add(1);
                                 let win_elapsed = fps_window_start.elapsed().as_secs_f64();
                                 let updated_fps = if win_elapsed >= 0.5 {
@@ -3900,6 +4473,10 @@ mod win_impl {
                                 } else {
                                     None
                                 };
+                                p.sync_vram_accounting();
+                                let vram_used = p.vram_used_bytes();
+                                let hw_active = p.hw_active_sources();
+                                let hw_failed = p.hw_failed_paths_snapshot();
                                 if let Ok(mut s) = status.lock() {
                                     s.presented_frames = s.presented_frames.saturating_add(1);
                                     s.text_rasterizer_ready = txt_ready;
@@ -3908,6 +4485,9 @@ mod win_impl {
                                     s.spout_error = io_state.spout_error;
                                     s.ndi_active = io_state.ndi_active;
                                     s.ndi_error = io_state.ndi_error;
+                                    s.hw_active_sources = hw_active;
+                                    s.hw_failed_paths = hw_failed;
+                                    s.vram_used_bytes = vram_used;
                                     if let Some(fps) = updated_fps {
                                         s.presented_fps = fps;
                                     }
@@ -3916,17 +4496,22 @@ mod win_impl {
                             Err((device_lost, err)) => {
                                 if device_lost && recovery.record_device_lost() {
                                     let delay = Duration::from_millis(recovery.backoff_ms());
+                                    set_native_d3d11_active(false);
                                     if let Ok(mut s) = status.lock() {
                                         s.device_lost_recoveries =
                                             s.device_lost_recoveries.saturating_add(1);
                                         s.text_rasterizer_ready = false;
                                         s.spout_active = false;
                                         s.ndi_active = false;
+                                        s.hw_active_sources = 0;
+                                        s.hw_failed_paths.clear();
+                                        s.vram_used_bytes = 0;
                                         s.last_error = Some(format!(
                                             "{} (recreating device, attempt {})",
                                             err, recovery.attempts
                                         ));
                                     }
+                                    p.clear_layer_textures();
                                     #[cfg(feature = "d3d11va-mf")]
                                     p.record_hw_device_lost();
                                     p.release_external_io();
@@ -3939,7 +4524,13 @@ mod win_impl {
                                     let wake = Instant::now() + delay;
                                     while Instant::now() < wake {
                                         pump_window_messages();
-                                        if OUTPUT_CLOSE_REQUESTED.swap(false, Ordering::AcqRel) {
+                                        let close_during_backoff = window_state
+                                            .as_ref()
+                                            .map(|ws| {
+                                                ws.close_requested.swap(false, Ordering::AcqRel)
+                                            })
+                                            .unwrap_or(false);
+                                        if close_during_backoff {
                                             let notify = lifecycle.handle_user_close_request();
                                             Self::park_output_closed(
                                                 hwnd,
@@ -3963,8 +4554,10 @@ mod win_impl {
                                         }
                                         match rx.try_recv() {
                                             Ok(PresenterCommand::Shutdown) => {
-                                                OUTPUT_CLOSE_REQUESTED
-                                                    .store(false, Ordering::Release);
+                                                if let Some(ws) = window_state.as_ref() {
+                                                    ws.close_requested
+                                                        .store(false, Ordering::Release);
+                                                }
                                                 deferred_cmds.clear();
                                                 layer_bindings.clear();
                                                 visualizer_layers.clear();
@@ -3977,6 +4570,8 @@ mod win_impl {
                                                         }
                                                     }
                                                 }
+                                                window_state = None;
+                                                set_native_d3d11_active(false);
                                                 if let Ok(mut s) = status.lock() {
                                                     s.swapchain_active = false;
                                                     s.output_hwnd_active = false;
@@ -3986,10 +4581,15 @@ mod win_impl {
                                                 return;
                                             }
                                             Ok(PresenterCommand::CloseOutput) => {
-                                                OUTPUT_CLOSE_REQUESTED
-                                                    .store(false, Ordering::Release);
+                                                if let Some(ws) = window_state.as_ref() {
+                                                    ws.close_requested
+                                                        .store(false, Ordering::Release);
+                                                }
                                                 deferred_cmds.clear();
+                                                visualizer_layers.clear();
+                                                text_layers.clear();
                                                 layer_clocks.clear();
+                                                flash_active = false;
                                                 Self::park_output_closed(
                                                     hwnd,
                                                     &mut pipeline,
@@ -4006,10 +4606,7 @@ mod win_impl {
                                                 break;
                                             }
                                             Ok(other) => {
-                                                if deferred_cmds.len() >= 64 {
-                                                    deferred_cmds.pop_front();
-                                                }
-                                                deferred_cmds.push_back(other);
+                                                deferred_cmds.push(other);
                                             }
                                             Err(_) => {}
                                         }
@@ -4034,6 +4631,7 @@ mod win_impl {
                                                             .max(180);
                                                         match new_p.attach_hwnd(h, w, hh) {
                                                             Ok(()) => {
+                                                                set_native_d3d11_active(true);
                                                                 if let Ok(mut s) = status.lock() {
                                                                     s.device_created = true;
                                                                     s.swapchain_active = true;
@@ -4054,6 +4652,8 @@ mod win_impl {
                                                                         new_p.text_rasterizer_ready();
                                                                     s.text_error =
                                                                         new_p.text_error();
+                                                                    s.vram_used_bytes =
+                                                                        new_p.vram_used_bytes();
                                                                     s.last_error = None;
                                                                 }
                                                                 unsafe {
@@ -4085,6 +4685,7 @@ mod win_impl {
                                         }
                                         if !recovered {
                                             dirty = false;
+                                            set_native_d3d11_active(false);
                                             if let Ok(mut s) = status.lock() {
                                                 s.device_created = false;
                                                 s.swapchain_active = false;
@@ -4100,6 +4701,7 @@ mod win_impl {
                                     }
                                 } else {
                                     dirty = false;
+                                    set_native_d3d11_active(false);
                                     if device_lost {
                                         p.clear_layer_textures();
                                         p.release_external_io();
@@ -4145,9 +4747,15 @@ mod win_impl {
         }
 
         pub fn send(&self, cmd: PresenterCommand) -> Result<(), String> {
-            self.tx
-                .try_send(cmd)
-                .map_err(|_| "D3D11 presenter command channel full or closed".to_string())
+            let critical = is_critical_presenter_command(&cmd);
+            match self.tx.try_send(cmd) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(cmd)) if critical => self
+                    .tx
+                    .send(cmd)
+                    .map_err(|_| "D3D11 presenter command channel closed".to_string()),
+                Err(_) => Err("D3D11 presenter command channel full or closed".to_string()),
+            }
         }
 
         pub fn status(&self) -> NativeRendererStatus {
@@ -4525,5 +5133,41 @@ mod tests {
         let parsed: NativeVisualizerLayerState =
             serde_json::from_str(&json).expect("deserialize visualizer layer");
         assert_eq!(parsed, sample);
+    }
+
+    #[test]
+    fn coalescing_command_queue_preserves_critical_commands_and_deduplicates_updates() {
+        let mut q = CoalescingCommandQueue::new(8);
+        q.push(PresenterCommand::SetBlackout(true));
+        for i in 0..20 {
+            q.push(PresenterCommand::SetTargetClock {
+                position_ms: i * 16,
+                playing: true,
+                speed: 1.0,
+            });
+            q.push(PresenterCommand::SetVisualizerLayers(Vec::new()));
+        }
+        q.push(PresenterCommand::SetFlash(true));
+        // Only 1 SetTargetClock + 1 SetVisualizerLayers should survive alongside both critical commands.
+        assert_eq!(q.len(), 4);
+        assert!(matches!(q.pop_front(), Some(PresenterCommand::SetBlackout(true))));
+        assert!(matches!(q.pop_front(), Some(PresenterCommand::SetTargetClock { position_ms: 304, .. })));
+        assert!(matches!(q.pop_front(), Some(PresenterCommand::SetVisualizerLayers(_))));
+        assert!(matches!(q.pop_front(), Some(PresenterCommand::SetFlash(true))));
+        assert!(q.is_empty());
+
+        assert!(YUV420P_EFFECTS_PS_HLSL.contains("cbuffer ColorMatrix : register(b1)"));
+        assert_eq!(
+            hw_format_to_pixel_format(
+                crate::native_engine::d3d11va_decoder::D3d11vaSurfaceFormat::P010
+            ),
+            PixelFormat::P010
+        );
+        assert_eq!(
+            hw_format_to_pixel_format(
+                crate::native_engine::d3d11va_decoder::D3d11vaSurfaceFormat::Nv12
+            ),
+            PixelFormat::Nv12
+        );
     }
 }

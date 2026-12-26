@@ -398,6 +398,16 @@ export async function nativeRendererSetBlackout(enabled: boolean): Promise<void>
   }
 }
 
+export async function nativeRendererSetFlash(enabled: boolean): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals) return;
+  try {
+    await internals.invoke('native_renderer_set_flash', { enabled });
+  } catch {
+    // non-fatal sync error
+  }
+}
+
 export async function nativeRendererSetFit(cover: boolean): Promise<void> {
   const internals = getTauriInternals();
   if (!internals) return;
@@ -609,6 +619,8 @@ export interface NativeMultiLayerState {
   rgb_split?: number;
   invert?: boolean;
   mirror_x?: boolean;
+  position_ms?: number;
+  speed?: number;
 }
 
 export interface NativeMultiLayerSnapshot {
@@ -918,19 +930,21 @@ export async function nativeLoadPreferences(): Promise<OutputSettings | null> {
 export const PERMISSION_REQUEST_EVENT = 'vjexa-permission-request';
 
 export type MediaPermissionPolicy = 'ask' | 'allow' | 'deny';
-export type NativePermissionKind = 'camera' | 'microphone';
+export type NativePermissionKind = 'camera' | 'microphone' | 'midi';
 
 export interface NativePermissionRequest {
   id: number;
-  kind: 'camera' | 'mic';
+  kind: 'camera' | 'mic' | 'midi';
 }
 
-export function toNativePermissionKind(kind: 'camera' | 'mic'): NativePermissionKind {
-  return kind === 'mic' ? 'microphone' : 'camera';
+export function toNativePermissionKind(kind: 'camera' | 'mic' | 'midi'): NativePermissionKind {
+  if (kind === 'mic') return 'microphone';
+  if (kind === 'midi') return 'midi';
+  return 'camera';
 }
 
 export async function nativeSetMediaPermissionPolicy(
-  kind: 'camera' | 'mic',
+  kind: 'camera' | 'mic' | 'midi',
   policy: MediaPermissionPolicy
 ): Promise<void> {
   const internals = getTauriInternals();
@@ -965,14 +979,15 @@ export async function nativeResolveMediaPermissionRequest(
 
 /**
  * Deterministic ordering helper ensuring Rust WebView2 policy is updated and
- * any deferred PermissionRequested event is resolved BEFORE getUserMedia fires.
+ * any deferred PermissionRequested event is resolved BEFORE getUserMedia or
+ * requestMIDIAccess fires.
  */
 export async function executePermissionDecisionFlow(input: {
-  kind: 'camera' | 'mic';
+  kind: 'camera' | 'mic' | 'midi';
   allow: boolean;
   remember: boolean;
   nativeRequestId?: number;
-  setPolicy: (kind: 'camera' | 'mic', policy: MediaPermissionPolicy) => Promise<void>;
+  setPolicy: (kind: 'camera' | 'mic' | 'midi', policy: MediaPermissionPolicy) => Promise<void>;
   resolveNativeRequest: (requestId: number, allow: boolean, remember: boolean) => Promise<void>;
   onProceed: (allowed: boolean) => void;
 }): Promise<void> {
@@ -1003,6 +1018,8 @@ export function subscribeMediaPermissionRequests(
       if (typeof id !== 'number' || !Number.isFinite(id)) return;
       if (rawKind === 'camera' || rawKind === 'mic' || rawKind === 'microphone') {
         handler({ id, kind: rawKind === 'microphone' ? 'mic' : rawKind });
+      } else if (rawKind === 'midi' || rawKind === 'midi_sysex' || rawKind === 'midi-sysex') {
+        handler({ id, kind: 'midi' });
       }
     })
     .then((fn) => {

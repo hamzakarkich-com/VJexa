@@ -150,6 +150,60 @@ impl GpuTexturePool {
         before.saturating_sub(self.slots.len())
     }
 
+    pub fn set_max_vram_bytes(&mut self, max_vram_bytes: usize) {
+        self.max_vram_bytes = max_vram_bytes.max(16 * 1024 * 1024);
+    }
+
+    pub fn max_vram_bytes(&self) -> usize {
+        self.max_vram_bytes
+    }
+
+    /// Estimates tight GPU allocation bytes for a texture surface.
+    pub fn estimate_pixel_bytes(width: u32, height: u32, format: PixelFormat) -> usize {
+        format.expected_byte_len(width, height).unwrap_or(0)
+    }
+
+    /// Tracks an arbitrary GPU texture or render target allocation without rejecting
+    /// live frames (returns `true` if total VRAM now exceeds `max_vram_bytes`).
+    pub fn set_external_bytes(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        byte_size: usize,
+    ) -> bool {
+        let prev = self.slots.get(key).map(|s| s.byte_size).unwrap_or(0);
+        self.total_bytes = self.total_bytes.saturating_sub(prev).saturating_add(byte_size);
+        let reuse_count = self
+            .slots
+            .get(key)
+            .map(|s| s.reuse_count.saturating_add(1))
+            .unwrap_or(0);
+        self.slots.insert(
+            key.to_string(),
+            TextureSlot {
+                layer_id: key.to_string(),
+                width,
+                height,
+                format,
+                byte_size,
+                reuse_count,
+            },
+        );
+        self.total_bytes > self.max_vram_bytes
+    }
+
+    /// Removes a tracked slot and subtracts its bytes from `total_bytes`.
+    pub fn remove_slot(&mut self, key: &str) -> bool {
+        if let Some(removed) = self.slots.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn clear(&mut self) {
         self.slots.clear();
         self.total_bytes = 0;

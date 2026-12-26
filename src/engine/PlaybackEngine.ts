@@ -237,6 +237,11 @@ export class PlaybackEngine {
     return null;
   }
 
+  /** Returns the current normalized audio pulse [0..1] used by Preview scale/brightness bounce. */
+  public getAudioPulse(): number {
+    return this.audioPulse;
+  }
+
   public hasActiveMotion(): boolean {
     if (this.blackout) return false;
     if (this.flashActive || this.audioPulse > 0.01) return true;
@@ -699,7 +704,14 @@ export class PlaybackEngine {
     } else {
       this.externalVisualizerFrames.set(layerId, frame);
     }
-    if ((frame || hadFrame) && this.hasActiveAudioModLayer()) {
+    const hasEnabledAudioLayer = this.layers.some(
+      (l) =>
+        l.id === layerId &&
+        l.enabled &&
+        l.mediaType === 'audio' &&
+        l.visualizerConfig?.source !== 'mic'
+    );
+    if ((frame || hadFrame) && (this.hasActiveAudioModLayer() || hasEnabledAudioLayer)) {
       this.listeners.forEach((fn) => fn());
       if (frame) {
         this.throttledVisualizerSync();

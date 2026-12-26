@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type MouseEvent } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -34,13 +34,14 @@ const REPO_URL = 'https://github.com/hamzakarkich/VJexa';
 const ISSUES_URL = 'https://github.com/hamzakarkich/VJexa/issues';
 const MS_STORE_URL = 'https://apps.microsoft.com/detail/9NS7X97V882P';
 const MS_STORE_ID = '9NS7X97V882P';
-const PRIVACY_URL = '/privacy.html';
+const PRIVACY_URL = '/privacy';
 const LLMS_URL = '/llms.txt';
 const AUTHOR_URL = 'https://hamzakarkich.com';
 const KOFI_URL = 'https://ko-fi.com/hamzakarkich';
 
 interface LandingPageProps {
   onLaunchStudio: () => void;
+  onOpenPrivacy?: () => void;
 }
 
 interface ProductScreenshot {
@@ -213,9 +214,28 @@ function ResilientImage({
   );
 }
 
-export function LandingPage({ onLaunchStudio }: LandingPageProps) {
+export function LandingPage({ onLaunchStudio, onOpenPrivacy }: LandingPageProps) {
   const [displayVersion, setDisplayVersion] = useState(APP_DISPLAY_VERSION);
   const [activeShotIndex, setActiveShotIndex] = useState<number | null>(null);
+
+  const handlePrivacyClick = useCallback(
+    (event: MouseEvent<HTMLAnchorElement>) => {
+      if (
+        !onOpenPrivacy ||
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      event.preventDefault();
+      onOpenPrivacy();
+    },
+    [onOpenPrivacy]
+  );
 
   useEffect(() => {
     if (APP_BUILD_NUMBER) return;
@@ -361,6 +381,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <span aria-hidden="true">·</span>
                 <a
                   href={PRIVACY_URL}
+                  onClick={handlePrivacyClick}
                   className="transition-colors hover:text-vj-text"
                 >
                   Privacy Policy
@@ -636,6 +657,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     accounts, ads, or personal telemetry — see our{' '}
                     <a
                       href={PRIVACY_URL}
+                      onClick={handlePrivacyClick}
                       className="text-vj-primary-text underline decoration-vj-primary-border underline-offset-2 hover:text-vj-text"
                     >
                       Privacy Policy
@@ -983,7 +1005,11 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
             <a href="#faq" className="transition-colors hover:text-vj-text">
               FAQ
             </a>
-            <a href={PRIVACY_URL} className="transition-colors hover:text-vj-primary-text">
+            <a
+              href={PRIVACY_URL}
+              onClick={handlePrivacyClick}
+              className="transition-colors hover:text-vj-primary-text"
+            >
               Privacy Policy
             </a>
             <a href={LLMS_URL} className="transition-colors hover:text-vj-primary-text">

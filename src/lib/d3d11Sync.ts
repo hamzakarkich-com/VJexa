@@ -1,4 +1,4 @@
-import type { BlendMode, LayerState, VisualizerSyncFrame } from '../types';
+import type { BlendMode, LayerState, TransitionType, VisualizerSyncFrame } from '../types';
 import {
   computeAudioModulatedParams,
   hasActiveAudioMod,
@@ -384,16 +384,76 @@ export function shouldSendVisualizerSync(
 }
 
 /**
+ * Maps raw layer `fadeFactor` through the active `transitionType`, matching
+ * `PlaybackEngine` (`dip-to-black` dips to 0 below 0.5 then ramps 0→1).
+ */
+export function computeEffectiveFade(
+  rawFade: number,
+  transitionType?: TransitionType
+): number {
+  const clamped = Number.isFinite(rawFade) ? Math.max(0, Math.min(1, rawFade)) : 0;
+  if (transitionType === 'dip-to-black') {
+    return clamped < 0.5 ? 0 : (clamped - 0.5) * 2;
+  }
+  return clamped;
+}
+
+/**
+ * Resolves the effective blend mode for a layer during transitions, matching
+ * `PlaybackEngine` (`additive` forces `'add'` while `rawFade < 0.999`).
+ */
+export function computeEffectiveBlendMode(
+  blendMode: BlendMode,
+  rawFade: number,
+  transitionType?: TransitionType
+): BlendMode {
+  const clamped = Number.isFinite(rawFade) ? Math.max(0, Math.min(1, rawFade)) : 1;
+  if (transitionType === 'additive' && clamped < 0.999) {
+    return 'add';
+  }
+  return blendMode;
+}
+
+/**
+ * Applies `PlaybackEngine` / `webglCompositor` `audioPulse` bounce:
+ * scale × `(1 + pulse * 0.045)` and brightness `+ pulse * 0.35` when `pulse > 0.01`.
+ */
+export function applyAudioPulseToEffects(
+  scaleX: number,
+  scaleY: number,
+  brightness01: number,
+  audioPulse?: number
+): { scaleX: number; scaleY: number; brightness01: number } {
+  const p = typeof audioPulse === 'number' && Number.isFinite(audioPulse)
+    ? Math.max(0, Math.min(1, audioPulse))
+    : 0;
+  if (p <= 0.01) {
+    return { scaleX, scaleY, brightness01 };
+  }
+  const scaleMul = 1 + p * 0.045;
+  return {
+    scaleX: scaleX * scaleMul,
+    scaleY: scaleY * scaleMul,
+    brightness01: Math.max(0, brightness01 + p * 0.35),
+  };
+}
+
+/**
  * Builds compact `snake_case` visualizer layer payloads matching Rust
  * `NativeVisualizerLayerState` for direct D3D11 instanced rendering.
  * Returns an empty array when blackout is active or no visible audio layers exist.
  */
 export function buildNativeVisualizerPayloads(
   layers: ReadonlyArray<
-    Pick<LayerState, 'id' | 'mediaType' | 'enabled' | 'zIndex' | 'opacity' | 'fadeFactor' | 'blendMode' | 'visualizerConfig'>
+    Pick<LayerState, 'id' | 'mediaType' | 'enabled' | 'zIndex' | 'opacity' | 'fadeFactor' | 'blendMode' | 'visualizerConfig' | 'audioMod'>
   >,
   frames: Record<string, VisualizerSyncFrame> | undefined,
-  opts: { blackout: boolean; masterOpacity: number }
+  opts: {
+    blackout: boolean;
+    masterOpacity: number;
+    audioFrame?: AudioModSignalFrame | null;
+    transitionType?: TransitionType;
+  }
 ): NativeVisualizerLayerPayload[] {
   if (opts.blackout) return [];
   const masterOp = Number.isFinite(opts.masterOpacity)
@@ -406,7 +466,24 @@ export function buildNativeVisualizerPayloads(
     if (!layer.enabled || layer.mediaType !== 'audio') continue;
     const rawOp = Number.isFinite(layer.opacity) ? Math.max(0, Math.min(100, layer.opacity)) / 100 : 0;
     const rawFade = Number.isFinite(layer.fadeFactor) ? Math.max(0, Math.min(1, layer.fadeFactor)) : 0;
-    const effOpacity = Math.max(0, Math.min(1, rawOp * masterOp * rawFade));
+    const effFade = computeEffectiveFade(rawFade, opts.transitionType);
+    const baseOpacity = Math.max(0, Math.min(1, rawOp * masterOp * effFade));
+    if (baseOpacity <= 0.001) continue;
+    const modFrame = opts.audioFrame ?? null;
+    const effOpacity =
+      modFrame && hasActiveAudioMod(layer.audioMod)
+        ? Math.max(
+            0,
+            Math.min(
+              1,
+              computeAudioModulatedParams(
+                { opacity: baseOpacity * 100, scaleX: 1, scaleY: 1, rotationDeg: 0, hueShiftDeg: 0, rgbSplit: 0 },
+                layer.audioMod,
+                modFrame
+              ).opacity / 100
+            )
+          )
+        : baseOpacity;
     if (effOpacity <= 0.001) continue;
 
     const cfg = normalizeVisualizerConfig(layer.visualizerConfig);
@@ -417,7 +494,7 @@ export function buildNativeVisualizerPayloads(
       layer_id: layer.id,
       z_index: layer.zIndex,
       opacity: effOpacity,
-      blend_mode: layer.blendMode,
+      blend_mode: computeEffectiveBlendMode(layer.blendMode, rawFade, opts.transitionType),
       config: {
         mode: cfg.mode,
         primary_color: cfg.primaryColor,
@@ -482,9 +559,11 @@ export function shouldUseNativeMultiLayer(
  * to match Canvas2D and WebGL visually.
  */
 export function buildD3d11EffectsPayload(
-  layer: Pick<LayerState, 'effects' | 'blendMode' | 'audioMod'> | null | undefined,
+  layer: Pick<LayerState, 'effects' | 'blendMode' | 'audioMod' | 'fadeFactor'> | null | undefined,
   effOpacity: number,
-  audioFrame?: AudioModSignalFrame | null
+  audioFrame?: AudioModSignalFrame | null,
+  audioPulse?: number,
+  transitionType?: TransitionType
 ): D3d11EffectsPayload {
   const fx = normalizeLayerEffects(layer?.effects);
   const safeOp = Number.isFinite(effOpacity) ? Math.max(0, Math.min(1, effOpacity)) : 0;
@@ -504,27 +583,32 @@ export function buildD3d11EffectsPayload(
         )
       : null;
   const finalOpacity = modulated ? Math.max(0, Math.min(1, modulated.opacity / 100)) : safeOp;
-  const finalScaleX = modulated ? modulated.scaleX : (fx.scaleX ?? 1);
-  const finalScaleY = modulated ? modulated.scaleY : (fx.scaleY ?? 1);
+  const pulsed = applyAudioPulseToEffects(
+    modulated ? modulated.scaleX : (fx.scaleX ?? 1),
+    modulated ? modulated.scaleY : (fx.scaleY ?? 1),
+    fx.brightness / 100,
+    audioPulse
+  );
   const finalRotationDeg = modulated ? modulated.rotationDeg : (fx.rotationDeg ?? 0);
   const finalHueShiftDeg = modulated ? modulated.hueShiftDeg : (fx.hueShiftDeg ?? 0);
   const finalRgbSplit = modulated ? modulated.rgbSplit : (fx.rgbSplit ?? 0);
   const totalHueDeg = Math.max(-360, Math.min(360, fx.hue + finalHueShiftDeg));
+  const rawFade = typeof layer?.fadeFactor === 'number' ? layer.fadeFactor : 1;
   return {
     opacity: finalOpacity,
-    brightness: fx.brightness / 100,
+    brightness: pulsed.brightness01,
     contrast: fx.contrast / 100,
     saturation: fx.saturation / 100,
     invert: fx.invert,
     mirrorX: fx.mirror,
-    blendMode: layer?.blendMode ?? 'normal',
+    blendMode: computeEffectiveBlendMode(layer?.blendMode ?? 'normal', rawFade, transitionType),
     hueShiftRad: (totalHueDeg * Math.PI) / 180,
     vignette: Math.max(0, Math.min(1, (fx.vignette ?? 0) / 100)),
     rgbSplit: Math.max(0, Math.min(1, finalRgbSplit / 100)) * 0.05,
     offsetX: ((fx.offsetX ?? 0) / 100) * 2,
     offsetY: -((fx.offsetY ?? 0) / 100) * 2,
-    scaleX: finalScaleX,
-    scaleY: finalScaleY,
+    scaleX: pulsed.scaleX,
+    scaleY: pulsed.scaleY,
     rotationRad: -(finalRotationDeg * Math.PI) / 180,
   };
 }
@@ -534,7 +618,9 @@ export function buildD3d11EffectsPayload(
  */
 export function buildNativeMultiLayerState(
   layer: LayerState,
-  audioFrame?: AudioModSignalFrame | null
+  audioFrame?: AudioModSignalFrame | null,
+  audioPulse?: number,
+  transitionType?: TransitionType
 ): NativeMultiLayerState {
   const fx = normalizeLayerEffects(layer.effects);
   const modulated =
@@ -553,12 +639,21 @@ export function buildNativeMultiLayerState(
         )
       : null;
   const finalOpacity = modulated ? modulated.opacity : layer.opacity;
-  const finalScaleX = modulated ? modulated.scaleX : (fx.scaleX ?? 1);
-  const finalScaleY = modulated ? modulated.scaleY : (fx.scaleY ?? 1);
+  const pulsed = applyAudioPulseToEffects(
+    modulated ? modulated.scaleX : (fx.scaleX ?? 1),
+    modulated ? modulated.scaleY : (fx.scaleY ?? 1),
+    fx.brightness / 100,
+    audioPulse
+  );
   const finalRotationDeg = modulated ? modulated.rotationDeg : (fx.rotationDeg ?? 0);
   const finalHueShiftDeg = modulated ? modulated.hueShiftDeg : (fx.hueShiftDeg ?? 0);
   const finalRgbSplit = modulated ? modulated.rgbSplit : (fx.rgbSplit ?? 0);
   const totalHueDeg = Math.max(-360, Math.min(360, fx.hue + finalHueShiftDeg));
+  const effFade = computeEffectiveFade(layer.fadeFactor, transitionType);
+  const effBlendMode = computeEffectiveBlendMode(layer.blendMode, layer.fadeFactor, transitionType);
+  const rawSpeed = layer.speed ?? 1;
+  const safeSpeed = Number.isFinite(rawSpeed) ? Math.max(0.25, Math.min(4, rawSpeed)) : 1;
+  const safePosMs = Number.isFinite(layer.positionMs) ? Math.max(0, Math.round(layer.positionMs)) : 0;
   return {
     id: layer.id,
     name: layer.name,
@@ -568,17 +663,17 @@ export function buildNativeMultiLayerState(
     enabled: layer.enabled,
     playing: layer.playing,
     opacity: finalOpacity,
-    fade_factor: layer.fadeFactor,
-    blend_mode: layer.blendMode,
+    fade_factor: effFade,
+    blend_mode: effBlendMode,
     volume: layer.volume,
     mute: layer.mute,
     loop_enabled: layer.loop,
     offset_x: fx.offsetX ?? 0,
     offset_y: fx.offsetY ?? 0,
-    scale_x: finalScaleX,
-    scale_y: finalScaleY,
+    scale_x: pulsed.scaleX,
+    scale_y: pulsed.scaleY,
     rotation_deg: finalRotationDeg,
-    brightness: fx.brightness,
+    brightness: pulsed.brightness01 * 100,
     contrast: fx.contrast,
     saturation: fx.saturation,
     hue_shift_deg: totalHueDeg,
@@ -586,6 +681,8 @@ export function buildNativeMultiLayerState(
     rgb_split: finalRgbSplit,
     invert: fx.invert,
     mirror_x: fx.mirror,
+    position_ms: safePosMs,
+    speed: safeSpeed,
   };
 }
 
@@ -644,7 +741,12 @@ export function hasVisibleTextLayer(
  */
 export function buildNativeTextPayloads(
   layers: ReadonlyArray<LayerState>,
-  master: { blackout: boolean; masterOpacity: number }
+  master: {
+    blackout: boolean;
+    masterOpacity: number;
+    audioFrame?: AudioModSignalFrame | null;
+    transitionType?: TransitionType;
+  }
 ): NativeTextOverlayLayerPayload[] {
   if (master.blackout) return [];
   const masterOp = Number.isFinite(master.masterOpacity)
@@ -658,8 +760,25 @@ export function buildNativeTextPayloads(
     const cfg = normalizeTextConfig(layer.textConfig);
     if (!cfg.text.trim()) continue;
     const layerOp = Number.isFinite(layer.opacity) ? Math.max(0, Math.min(1, layer.opacity / 100)) : 0;
-    const fadeOp = Number.isFinite(layer.fadeFactor) ? Math.max(0, Math.min(1, layer.fadeFactor)) : 0;
-    const opacity = layerOp * fadeOp * masterOp;
+    const rawFade = Number.isFinite(layer.fadeFactor) ? Math.max(0, Math.min(1, layer.fadeFactor)) : 0;
+    const fadeOp = computeEffectiveFade(rawFade, master.transitionType);
+    const baseOpacity = layerOp * fadeOp * masterOp;
+    if (baseOpacity <= 0.001) continue;
+    const modFrame = master.audioFrame ?? null;
+    const opacity =
+      modFrame && hasActiveAudioMod(layer.audioMod)
+        ? Math.max(
+            0,
+            Math.min(
+              1,
+              computeAudioModulatedParams(
+                { opacity: baseOpacity * 100, scaleX: 1, scaleY: 1, rotationDeg: 0, hueShiftDeg: 0, rgbSplit: 0 },
+                layer.audioMod,
+                modFrame
+              ).opacity / 100
+            )
+          )
+        : baseOpacity;
     if (opacity <= 0.001) continue;
 
     const colorRgba = parseCssHexToRgba01(cfg.color, [1, 1, 1, 1]);
@@ -677,7 +796,7 @@ export function buildNativeTextPayloads(
     out.push({
       layerId: layer.id,
       zIndex: layer.zIndex,
-      blendMode: layer.blendMode,
+      blendMode: computeEffectiveBlendMode(layer.blendMode, rawFade, master.transitionType),
       spec: {
         layerId: layer.id,
         text: cfg.text,

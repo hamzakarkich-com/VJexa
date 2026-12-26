@@ -9,6 +9,7 @@ export type PermissionChoice = 'ask' | 'allow' | 'deny';
 export interface MediaPermissions {
   mic: PermissionChoice;
   camera: PermissionChoice;
+  midi: PermissionChoice;
 }
 
 export interface VisualizerConfig {

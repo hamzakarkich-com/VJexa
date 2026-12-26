@@ -12,6 +12,8 @@ use std::time::Duration;
 pub enum PixelFormat {
     /// Hardware-friendly 4:2:0 semi-planar format (D3D11VA native output).
     Nv12,
+    /// Hardware-friendly 10-bit 4:2:0 semi-planar format (D3D11VA P010 native output).
+    P010,
     /// Planar 4:2:0 software decoder output.
     Yuv420p,
     /// Packed 32-bit BGRA (DXGI_FORMAT_B8G8R8A8_UNORM).
@@ -34,6 +36,11 @@ impl PixelFormat {
                 // 12 bits per pixel (Y plane + half-res UV planes), rounded up.
                 let pixels = (width as u64).checked_mul(height as u64)?;
                 pixels.checked_mul(3)?.checked_add(1)? / 2
+            }
+            Self::P010 => {
+                // 24 bits per pixel (16-bit Y + half-res 16-bit UV).
+                let pixels = (width as u64).checked_mul(height as u64)?;
+                pixels.checked_mul(3)?
             }
             Self::Bgra8 | Self::Rgba8 => {
                 let pixels = (width as u64).checked_mul(height as u64)?;
@@ -999,6 +1006,7 @@ mod tests {
     #[test]
     fn pixel_format_byte_sizes_are_exact() {
         assert_eq!(PixelFormat::Nv12.expected_byte_len(1920, 1080), Some(3_110_400));
+        assert_eq!(PixelFormat::P010.expected_byte_len(1920, 1080), Some(6_220_800));
         assert_eq!(PixelFormat::Yuv420p.expected_byte_len(1280, 720), Some(1_382_400));
         assert_eq!(PixelFormat::Bgra8.expected_byte_len(1920, 1080), Some(8_294_400));
         assert_eq!(PixelFormat::Rgba8.expected_byte_len(640, 360), Some(921_600));

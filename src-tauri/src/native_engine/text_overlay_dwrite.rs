@@ -497,6 +497,55 @@ pub fn resolve_text_anchor_y(position: &str, height: f32, offset_y_pct: f32) -> 
     (base + (safe_off / 100.0) * height).clamp(0.0, height)
 }
 
+/// Computes the tight-fit text card rectangle `(box_x, box_y, box_w, box_h, radius)`
+/// matching `drawTextOverlay` (`src/lib/media.ts`) metrics 1:1.
+pub fn compute_text_box_rect(
+    viewport_w: f32,
+    viewport_h: f32,
+    font_px: f32,
+    measured_text_w: f32,
+    measured_text_h: f32,
+    align: &str,
+    position: &str,
+    offset_x_pct: f32,
+    offset_y_pct: f32,
+) -> (f32, f32, f32, f32, f32) {
+    let w = viewport_w.max(1.0);
+    let h = viewport_h.max(1.0);
+    let safe_font = if font_px.is_finite() { font_px.max(12.0) } else { 48.0 };
+    let pad_x = (safe_font * 0.55).round();
+    let pad_y = (safe_font * 0.30).round();
+    let margin_x = (w * 0.06).round();
+    let margin_y = (h * 0.08).round();
+
+    let safe_mw = if measured_text_w.is_finite() { measured_text_w.max(0.0) } else { 0.0 };
+    let safe_mh = if measured_text_h.is_finite() { measured_text_h.max(safe_font * 1.24) } else { safe_font * 1.24 };
+    let box_w = (safe_mw + pad_x * 2.0).min((w - margin_x).max(pad_x * 2.0));
+    let box_h = (safe_mh + pad_y * 2.0).min(h);
+
+    let offset_x = resolve_text_offset_x(w, offset_x_pct);
+    let safe_off_y = if offset_y_pct.is_finite() {
+        (offset_y_pct.clamp(-100.0, 100.0) / 100.0) * h
+    } else {
+        0.0
+    };
+
+    let box_x = match align.trim().to_ascii_lowercase().as_str() {
+        "left" => margin_x,
+        "right" => w - margin_x - box_w,
+        _ => (w - box_w) * 0.5,
+    } + offset_x;
+
+    let anchor_y = match position {
+        "top" => margin_y + box_h * 0.5,
+        "center" => h * 0.5,
+        _ => h - margin_y - box_h * 0.5,
+    } + safe_off_y;
+    let box_y = (anchor_y - box_h * 0.5).clamp(0.0, (h - box_h).max(0.0));
+    let radius = (safe_font * 0.16).round().max(4.0);
+    (box_x, box_y, box_w, box_h, radius)
+}
+
 /// Cross-platform validation checking whether a text spec is well-formed for rasterization.
 pub fn is_text_spec_rasterizable(spec: &NativeTextOverlaySpec) -> bool {
     if spec.text.trim().is_empty() {
@@ -532,7 +581,7 @@ pub mod dwrite_win {
         D2D1CreateFactory, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
         D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
         D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1_RENDER_TARGET_USAGE_NONE,
+        D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     };
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Device, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
@@ -543,7 +592,8 @@ pub mod dwrite_win {
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
         DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP,
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+        DWRITE_WORD_WRAPPING_WRAP,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::IDXGISurface;
@@ -671,11 +721,33 @@ pub mod dwrite_win {
                 let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             }
 
-            let box_w = w * 0.92;
-            let box_h = h * 0.4;
+            let margin_x = (w * 0.06).round();
+            let pad_x = (font_px * 0.55).round();
+            let pad_y = (font_px * 0.30).round();
+            let max_text_w = (w - margin_x - pad_x * 2.0).max(10.0);
+            let max_text_h = (h - pad_y * 2.0).max(font_px);
             let wide: Vec<u16> = spec.text.encode_utf16().collect();
-            let layout = unsafe { self.dwrite_factory.CreateTextLayout(&wide, &fmt, box_w, box_h) }
-                .map_err(|e| format!("CreateTextLayout failed: {}", e))?;
+            let measure_layout =
+                unsafe { self.dwrite_factory.CreateTextLayout(&wide, &fmt, max_text_w, max_text_h) }
+                    .map_err(|e| format!("CreateTextLayout failed: {}", e))?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            let _ = unsafe { measure_layout.GetMetrics(&mut metrics) };
+            let (origin_x, origin_y, box_w, box_h, radius) = compute_text_box_rect(
+                w,
+                h,
+                font_px,
+                metrics.widthIncludingTrailingWhitespace.max(metrics.width),
+                metrics.height,
+                &spec.align,
+                &spec.position,
+                spec.offset_x,
+                spec.offset_y,
+            );
+            let inner_w = (box_w - pad_x * 2.0).max(10.0);
+            let inner_h = (box_h - pad_y * 2.0).max(font_px);
+            let layout =
+                unsafe { self.dwrite_factory.CreateTextLayout(&wide, &fmt, inner_w, inner_h) }
+                    .map_err(|e| format!("CreateTextLayout failed: {}", e))?;
 
             let opacity = if spec.opacity.is_finite() {
                 spec.opacity.clamp(0.0, 1.0)
@@ -707,11 +779,6 @@ pub mod dwrite_win {
                 None
             };
 
-            let anchor_y = resolve_text_anchor_y(&spec.position, h, spec.offset_y);
-            let offset_x = resolve_text_offset_x(w, spec.offset_x);
-            let origin_x = w * 0.04 + offset_x;
-            let origin_y = (anchor_y - box_h * 0.5).clamp(0.0, (h - box_h).max(0.0));
-
             unsafe {
                 rt.BeginDraw();
                 rt.Clear(Some(&D2D1_COLOR_F {
@@ -721,20 +788,24 @@ pub mod dwrite_win {
                     a: 0.0,
                 }));
                 if let Some(bg_b) = bg_brush.as_ref() {
-                    rt.FillRectangle(
-                        &D2D_RECT_F {
-                            left: origin_x,
-                            top: origin_y,
-                            right: origin_x + box_w,
-                            bottom: origin_y + box_h,
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: origin_x,
+                                top: origin_y,
+                                right: origin_x + box_w,
+                                bottom: origin_y + box_h,
+                            },
+                            radiusX: radius,
+                            radiusY: radius,
                         },
                         bg_b,
                     );
                 }
                 rt.DrawTextLayout(
                     D2D_POINT_2F {
-                        x: origin_x,
-                        y: origin_y,
+                        x: origin_x + pad_x,
+                        y: origin_y + pad_y,
                     },
                     &layout,
                     &fg_brush,
@@ -1053,5 +1124,26 @@ mod tests {
             text_spec_cache_key(&a, 1920, 1080),
             text_spec_cache_key(&b, 1920, 1080)
         );
+    }
+
+    #[test]
+    fn compute_text_box_rect_matches_preview_card_metrics() {
+        let (x, y, bw, bh, r) = compute_text_box_rect(
+            1920.0, 1080.0, 50.0, 300.0, 62.0, "center", "bottom", 0.0, 0.0,
+        );
+        // pad_x = round(50 * 0.55) = 28, pad_y = round(50 * 0.30) = 15, margin_y = round(1080 * 0.08) = 86
+        assert!((bw - 356.0).abs() < 1e-3);
+        assert!((bh - 92.0).abs() < 1e-3);
+        assert!((x - (1920.0 - 356.0) * 0.5).abs() < 1e-3);
+        assert!((y - (1080.0 - 86.0 - 92.0)).abs() < 1e-3);
+        assert!((r - 8.0).abs() < 1e-3);
+
+        // Left-top with offsets anchors at margin_x (115) and margin_y (86) plus offsets.
+        let (lx, ly, lbw, _, _) = compute_text_box_rect(
+            1920.0, 1080.0, 50.0, 200.0, 62.0, "left", "top", 10.0, 5.0,
+        );
+        assert!((lx - (115.0 + 192.0)).abs() < 1e-3);
+        assert!((ly - (86.0 + 54.0)).abs() < 1e-3);
+        assert!((lbw - 256.0).abs() < 1e-3);
     }
 }

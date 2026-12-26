@@ -115,6 +115,10 @@ pub struct ProbedVideoStream {
     pub height: u32,
     pub fps: f64,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub color_space: Option<String>,
+    #[serde(default)]
+    pub color_range: Option<String>,
 }
 
 /// Thread-safe snapshot of a decoder worker's current state and metrics.
@@ -328,12 +332,27 @@ pub fn parse_ffprobe_video_json(raw_json: &str) -> Result<ProbedVideoStream, Dec
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0);
 
+    let color_space = stream
+        .get("color_space")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+        .map(str::to_ascii_lowercase);
+    let color_range = stream
+        .get("color_range")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+        .map(str::to_ascii_lowercase);
+
     Ok(ProbedVideoStream {
         codec,
         width,
         height,
         fps,
         duration_ms: (duration_sec * 1000.0).round() as u64,
+        color_space,
+        color_range,
     })
 }
 
@@ -353,7 +372,7 @@ pub fn probe_video_stream_with_dir(
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,r_frame_rate,avg_frame_rate:format=duration",
+            "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,color_space,color_range:format=duration",
             "-of",
             "json",
             &safe_arg,
@@ -380,6 +399,7 @@ pub fn probe_video_stream(file_path: &str) -> Result<ProbedVideoStream, DecoderE
 pub fn ffmpeg_pix_fmt(format: PixelFormat) -> &'static str {
     match format {
         PixelFormat::Nv12 => "nv12",
+        PixelFormat::P010 => "p010le",
         PixelFormat::Yuv420p => "yuv420p",
         PixelFormat::Bgra8 => "bgra",
         PixelFormat::Rgba8 => "rgba",
@@ -388,12 +408,27 @@ pub fn ffmpeg_pix_fmt(format: PixelFormat) -> &'static str {
     }
 }
 
-/// Builds deterministic FFmpeg decode arguments for piping raw video frames.
-pub fn build_ffmpeg_decode_args(
+/// Computes bounded FFmpeg software-decode thread count from logical CPU count.
+/// Clamps to `2..=8` so dual-core laptops stay responsive while multi-core rigs decode 4K cleanly.
+pub fn software_decode_threads(available_cores: usize) -> usize {
+    available_cores.clamp(2, 8)
+}
+
+/// Detects logical CPU count for FFmpeg software-decode threading.
+pub fn detect_software_decode_threads() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    software_decode_threads(cores)
+}
+
+/// Builds deterministic FFmpeg decode arguments with an explicit software-decode thread count.
+pub fn build_ffmpeg_decode_args_with_threads(
     file_path: &str,
     backend: DecoderBackendKind,
     format: PixelFormat,
     seek_ms: u64,
+    sw_threads: usize,
 ) -> Vec<String> {
     let mut args = vec![
         "-nostdin".to_string(),
@@ -405,9 +440,8 @@ pub fn build_ffmpeg_decode_args(
         args.push("-hwaccel".to_string());
         args.push("d3d11va".to_string());
     } else if backend == DecoderBackendKind::SoftwareFallback {
-        // Keep dual-core low-end laptops responsive during software fallback decode.
         args.push("-threads".to_string());
-        args.push("2".to_string());
+        args.push(software_decode_threads(sw_threads).to_string());
     }
     if seek_ms > 0 {
         let sec = (seek_ms as f64) / 1000.0;
@@ -425,6 +459,22 @@ pub fn build_ffmpeg_decode_args(
     args.push(ffmpeg_pix_fmt(format).to_string());
     args.push("pipe:1".to_string());
     args
+}
+
+/// Builds deterministic FFmpeg decode arguments for piping raw video frames.
+pub fn build_ffmpeg_decode_args(
+    file_path: &str,
+    backend: DecoderBackendKind,
+    format: PixelFormat,
+    seek_ms: u64,
+) -> Vec<String> {
+    build_ffmpeg_decode_args_with_threads(
+        file_path,
+        backend,
+        format,
+        seek_ms,
+        detect_software_decode_threads(),
+    )
 }
 
 /// Validates a media path before passing it to any native decoder backend.
@@ -714,7 +764,16 @@ impl DecoderWorker {
             DecoderCommand::Play => {
                 if let Some(active) = session.as_mut() {
                     if !active.is_hap_active() && active.child.is_none() {
-                        let start_ms = clock.position_ms();
+                        let was_eos = status
+                            .lock()
+                            .map(|s| s.state == DecoderState::EndOfStream)
+                            .unwrap_or(false);
+                        let start_ms = if was_eos {
+                            clock.reset_for_seek(0);
+                            0
+                        } else {
+                            clock.position_ms()
+                        };
                         if let Err(err) = active.restart_pipe(start_ms) {
                             if let Ok(mut s) = status.lock() {
                                 s.state = DecoderState::Error;
@@ -1356,6 +1415,8 @@ impl DecoderWorker {
                         height: hap.index.height,
                         fps: hap.index.fps,
                         duration_ms: hap.index.duration_ms,
+                        color_space: None,
+                        color_range: None,
                     };
                     if let Ok(mut s) = status.lock() {
                         s.state = if autoplay {
@@ -1682,15 +1743,60 @@ mod tests {
         assert!(hw_args.contains(&"2.500".to_string()));
         assert!(hw_args.contains(&"./-clip.mp4".to_string()));
 
-        let sw_args = build_ffmpeg_decode_args(
+        let sw_args = build_ffmpeg_decode_args_with_threads(
             "clip.webm",
             DecoderBackendKind::SoftwareFallback,
             PixelFormat::Yuv420p,
             0,
+            16,
         );
         assert!(!sw_args.contains(&"-hwaccel".to_string()));
         assert!(!sw_args.contains(&"-ss".to_string()));
         assert!(sw_args.contains(&"yuv420p".to_string()));
+        let t_idx = sw_args
+            .iter()
+            .position(|a| a == "-threads")
+            .expect("-threads must be emitted");
+        assert_eq!(sw_args[t_idx + 1], "8");
+        assert_eq!(ffmpeg_pix_fmt(PixelFormat::P010), "p010le");
+    }
+
+    #[test]
+    fn software_decode_threads_clamps_and_parses_color_metadata() {
+        assert_eq!(software_decode_threads(1), 2);
+        assert_eq!(software_decode_threads(2), 2);
+        assert_eq!(software_decode_threads(4), 4);
+        assert_eq!(software_decode_threads(16), 8);
+
+        let bt2020_json = r#"{
+            "streams": [{
+                "codec_name": "hevc",
+                "width": 3840,
+                "height": 2160,
+                "r_frame_rate": "60/1",
+                "color_space": "BT2020NC",
+                "color_range": "PC"
+            }],
+            "format": { "duration": "2.0" }
+        }"#;
+        let probed = parse_ffprobe_video_json(bt2020_json).expect("color metadata should parse");
+        assert_eq!(probed.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(probed.color_range.as_deref(), Some("pc"));
+
+        let unknown_json = r#"{
+            "streams": [{
+                "codec_name": "h264",
+                "width": 1920,
+                "height": 1080,
+                "r_frame_rate": "30/1",
+                "color_space": "unknown",
+                "color_range": ""
+            }],
+            "format": { "duration": "1.0" }
+        }"#;
+        let unknown = parse_ffprobe_video_json(unknown_json).expect("unknown metadata should parse");
+        assert!(unknown.color_space.is_none());
+        assert!(unknown.color_range.is_none());
     }
 
     #[test]

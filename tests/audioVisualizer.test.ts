@@ -249,7 +249,7 @@ describe('audio media classification & project persistence', () => {
       400,
       {
         ...DEFAULT_OUTPUT_SETTINGS,
-        permissions: { mic: 'allow', camera: 'deny' },
+        permissions: { mic: 'allow', camera: 'deny', midi: 'allow' },
       }
     );
 
@@ -270,7 +270,7 @@ describe('audio media classification & project persistence', () => {
       offsetY: 0,
       scale: 1,
     });
-    expect(parsed.settings.permissions).toEqual({ mic: 'allow', camera: 'deny' });
+    expect(parsed.settings.permissions).toEqual({ mic: 'allow', camera: 'deny', midi: 'allow' });
   });
 });
 
@@ -430,17 +430,18 @@ describe('permission dialog helpers & persistence', () => {
     expect(evaluateStoredPermission('deny')).toBe('deny');
     expect(evaluateStoredPermission('ask')).toBe('ask');
 
-    expect(normalizePermissions(undefined)).toEqual({ mic: 'ask', camera: 'ask' });
+    expect(normalizePermissions(undefined)).toEqual({ mic: 'ask', camera: 'ask', midi: 'ask' });
     expect(normalizePermissions({ mic: 'allow', camera: 'invalid' as 'ask' })).toEqual({
       mic: 'allow',
       camera: 'ask',
+      midi: 'ask',
     });
 
     const sanitized = sanitizeOutputSettings({
       ...DEFAULT_OUTPUT_SETTINGS,
-      permissions: { mic: 'deny', camera: 'allow' },
+      permissions: { mic: 'deny', camera: 'allow', midi: 'allow' },
     });
-    expect(sanitized.permissions).toEqual({ mic: 'deny', camera: 'allow' });
+    expect(sanitized.permissions).toEqual({ mic: 'deny', camera: 'allow', midi: 'allow' });
 
     const sanitizedLegacy = sanitizeOutputSettings({
       width: 1280,
@@ -449,7 +450,7 @@ describe('permission dialog helpers & persistence', () => {
       defaultTransitionMs: 500,
       maxLayers: 4,
     });
-    expect(sanitizedLegacy.permissions).toEqual({ mic: 'ask', camera: 'ask' });
+    expect(sanitizedLegacy.permissions).toEqual({ mic: 'ask', camera: 'ask', midi: 'ask' });
   });
 });
 

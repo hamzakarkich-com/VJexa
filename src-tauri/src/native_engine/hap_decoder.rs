@@ -1310,6 +1310,7 @@ fn index_avi_hap_reader<R: Read + Seek>(
                     stream_num,
                     frame_dur_us,
                     &mut samples,
+                    0,
                 )?;
             }
         }
@@ -1441,6 +1442,8 @@ fn parse_avi_hdrl(
     }
 }
 
+const MAX_AVI_LIST_DEPTH: u32 = 16;
+
 fn scan_avi_movi<R: Read + Seek>(
     reader: &mut R,
     start: u64,
@@ -1448,7 +1451,13 @@ fn scan_avi_movi<R: Read + Seek>(
     stream_num: usize,
     frame_dur_us: u64,
     samples: &mut Vec<HapSampleEntry>,
+    depth: u32,
 ) -> Result<(), HapError> {
+    if depth > MAX_AVI_LIST_DEPTH {
+        return Err(HapError::InvalidContainer(
+            "AVI LIST nesting exceeds safety limit".into(),
+        ));
+    }
     let target_dc = format!("{:02}dc", stream_num);
     let target_db = format!("{:02}db", stream_num);
     let mut pos = start;
@@ -1481,6 +1490,7 @@ fn scan_avi_movi<R: Read + Seek>(
                     stream_num,
                     frame_dur_us,
                     samples,
+                    depth.saturating_add(1),
                 )?;
             }
         } else if &id == target_dc.as_bytes() || &id == target_db.as_bytes() {

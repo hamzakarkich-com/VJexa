@@ -239,6 +239,9 @@ impl VisualizerDrawBatch {
 /// Parses `#RGB` or `#RRGGBB` hex colors into normalized `[r, g, b]` floats.
 pub fn parse_hex_color(raw: &str, fallback: [f32; 3]) -> [f32; 3] {
     let trimmed = raw.trim().trim_start_matches('#');
+    if !trimmed.is_ascii() {
+        return fallback;
+    }
     match trimmed.len() {
         3 => {
             let bytes = trimmed.as_bytes();
@@ -825,5 +828,15 @@ mod tests {
         assert!(VISUALIZER_INSTANCED_PS_HLSL.contains("i.flags > 0.5"));
         assert!(VISUALIZER_INSTANCED_PS_HLSL.contains("saturate(i.color.rgb) * a, a"));
         assert!(!VISUALIZER_INSTANCED_PS_HLSL.contains("shadowBlur"));
+    }
+
+    #[test]
+    fn parse_hex_color_handles_non_ascii_without_panicking() {
+        let fallback = [0.25, 0.5, 0.75];
+        assert_eq!(parse_hex_color("aééa", fallback), fallback);
+        assert_eq!(parse_hex_color("#ééé", fallback), fallback);
+        assert_eq!(parse_hex_color("é", fallback), fallback);
+        assert_eq!(parse_hex_color("#f0a", fallback), [1.0, 0.0, 0xaa as f32 / 255.0]);
+        assert_eq!(parse_hex_color("#336699", fallback), [0x33 as f32 / 255.0, 0x66 as f32 / 255.0, 0x99 as f32 / 255.0]);
     }
 }

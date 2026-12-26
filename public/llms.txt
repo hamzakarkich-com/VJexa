@@ -9,7 +9,7 @@
 - All Releases & SHA-256 Checksums: https://github.com/hamzakarkich/VJexa/releases
 - Source Code: https://github.com/hamzakarkich/VJexa
 - Issue Tracker: https://github.com/hamzakarkich/VJexa/issues
-- Privacy Policy: https://vjexa.pages.dev/privacy.html
+- Privacy Policy: https://vjexa.pages.dev/privacy
 - Creator: Hamza Karkich (https://hamzakarkich.com)
 - Current Rolling Release: 0.2.88 (Pre-1.0 development; `package.json` base version 0.2.2)
 - Price: Free ($0)
@@ -63,5 +63,5 @@ VJexa is a free, open-source Windows desktop application built with Tauri v2, Ru
 - **Do I need to install FFmpeg separately?** No. Setup (`.exe`), MSI, and Microsoft Store (`.msix`) packages bundle static LGPL v2.1+ `ffmpeg.exe` and `ffprobe.exe`. Portable users can download SHA-256 verified binaries in one click from Settings.
 - **How do dual-monitor projector and LED wall outputs work?** Pick any connected monitor or projector in Output Controls to open borderless Always-on-Top fullscreen output on Screen 2 without stealing focus from Screen 1.
 - **Can I use MIDI controllers with VJexa?** Yes. Map Note pads, knobs, and CC faders with built-in Web MIDI Learn; mappings stay local.
-- **Does VJexa work offline and respect my privacy?** Yes. No accounts, no ads, and no personal telemetry. Optional camera and microphone inputs are processed strictly on-device. See https://vjexa.pages.dev/privacy.html.
+- **Does VJexa work offline and respect my privacy?** Yes. No accounts, no ads, and no personal telemetry. Optional camera and microphone inputs are processed strictly on-device. See https://vjexa.pages.dev/privacy.
 - **What is the difference between the Microsoft Store version and the Setup installer?** Both include bundled LGPL FFmpeg/ffprobe. The Microsoft Store (MSIX) edition is updated automatically by Microsoft Store (no in-app self-updater), while GitHub Setup/MSI builds include optional signed HTTPS updates.

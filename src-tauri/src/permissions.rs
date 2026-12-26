@@ -1,7 +1,8 @@
-//! Native Windows WebView2 `PermissionRequested` interception for Camera & Microphone.
+//! Native Windows WebView2 `PermissionRequested` interception for Camera, Microphone,
+//! MIDI controllers, and all other browser permission prompts.
 //!
-//! Replaces WebView2's white `http://tauri.localhost wants to Use your cameras/microphone`
-//! popup with VJexa's own dark `PermissionDialog` and persisted `preferences.json` policy.
+//! Replaces WebView2's white `http://tauri.localhost wants to...` popup with VJexa's
+//! own dark `PermissionDialog` and persisted `preferences.json` policy.
 //!
 //! Uses `webview2-com = "0.39"` + `windows-core = "0.62"` to match Tauri v2's `wry`
 //! dependency graph exactly, keeping zero COM type mismatch with `windows = "0.58"`.
@@ -20,6 +21,7 @@ pub const PERMISSION_REQUEST_EVENT: &str = "vjexa-permission-request";
 pub enum MediaPermissionKind {
     Camera,
     Mic,
+    Midi,
 }
 
 impl MediaPermissionKind {
@@ -27,6 +29,7 @@ impl MediaPermissionKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "camera" | "video" => Ok(Self::Camera),
             "mic" | "microphone" | "audio" => Ok(Self::Mic),
+            "midi" | "midi_sysex" | "midi-sysex" => Ok(Self::Midi),
             other => Err(format!("Unsupported media permission kind: {}", other)),
         }
     }
@@ -35,6 +38,7 @@ impl MediaPermissionKind {
         match self {
             Self::Camera => "camera",
             Self::Mic => "mic",
+            Self::Midi => "midi",
         }
     }
 }
@@ -82,6 +86,7 @@ pub struct PermissionRequestEventPayload {
 struct PolicyValues {
     camera: PermissionPolicy,
     mic: PermissionPolicy,
+    midi: PermissionPolicy,
 }
 
 /// Tauri-managed, `Send + Sync` policy state shared between IPC commands and the
@@ -117,6 +122,7 @@ impl MediaPermissionState {
             .map(|p| match kind {
                 MediaPermissionKind::Camera => p.camera,
                 MediaPermissionKind::Mic => p.mic,
+                MediaPermissionKind::Midi => p.midi,
             })
             .unwrap_or(PermissionPolicy::Ask)
     }
@@ -126,6 +132,7 @@ impl MediaPermissionState {
             match kind {
                 MediaPermissionKind::Camera => p.camera = policy,
                 MediaPermissionKind::Mic => p.mic = policy,
+                MediaPermissionKind::Midi => p.midi = policy,
             }
         }
     }
@@ -135,13 +142,15 @@ impl MediaPermissionState {
         if let Ok(mut p) = self.policies.lock() {
             p.camera = PermissionPolicy::Ask;
             p.mic = PermissionPolicy::Ask;
+            p.midi = PermissionPolicy::Ask;
         }
     }
 
     pub fn load_from_prefs_json(&self, raw: &str) {
-        let (camera, mic) = parse_permissions_from_prefs_json(raw);
+        let (camera, mic, midi) = parse_permissions_from_prefs_json(raw);
         self.set_policy(MediaPermissionKind::Camera, camera);
         self.set_policy(MediaPermissionKind::Mic, mic);
+        self.set_policy(MediaPermissionKind::Midi, midi);
     }
 
     pub fn allocate_pending_request(&self, kind: MediaPermissionKind) -> u64 {
@@ -160,11 +169,18 @@ impl MediaPermissionState {
     }
 }
 
-/// Extracts `(camera, mic)` permission policies from `preferences.json`.
-/// Missing or malformed values safely default to `PermissionPolicy::Ask`.
-pub fn parse_permissions_from_prefs_json(raw: &str) -> (PermissionPolicy, PermissionPolicy) {
+/// Extracts `(camera, mic, midi)` permission policies from `preferences.json`.
+/// Missing or malformed values safely default to `PermissionPolicy::Ask`
+/// (backward-compatible with older saved preferences lacking `midi`).
+pub fn parse_permissions_from_prefs_json(
+    raw: &str,
+) -> (PermissionPolicy, PermissionPolicy, PermissionPolicy) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return (PermissionPolicy::Ask, PermissionPolicy::Ask);
+        return (
+            PermissionPolicy::Ask,
+            PermissionPolicy::Ask,
+            PermissionPolicy::Ask,
+        );
     };
     let perms = val.get("permissions").and_then(Value::as_object);
     let camera = PermissionPolicy::parse_lossy(
@@ -173,7 +189,10 @@ pub fn parse_permissions_from_prefs_json(raw: &str) -> (PermissionPolicy, Permis
     let mic = PermissionPolicy::parse_lossy(
         perms.and_then(|o| o.get("mic")).and_then(Value::as_str),
     );
-    (camera, mic)
+    let midi = PermissionPolicy::parse_lossy(
+        perms.and_then(|o| o.get("midi")).and_then(Value::as_str),
+    );
+    (camera, mic, midi)
 }
 
 /// Merges a remembered permission choice into existing `preferences.json` content
@@ -286,9 +305,14 @@ mod win_impl {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Deferral, ICoreWebView2PermissionRequestedEventArgs,
         ICoreWebView2PermissionRequestedEventArgs2, ICoreWebView2PermissionRequestedEventArgs3,
-        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
-        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-        COREWEBVIEW2_PERMISSION_STATE_DENY,
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
+        COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+        COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+        COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
     };
     use webview2_com::PermissionRequestedEventHandler;
     use windows_core::Interface;
@@ -343,8 +367,29 @@ mod win_impl {
                         let kind = match raw_kind {
                             COREWEBVIEW2_PERMISSION_KIND_CAMERA => MediaPermissionKind::Camera,
                             COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => MediaPermissionKind::Mic,
-                            // Never swallow unrelated WebView2 permissions.
-                            _ => return,
+                            // WebView2 emits MIDI_SYSTEM_EXCLUSIVE_MESSAGES even for
+                            // `requestMIDIAccess({ sysex: false })` on newer Chromium/Edge builds.
+                            COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES => {
+                                MediaPermissionKind::Midi
+                            }
+                            // Live VJ playback triggers audio/video automatically on deck cues.
+                            COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY => {
+                                apply_args_decision(&args, true);
+                                return;
+                            }
+                            // Deny unused browser capabilities silently so no raw
+                            // `http://tauri.localhost wants to...` WebView2 popup can ever appear.
+                            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+                            | COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
+                            | COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION
+                            | COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS
+                            | COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
+                            | COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE
+                            | COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS
+                            | _ => {
+                                apply_args_decision(&args, false);
+                                return;
+                            }
                         };
 
                         let perm_state = app_cb.state::<MediaPermissionState>();
@@ -454,6 +499,19 @@ mod tests {
             MediaPermissionKind::parse("mic").unwrap(),
             MediaPermissionKind::Mic
         );
+        assert_eq!(
+            MediaPermissionKind::parse("midi").unwrap(),
+            MediaPermissionKind::Midi
+        );
+        assert_eq!(
+            MediaPermissionKind::parse("midi_sysex").unwrap(),
+            MediaPermissionKind::Midi
+        );
+        assert_eq!(
+            MediaPermissionKind::parse("midi-sysex").unwrap(),
+            MediaPermissionKind::Midi
+        );
+        assert_eq!(MediaPermissionKind::Midi.as_frontend_str(), "midi");
         assert!(MediaPermissionKind::parse("geolocation").is_err());
 
         assert_eq!(PermissionPolicy::parse("ask").unwrap(), PermissionPolicy::Ask);
@@ -472,54 +530,89 @@ mod tests {
         let st = MediaPermissionState::new();
         assert_eq!(st.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Ask);
         assert_eq!(st.get_policy(MediaPermissionKind::Mic), PermissionPolicy::Ask);
+        assert_eq!(st.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Ask);
 
         st.set_policy(MediaPermissionKind::Mic, PermissionPolicy::Allow);
         assert_eq!(st.get_policy(MediaPermissionKind::Mic), PermissionPolicy::Allow);
         assert_eq!(st.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Ask);
+        assert_eq!(st.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Ask);
 
         st.set_policy(MediaPermissionKind::Camera, PermissionPolicy::Deny);
         assert_eq!(st.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Deny);
 
+        st.set_policy(MediaPermissionKind::Midi, PermissionPolicy::Allow);
+        assert_eq!(st.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Allow);
+
         let id1 = st.allocate_pending_request(MediaPermissionKind::Mic);
         let id2 = st.allocate_pending_request(MediaPermissionKind::Camera);
+        let id3 = st.allocate_pending_request(MediaPermissionKind::Midi);
         assert_ne!(id1, id2);
+        assert_ne!(id2, id3);
+        assert_ne!(id1, id3);
         assert_eq!(st.take_pending_kind(id1), Some(MediaPermissionKind::Mic));
         assert_eq!(st.take_pending_kind(id1), None);
         assert_eq!(st.take_pending_kind(id2), Some(MediaPermissionKind::Camera));
+        assert_eq!(st.take_pending_kind(id3), Some(MediaPermissionKind::Midi));
+        assert_eq!(st.take_pending_kind(id3), None);
 
         st.reset_all();
         assert_eq!(st.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Ask);
         assert_eq!(st.get_policy(MediaPermissionKind::Mic), PermissionPolicy::Ask);
+        assert_eq!(st.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Ask);
     }
 
     #[test]
     fn preferences_json_load_and_merge_preserve_unrelated_keys() {
         let raw = r#"{"width":1920,"permissions":{"camera":"allow","mic":"deny"}}"#;
-        let (cam, mic) = parse_permissions_from_prefs_json(raw);
+        let (cam, mic, midi) = parse_permissions_from_prefs_json(raw);
         assert_eq!(cam, PermissionPolicy::Allow);
         assert_eq!(mic, PermissionPolicy::Deny);
+        // Legacy saved preferences without `midi` safely default to Ask.
+        assert_eq!(midi, PermissionPolicy::Ask);
 
         let merged =
             merge_permission_into_prefs_json(Some(raw), MediaPermissionKind::Mic, PermissionPolicy::Ask);
-        let v: Value = serde_json::from_str(&merged).unwrap();
+        let merged_midi = merge_permission_into_prefs_json(
+            Some(&merged),
+            MediaPermissionKind::Midi,
+            PermissionPolicy::Allow,
+        );
+        let v: Value = serde_json::from_str(&merged_midi).unwrap();
         assert_eq!(v["width"], 1920);
         assert_eq!(v["permissions"]["camera"], "allow");
         assert_eq!(v["permissions"]["mic"], "ask");
+        assert_eq!(v["permissions"]["midi"], "allow");
 
         let from_empty = merge_permission_into_prefs_json(
             None,
             MediaPermissionKind::Camera,
             PermissionPolicy::Allow,
         );
-        let (cam2, mic2) = parse_permissions_from_prefs_json(&from_empty);
+        let (cam2, mic2, midi2) = parse_permissions_from_prefs_json(&from_empty);
         assert_eq!(cam2, PermissionPolicy::Allow);
         assert_eq!(mic2, PermissionPolicy::Ask);
+        assert_eq!(midi2, PermissionPolicy::Ask);
+    }
+
+    #[test]
+    fn state_loads_midi_policy_from_prefs_json_backward_compatibly() {
+        let state = MediaPermissionState::new();
+        state.load_from_prefs_json(r#"{"permissions":{"camera":"allow","mic":"deny"}}"#);
+        assert_eq!(state.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Allow);
+        assert_eq!(state.get_policy(MediaPermissionKind::Mic), PermissionPolicy::Deny);
+        assert_eq!(state.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Ask);
+
+        state.load_from_prefs_json(
+            r#"{"permissions":{"camera":"ask","mic":"ask","midi":"deny"}}"#,
+        );
+        assert_eq!(state.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Deny);
     }
 
     #[test]
     fn resolution_policy_only_persists_when_remember_is_true() {
         let state = MediaPermissionState::new();
         assert_eq!(state.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Ask);
+        assert_eq!(state.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Ask);
 
         apply_resolution_policy(&state, MediaPermissionKind::Camera, PermissionPolicy::Deny, false);
         assert_eq!(state.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Ask);
@@ -529,5 +622,11 @@ mod tests {
 
         apply_resolution_policy(&state, MediaPermissionKind::Camera, PermissionPolicy::Deny, true);
         assert_eq!(state.get_policy(MediaPermissionKind::Camera), PermissionPolicy::Deny);
+
+        apply_resolution_policy(&state, MediaPermissionKind::Midi, PermissionPolicy::Allow, false);
+        assert_eq!(state.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Ask);
+
+        apply_resolution_policy(&state, MediaPermissionKind::Midi, PermissionPolicy::Allow, true);
+        assert_eq!(state.get_policy(MediaPermissionKind::Midi), PermissionPolicy::Allow);
     }
 }

@@ -470,7 +470,9 @@ pub mod spout_win {
         }
 
         pub fn matches(&self, sender_name: &str, width: u32, height: u32) -> bool {
-            self.sender_name == sender_name && self.width == width && self.height == height
+            self.sender_name == sanitize_sender_name(sender_name, "VJexa Output")
+                && self.width == width
+                && self.height == height
         }
 
         /// Publishes a composited D3D11 GPU texture with zero CPU readback.
@@ -665,7 +667,7 @@ pub mod ndi_win {
         }
 
         pub fn matches_name(&self, sender_name: &str) -> bool {
-            self.sender_name == sender_name
+            self.sender_name == sanitize_sender_name(sender_name, "VJexa Output")
         }
 
         pub fn release_gpu_resources(&mut self) {

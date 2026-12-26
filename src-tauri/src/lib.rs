@@ -1460,6 +1460,14 @@ fn native_renderer_set_blackout(
 }
 
 #[tauri::command]
+fn native_renderer_set_flash(
+    state: tauri::State<'_, NativeEngineManager>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.set_native_flash(enabled)
+}
+
+#[tauri::command]
 fn native_renderer_set_fit(
     state: tauri::State<'_, NativeEngineManager>,
     cover: bool,
@@ -1692,6 +1700,7 @@ pub fn run() {
             native_renderer_close_output,
             native_renderer_status,
             native_renderer_set_blackout,
+            native_renderer_set_flash,
             native_renderer_set_fit,
             native_renderer_set_effects,
             native_renderer_set_output_mapping,

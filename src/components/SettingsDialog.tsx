@@ -1095,7 +1095,7 @@ export function SettingsDialog({
                     Device permissions
                   </div>
                   <div className="mt-0.5 text-[11px] text-vj-text-muted">
-                    Control remembered choices for Microphone / Line-In and Camera prompts.
+                    Control remembered choices for Microphone / Line-In, Camera, and MIDI Controller prompts.
                   </div>
                 </div>
                 <button
@@ -1108,16 +1108,22 @@ export function SettingsDialog({
                   Reset
                 </button>
               </div>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {(['mic', 'camera'] as const).map((kind) => {
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                {(['mic', 'camera', 'midi'] as const).map((kind) => {
                   const perms = normalizePermissions(draftSettings.permissions);
+                  const label =
+                    kind === 'mic'
+                      ? 'Microphone / Line-In'
+                      : kind === 'camera'
+                        ? 'Camera / Capture'
+                        : 'MIDI Controller';
                   return (
                     <div key={kind}>
                       <label
                         htmlFor={`settings-perm-${kind}`}
                         className="mb-1 block text-[11px] font-medium text-vj-text-secondary"
                       >
-                        {kind === 'mic' ? 'Microphone / Line-In' : 'Camera / Capture'}
+                        {label}
                       </label>
                       <select
                         id={`settings-perm-${kind}`}

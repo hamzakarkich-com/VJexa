@@ -391,6 +391,122 @@ pub fn compute_bpm_trigger_delay_ms(
     }
 }
 
+/// Pure, cross-platform presentation pacer for zero-copy Media Foundation hardware
+/// frames (`pts_100ns` units, where `10_000_000 = 1.0s`).
+///
+/// Handles 24/25/30/50/60 fps clips, variable frame rates, playback speed changes,
+/// loop wraparounds, and seeks without hardcoding 60 fps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HwPtsPacer {
+    fps_num: u32,
+    fps_den: u32,
+    anchor_pts_100ns: Option<i64>,
+    anchor_wall_us: Option<u64>,
+    last_pts_100ns: Option<i64>,
+    last_speed: f64,
+}
+
+impl Default for HwPtsPacer {
+    fn default() -> Self {
+        Self::new(30, 1)
+    }
+}
+
+impl HwPtsPacer {
+    pub fn new(fps_num: u32, fps_den: u32) -> Self {
+        let mut p = Self {
+            fps_num: 30,
+            fps_den: 1,
+            anchor_pts_100ns: None,
+            anchor_wall_us: None,
+            last_pts_100ns: None,
+            last_speed: 1.0,
+        };
+        p.set_frame_rate(fps_num, fps_den);
+        p
+    }
+
+    pub fn set_frame_rate(&mut self, num: u32, den: u32) {
+        if num > 0 && den > 0 {
+            let fps = (num as f64) / (den as f64);
+            if fps.is_finite() && (1.0..=240.0).contains(&fps) {
+                self.fps_num = num;
+                self.fps_den = den;
+            }
+        }
+    }
+
+    pub fn frame_duration_100ns(&self) -> i64 {
+        let fps = (self.fps_num as f64) / (self.fps_den.max(1) as f64);
+        let safe_fps = if fps.is_finite() && fps > 0.0 {
+            fps.clamp(1.0, 240.0)
+        } else {
+            30.0
+        };
+        ((10_000_000.0 / safe_fps).round() as i64).max(41_667)
+    }
+
+    pub fn reset(&mut self) {
+        self.anchor_pts_100ns = None;
+        self.anchor_wall_us = None;
+        self.last_pts_100ns = None;
+    }
+
+    /// Computes how many milliseconds to wait before presenting the next frame
+    /// after displaying a frame timestamped at `pts_100ns` (at wall clock `now_wall_us`).
+    /// Resets anchor cleanly on speed changes, seeks, or loop wraparounds.
+    pub fn compute_next_wait_ms(&mut self, pts_100ns: i64, now_wall_us: u64, speed: f64) -> u64 {
+        let safe_speed = clamp_playback_speed(speed);
+        let default_dur = self.frame_duration_100ns();
+
+        let speed_changed = (safe_speed - self.last_speed).abs() > 0.001;
+        let wrapped_or_jumped = self
+            .last_pts_100ns
+            .map(|prev| pts_100ns < prev || (pts_100ns - prev) > 20_000_000)
+            .unwrap_or(false);
+
+        if speed_changed || wrapped_or_jumped || self.anchor_pts_100ns.is_none() {
+            self.anchor_pts_100ns = Some(pts_100ns);
+            self.anchor_wall_us = Some(now_wall_us);
+            self.last_speed = safe_speed;
+            self.last_pts_100ns = Some(pts_100ns);
+            let wait_us = ((default_dur as f64) / 10.0 / safe_speed).round();
+            return (wait_us / 1000.0).round().clamp(4.0, 100.0) as u64;
+        }
+
+        let anchor_pts = self.anchor_pts_100ns.unwrap_or(pts_100ns);
+        let anchor_wall = self.anchor_wall_us.unwrap_or(now_wall_us);
+        let step_100ns = self
+            .last_pts_100ns
+            .map(|prev| {
+                let d = pts_100ns.saturating_sub(prev);
+                if d > 0 && d <= 5_000_000 {
+                    d
+                } else {
+                    default_dur
+                }
+            })
+            .unwrap_or(default_dur);
+        self.last_pts_100ns = Some(pts_100ns);
+
+        let next_pts_100ns = pts_100ns.saturating_add(step_100ns);
+        let media_elapsed_us = ((next_pts_100ns.saturating_sub(anchor_pts)).max(0) as f64) / 10.0;
+        let target_wall_us = anchor_wall as f64 + (media_elapsed_us / safe_speed);
+        let remaining_us = target_wall_us - (now_wall_us as f64);
+
+        // If severely behind (> 250ms), re-anchor so we don't fast-forward uncontrollably.
+        if remaining_us < -250_000.0 {
+            self.anchor_pts_100ns = Some(pts_100ns);
+            self.anchor_wall_us = Some(now_wall_us);
+            return 4;
+        }
+        if remaining_us <= 0.0 {
+            return 1;
+        }
+        (remaining_us / 1000.0).round().clamp(1.0, 100.0) as u64
+    }
+}
+
 #[cfg(all(windows, feature = "d3d11va-mf"))]
 pub mod mf_win {
     //! Live Windows Media Foundation `IMFDXGIDeviceManager` + `IMFSourceReader`
@@ -409,8 +525,8 @@ pub mod mf_win {
         IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSourceReader,
         MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
         MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup,
-        MFVideoFormat_NV12, MFVideoFormat_P010, MFSTARTUP_FULL, MF_MT_FRAME_SIZE,
-        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
+        MFVideoFormat_NV12, MFVideoFormat_P010, MFSTARTUP_FULL, MF_MT_FRAME_RATE,
+        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_ENDOFSTREAM,
         MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -519,6 +635,8 @@ pub mod mf_win {
         format: D3d11vaSurfaceFormat,
         width: u32,
         height: u32,
+        frame_rate_num: u32,
+        frame_rate_den: u32,
         duration_100ns: i64,
         loop_mode: LoopMode,
         playback_speed: f64,
@@ -532,6 +650,10 @@ pub mod mf_win {
 
         pub fn dimensions(&self) -> (u32, u32) {
             (self.width, self.height)
+        }
+
+        pub fn frame_rate(&self) -> (u32, u32) {
+            (self.frame_rate_num, self.frame_rate_den)
         }
 
         pub fn duration_100ns(&self) -> i64 {
@@ -568,6 +690,16 @@ pub mod mf_win {
                 seek_res.map_err(|e| map_mf_hresult(e.code()))?;
             }
             Ok(())
+        }
+
+        /// Seeks to `target_100ns` and immediately decodes one frame so paused seeks
+        /// update Screen 2 without waiting for playback to resume.
+        pub fn seek_and_decode_100ns(
+            &mut self,
+            target_100ns: i64,
+        ) -> Result<Option<D3d11vaFrame>, HwFallbackReason> {
+            self.seek_100ns(target_100ns)?;
+            self.read_next_frame()
         }
 
         /// Reads the next zero-copy `ID3D11Texture2D` frame via `IMFDXGIBuffer`.
@@ -754,12 +886,28 @@ pub mod mf_win {
             D3d11vaSurfaceFormat::Nv12
         };
 
+        let mut frame_rate_num = 30u32;
+        let mut frame_rate_den = 1u32;
+        if let Ok(packed) = unsafe { native_type.GetUINT64(&MF_MT_FRAME_RATE) } {
+            let (n, d) = unpack_frame_size(packed);
+            if n > 0 && d > 0 {
+                frame_rate_num = n;
+                frame_rate_den = d;
+            }
+        }
         if let Ok(cur_type) = unsafe { reader.GetCurrentMediaType(video_stream) } {
             if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
                 let (w, h) = unpack_frame_size(packed);
                 if w > 0 && h > 0 {
                     width = w;
                     height = h;
+                }
+            }
+            if let Ok(packed) = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_RATE) } {
+                let (n, d) = unpack_frame_size(packed);
+                if n > 0 && d > 0 {
+                    frame_rate_num = n;
+                    frame_rate_den = d;
                 }
             }
         }
@@ -785,6 +933,8 @@ pub mod mf_win {
             format,
             width,
             height,
+            frame_rate_num,
+            frame_rate_den,
             duration_100ns,
             loop_mode: LoopMode::Forward,
             playback_speed: 1.0,
@@ -1035,5 +1185,36 @@ mod tests {
         }
         pool.release_all();
         assert_eq!(pool.status().estimated_vram_mb, 0);
+    }
+
+    #[test]
+    fn hw_pts_pacer_tracks_24_25_30_50_60_fps_speed_and_loop_wrap() {
+        // 24 fps -> ~41.67 ms per frame
+        let mut p24 = HwPtsPacer::new(24, 1);
+        let w0 = p24.compute_next_wait_ms(0, 1_000_000, 1.0);
+        assert!((w0 as i64 - 42).abs() <= 1, "24fps wait={w0}");
+        let w1 = p24.compute_next_wait_ms(416_667, 1_041_667, 1.0);
+        assert!((w1 as i64 - 42).abs() <= 2, "24fps steady={w1}");
+
+        // 25 fps -> 40 ms; 2x speed -> 20 ms
+        let mut p25 = HwPtsPacer::new(25, 1);
+        assert_eq!(p25.compute_next_wait_ms(0, 0, 1.0), 40);
+        assert_eq!(p25.compute_next_wait_ms(400_000, 40_000, 2.0), 20);
+
+        // 30 fps -> ~33 ms
+        let mut p30 = HwPtsPacer::new(30, 1);
+        assert!((p30.compute_next_wait_ms(0, 0, 1.0) as i64 - 33).abs() <= 1);
+
+        // 50 fps -> 20 ms; 60 fps -> ~17 ms
+        let mut p50 = HwPtsPacer::new(50, 1);
+        assert_eq!(p50.compute_next_wait_ms(0, 0, 1.0), 20);
+        let mut p60 = HwPtsPacer::new(60, 1);
+        assert!((p60.compute_next_wait_ms(0, 0, 1.0) as i64 - 17).abs() <= 1);
+
+        // Loop wraparound (pts jumps backward) re-anchors cleanly.
+        let mut ploop = HwPtsPacer::new(30, 1);
+        let _ = ploop.compute_next_wait_ms(3_000_000, 5_000_000, 1.0);
+        let wrapped = ploop.compute_next_wait_ms(0, 5_033_000, 1.0);
+        assert!((wrapped as i64 - 33).abs() <= 1, "wrapped wait={wrapped}");
     }
 }

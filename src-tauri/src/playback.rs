@@ -44,6 +44,10 @@ pub struct NativeLayerState {
     pub invert: bool,
     #[serde(default)]
     pub mirror_x: bool,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default = "default_unit_scale")]
+    pub speed: f32,
 }
 
 impl Default for NativeLayerState {
@@ -75,6 +79,8 @@ impl Default for NativeLayerState {
             rgb_split: 0.0,
             invert: false,
             mirror_x: false,
+            position_ms: 0,
+            speed: 1.0,
         }
     }
 }
@@ -165,6 +171,7 @@ impl EngineSnapshot {
             layer.hue_shift_deg = clamp_finite(layer.hue_shift_deg, -360.0, 360.0, 0.0);
             layer.vignette = clamp_finite(layer.vignette, 0.0, 100.0, 0.0);
             layer.rgb_split = clamp_finite(layer.rgb_split, 0.0, 100.0, 0.0);
+            layer.speed = clamp_finite(layer.speed, 0.25, 4.0, 1.0);
             if !matches!(
                 layer.blend_mode.as_str(),
                 "normal" | "screen" | "add" | "multiply"
@@ -230,6 +237,8 @@ mod tests {
                 rgb_split: -5.0,
                 invert: false,
                 mirror_x: false,
+                position_ms: 0,
+                speed: 1.0,
             }],
             blackout: false,
             master_opacity: -20.0,
@@ -352,5 +361,7 @@ mod tests {
         assert_eq!(layer.rgb_split, 0.0);
         assert!(!layer.invert);
         assert!(!layer.mirror_x);
+        assert_eq!(layer.position_ms, 0);
+        assert_eq!(layer.speed, 1.0);
     }
 }

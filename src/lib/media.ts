@@ -148,6 +148,7 @@ export const DEFAULT_VISUALIZER_CONFIG: VisualizerConfig = {
 export const DEFAULT_PERMISSIONS: MediaPermissions = {
   mic: 'ask',
   camera: 'ask',
+  midi: 'ask',
 };
 
 export const RESOLUTION_PRESETS: Array<{ label: string; width: number; height: number }> = [
@@ -422,6 +423,7 @@ export function normalizePermissions(input?: Partial<MediaPermissions> | null): 
   return {
     mic: normalizePermissionChoice(input?.mic),
     camera: normalizePermissionChoice(input?.camera),
+    midi: normalizePermissionChoice(input?.midi),
   };
 }
 

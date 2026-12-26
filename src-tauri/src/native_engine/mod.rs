@@ -190,14 +190,114 @@ pub fn parse_backend_flag(raw: Option<&str>) -> EngineBackend {
     }
 }
 
+/// Honest runtime renderer backend classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RendererBackend {
+    NativeD3d11,
+    #[default]
+    Webview2,
+}
+
+/// Honest runtime video decoder backend classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecoderBackend {
+    D3d11vaMfZeroCopy,
+    FfmpegPipe,
+    HapNative,
+    #[default]
+    Html5,
+}
+
+/// Computes an honest split renderer/decoder status snapshot without claiming
+/// unverified hardware decode acceleration or C `libavcodec` linkage.
+pub fn compute_backend_status(
+    preferred_backend: EngineBackend,
+    d3d11_status: &NativeRendererStatus,
+    single_decoder_backend: Option<decoder::DecoderBackendKind>,
+    single_decoder_active: bool,
+    pool_active_decoders: usize,
+) -> (
+    EngineBackend,
+    RendererBackend,
+    DecoderBackend,
+    bool,
+    Option<String>,
+) {
+    let d3d11_active = d3d11_status.device_created && d3d11_status.swapchain_active;
+    let renderer_backend = if d3d11_active {
+        RendererBackend::NativeD3d11
+    } else {
+        RendererBackend::Webview2
+    };
+    let hw_verified = d3d11_status.hw_decode_verified;
+    let decoder_backend = if d3d11_status.hw_active_sources > 0 && hw_verified {
+        DecoderBackend::D3d11vaMfZeroCopy
+    } else if single_decoder_backend == Some(decoder::DecoderBackendKind::NativeHapGpu)
+        && single_decoder_active
+    {
+        DecoderBackend::HapNative
+    } else if single_decoder_active || pool_active_decoders > 0 {
+        DecoderBackend::FfmpegPipe
+    } else {
+        DecoderBackend::Html5
+    };
+
+    let (active_backend, fallback_reason) =
+        if preferred_backend == EngineBackend::NativeFfmpegD3d11 {
+            if d3d11_active {
+                let reason = match decoder_backend {
+                    DecoderBackend::D3d11vaMfZeroCopy => None,
+                    DecoderBackend::HapNative => None,
+                    DecoderBackend::FfmpegPipe => Some(
+                        "Native D3D11 swapchain is active, decoding via FFmpeg subprocess pipe (C libav not linked)."
+                            .to_string(),
+                    ),
+                    DecoderBackend::Html5 => Some(
+                        "Native D3D11 swapchain is active; no native video decoder currently active."
+                            .to_string(),
+                    ),
+                };
+                (EngineBackend::NativeFfmpegD3d11, reason)
+            } else {
+                (
+                    EngineBackend::Webview2Html5,
+                    Some(
+                        "Native D3D11 output window is not open; using WebView2 HTML5 fallback."
+                            .to_string(),
+                    ),
+                )
+            }
+        } else {
+            (EngineBackend::Webview2Html5, None)
+        };
+
+    (
+        active_backend,
+        renderer_backend,
+        decoder_backend,
+        hw_verified,
+        fallback_reason,
+    )
+}
+
 /// Backend status returned over Tauri IPC without claiming unverified GPU accel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeEngineStatus {
     pub requested_backend: EngineBackend,
     pub active_backend: EngineBackend,
+    #[serde(default)]
+    pub renderer_backend: RendererBackend,
+    #[serde(default)]
+    pub decoder_backend: DecoderBackend,
+    #[serde(default)]
+    pub native_d3d11_compiled: bool,
     pub native_ffmpeg_linked: bool,
     pub native_d3d11_active: bool,
     pub hardware_decode_verified: bool,
+    #[serde(default)]
+    pub vram_used_bytes: usize,
     pub fallback_reason: Option<String>,
     pub ffmpeg_probe: FfmpegHwProbe,
     pub config: NativeEngineConfig,
@@ -226,6 +326,7 @@ struct ManagerInner {
     last_master_volume: f32,
     last_master_mute: bool,
     last_blackout: Option<bool>,
+    last_flash: Option<bool>,
     last_fit_cover: Option<bool>,
     last_output_mapping: output_mapping::OutputMappingConfig,
 }
@@ -269,6 +370,7 @@ impl NativeEngineManager {
                 last_master_volume: 100.0,
                 last_master_mute: false,
                 last_blackout: None,
+                last_flash: None,
                 last_fit_cover: None,
                 last_output_mapping: output_mapping::OutputMappingConfig::default(),
             }),
@@ -378,41 +480,58 @@ impl NativeEngineManager {
                 .map_err(|_| "Native engine lock poisoned".to_string())?;
             guard.ffmpeg_probe = probe;
         }
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
+        Self::sync_runtime_gpu_class(&mut guard);
         let native_linked = false;
+        let native_d3d11_compiled = d3d11_backend::is_d3d11_backend_compiled();
         let d3d11_status = guard
             .presenter
             .as_ref()
             .map(NativeD3d11Presenter::status)
             .unwrap_or_default();
         let d3d11_active = d3d11_status.device_created && d3d11_status.swapchain_active;
-        let (active_backend, fallback_reason) =
-            if guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11
-                && (!native_linked || !d3d11_active)
-            {
-                (
-                    EngineBackend::Webview2Html5,
-                    Some(if d3d11_active {
-                        "Native D3D11 swapchain is active, using FFmpeg subprocess pipe (C libav not linked)."
-                            .to_string()
-                    } else {
-                        "Native D3D11 output window is not open; using WebView2 HTML5 fallback."
-                            .to_string()
-                    }),
-                )
-            } else {
-                (EngineBackend::Webview2Html5, None)
-            };
+        let (single_decoder_backend, single_decoder_active) = guard
+            .decoder
+            .as_ref()
+            .map(|w| {
+                let ds = w.status();
+                let active = matches!(
+                    ds.state,
+                    decoder::DecoderState::Opening
+                        | decoder::DecoderState::Playing
+                        | decoder::DecoderState::Paused
+                );
+                (Some(ds.backend), active)
+            })
+            .unwrap_or((None, false));
+        let pool_active_decoders = guard.layer_pool.active_decoder_count();
+        let (
+            active_backend,
+            renderer_backend,
+            decoder_backend,
+            hardware_decode_verified,
+            fallback_reason,
+        ) = compute_backend_status(
+            guard.config.preferred_backend,
+            &d3d11_status,
+            single_decoder_backend,
+            single_decoder_active,
+            pool_active_decoders,
+        );
 
         Ok(NativeEngineStatus {
             requested_backend: guard.config.preferred_backend,
             active_backend,
+            renderer_backend,
+            decoder_backend,
+            native_d3d11_compiled,
             native_ffmpeg_linked: native_linked,
             native_d3d11_active: d3d11_active,
-            hardware_decode_verified: false,
+            hardware_decode_verified,
+            vram_used_bytes: d3d11_status.vram_used_bytes,
             fallback_reason,
             ffmpeg_probe: guard.ffmpeg_probe.clone(),
             config: guard.config,
@@ -462,6 +581,7 @@ impl NativeEngineManager {
         let frame_src = guard.decoder.as_ref().map(DecoderWorker::frame_queue);
         let compute_mode = guard.config.compute_mode;
         let last_blackout = guard.last_blackout;
+        let last_flash = guard.last_flash;
         let last_fit_cover = guard.last_fit_cover;
         let last_output_mapping = guard.last_output_mapping.clone();
         let last_loop_mode = guard.last_loop_mode;
@@ -475,6 +595,9 @@ impl NativeEngineManager {
         let _ = presenter.send(PresenterCommand::SetLoopMode(last_loop_mode));
         if let Some(blackout) = last_blackout {
             let _ = presenter.send(PresenterCommand::SetBlackout(blackout));
+        }
+        if let Some(flash) = last_flash {
+            let _ = presenter.send(PresenterCommand::SetFlash(flash));
         }
         if let Some(cover) = last_fit_cover {
             let _ = presenter.send(PresenterCommand::SetFitCover(cover));
@@ -609,12 +732,46 @@ impl NativeEngineManager {
         Ok(())
     }
 
+    fn apply_detected_gpu_class(guard: &mut ManagerInner, detected: GpuClass) {
+        if detected == guard.config.gpu_class {
+            return;
+        }
+        guard.config.gpu_class = detected;
+        guard.config.prefer_hw_decode = guard.config.compute_mode.prefer_hw_decode(detected);
+        guard.layer_pool.reconfigure_for_gpu(detected);
+        let pool_gpu = if matches!(guard.config.compute_mode, ComputeMode::Cpu) {
+            GpuClass::Software
+        } else {
+            detected
+        };
+        guard.d3d11va_pool.reconfigure_for_gpu(pool_gpu);
+        let max_vram = match detected {
+            GpuClass::DedicatedNvidia | GpuClass::DedicatedAmd => 1024 * 1024 * 1024,
+            GpuClass::IntegratedIntel | GpuClass::IntegratedAmd => 384 * 1024 * 1024,
+            GpuClass::Software => 192 * 1024 * 1024,
+            GpuClass::Unknown => 512 * 1024 * 1024,
+        };
+        guard.texture_pool.set_max_vram_bytes(max_vram);
+    }
+
+    fn sync_runtime_gpu_class(guard: &mut ManagerInner) {
+        let detected = guard
+            .presenter
+            .as_ref()
+            .and_then(|p| p.status().gpu_class);
+        if let Some(gpu_class) = detected {
+            Self::apply_detected_gpu_class(guard, gpu_class);
+        }
+    }
+
     fn reconcile_d3d11va_device_loss(guard: &mut ManagerInner) {
+        Self::sync_runtime_gpu_class(guard);
         if let Some(presenter) = guard.presenter.as_ref() {
             let rs = presenter.status();
             if rs.device_lost_recoveries > guard.last_device_lost_recoveries {
                 guard.last_device_lost_recoveries = rs.device_lost_recoveries;
                 guard.d3d11va_pool.record_device_lost();
+                guard.layer_pool.clear_hw_failed();
             }
         }
     }
@@ -630,6 +787,21 @@ impl NativeEngineManager {
         guard.last_blackout = Some(blackout);
         if let Some(presenter) = guard.presenter.as_ref() {
             presenter.send(PresenterCommand::SetBlackout(blackout))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_native_flash(&self, flash: bool) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        if guard.last_flash == Some(flash) {
+            return Ok(());
+        }
+        guard.last_flash = Some(flash);
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetFlash(flash))?;
         }
         Ok(())
     }
@@ -915,19 +1087,33 @@ impl NativeEngineManager {
         let max_bytes = guard.config.max_queue_bytes;
         let managed_dir = guard.app_managed_dir.clone();
         let prefer_hw = guard.config.prefer_hw_decode;
+        let presenter_status = guard.presenter.as_ref().map(NativeD3d11Presenter::status);
+        // Bug B fix: skip duplicate FFmpeg worker spawns only when d3d11va-mf is compiled
+        // and actively eligible on a hardware GPU with NV12 SRV support.
+        let hw_mf_eligible = cfg!(all(windows, feature = "d3d11va-mf"))
+            && guard.config.preferred_backend == EngineBackend::NativeFfmpegD3d11
+            && prefer_hw
+            && presenter_status
+                .as_ref()
+                .map(|rs| rs.is_hardware_adapter && rs.nv12_srv_supported && rs.swapchain_active)
+                .unwrap_or(false);
+        guard.layer_pool.set_hw_mf_enabled(hw_mf_eligible);
+        if let Some(rs) = presenter_status.as_ref() {
+            for failed_path in &rs.hw_failed_paths {
+                guard.layer_pool.mark_hw_failed(failed_path);
+            }
+        }
         let visualizer_shader_ready = guard.config.preferred_backend
             == EngineBackend::NativeFfmpegD3d11
-            && guard
-                .presenter
+            && presenter_status
                 .as_ref()
-                .map(|p| p.status().visualizer_shader_ready)
+                .map(|rs| rs.visualizer_shader_ready)
                 .unwrap_or(false);
         let native_text_ready = guard.config.preferred_backend
             == EngineBackend::NativeFfmpegD3d11
-            && guard
-                .presenter
+            && presenter_status
                 .as_ref()
-                .map(|p| p.status().text_rasterizer_ready)
+                .map(|rs| rs.text_rasterizer_ready)
                 .unwrap_or(false);
         let text_specs = guard.native_text_specs.clone();
         let (bindings, status) = guard.layer_pool.sync_snapshot_with_capabilities(
@@ -1408,5 +1594,63 @@ mod tests {
                 .active_decoders,
             0
         );
+    }
+
+    #[test]
+    fn compute_backend_status_reports_honest_split_and_propagates_gpu_class() {
+        let mut rs = NativeRendererStatus {
+            d3d11_compiled: true,
+            device_created: true,
+            swapchain_active: true,
+            hw_decode_verified: false,
+            hw_active_sources: 0,
+            ..NativeRendererStatus::default()
+        };
+
+        // Active D3D11 + FFmpeg pipe -> NativeD3d11 renderer, FfmpegPipe decoder, hw_verified = false.
+        let (active, renderer, decoder, hw_v, reason) = compute_backend_status(
+            EngineBackend::NativeFfmpegD3d11,
+            &rs,
+            None,
+            false,
+            2,
+        );
+        assert_eq!(active, EngineBackend::NativeFfmpegD3d11);
+        assert_eq!(renderer, RendererBackend::NativeD3d11);
+        assert_eq!(decoder, DecoderBackend::FfmpegPipe);
+        assert!(!hw_v);
+        assert!(reason.is_some());
+
+        // Verified d3d11va-mf session -> D3d11vaMfZeroCopy decoder, hw_verified = true, no fallback reason.
+        rs.hw_decode_verified = true;
+        rs.hw_active_sources = 1;
+        let (active2, renderer2, decoder2, hw_v2, reason2) = compute_backend_status(
+            EngineBackend::NativeFfmpegD3d11,
+            &rs,
+            None,
+            false,
+            0,
+        );
+        assert_eq!(active2, EngineBackend::NativeFfmpegD3d11);
+        assert_eq!(renderer2, RendererBackend::NativeD3d11);
+        assert_eq!(decoder2, DecoderBackend::D3d11vaMfZeroCopy);
+        assert!(hw_v2);
+        assert!(reason2.is_none());
+
+        // GPU class propagation updates config, layer_pool, d3d11va_pool, and texture_pool budgets.
+        let mgr = NativeEngineManager::from_env();
+        {
+            let mut guard = mgr.inner.lock().expect("lock");
+            NativeEngineManager::apply_detected_gpu_class(&mut guard, GpuClass::DedicatedNvidia);
+            assert_eq!(guard.config.gpu_class, GpuClass::DedicatedNvidia);
+            assert_eq!(guard.layer_pool.max_decoders(), 8);
+            assert_eq!(guard.texture_pool.max_vram_bytes(), 1024 * 1024 * 1024);
+
+            NativeEngineManager::apply_detected_gpu_class(&mut guard, GpuClass::Software);
+            assert_eq!(guard.config.gpu_class, GpuClass::Software);
+            assert!(!guard.config.prefer_hw_decode);
+            assert_eq!(guard.layer_pool.max_decoders(), 2);
+            assert_eq!(guard.texture_pool.max_vram_bytes(), 192 * 1024 * 1024);
+        }
     }
 }

@@ -146,6 +146,8 @@ export class MidiController {
     }
     const seq = ++this.connectSeq;
     this.unbindAccess();
+    // Keep sysex strictly false; on Windows WebView2, Rust intercepts
+    // PermissionRequested and routes MIDI consent through VJexa's dark PermissionDialog.
     const access = await navigator.requestMIDIAccess({ sysex: false });
     if (seq !== this.connectSeq) {
       return [];

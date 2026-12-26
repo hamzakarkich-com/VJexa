@@ -354,6 +354,9 @@ describe('deep audit regression checks', () => {
     const perms = readFileSync(resolve(process.cwd(), 'src-tauri/src/permissions.rs'), 'utf8');
     expect(perms).toContain('let _ = pending.deferral.Complete();');
     expect(perms).toContain('perm_state.take_pending_kind(id)');
+    expect(perms).toContain('COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES');
+    expect(perms).toContain('COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY');
+    expect(perms).toContain('apply_args_decision(&args, false);');
 
     const nativeMod = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/mod.rs'), 'utf8');
     expect(nativeMod).toContain('if v.is_finite()');

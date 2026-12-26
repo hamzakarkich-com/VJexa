@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Camera, Mic, ShieldCheck } from 'lucide-react';
+import { Camera, Mic, ShieldCheck, Sliders } from 'lucide-react';
 import type { MediaPermissions, PermissionChoice } from '../types';
 import { DialogFrame } from './ui/DialogFrame';
 
@@ -30,8 +30,8 @@ export function evaluateStoredPermission(choice: PermissionChoice): 'ask' | 'all
 }
 
 /**
- * Formats getUserMedia errors after VJexa permission was granted, guiding users
- * to Windows Privacy Settings when the OS globally blocks Camera or Microphone.
+ * Formats device access errors after VJexa permission was granted, guiding users
+ * cleanly for Camera, Microphone, and MIDI controllers.
  */
 export function formatMediaAccessError(kind: MediaPermissionKind, err: unknown): string {
   const name =
@@ -39,6 +39,22 @@ export function formatMediaAccessError(kind: MediaPermissionKind, err: unknown):
       ? (err as { name: string }).name
       : '';
   const msg = err instanceof Error ? err.message : String(err ?? '');
+
+  if (kind === 'midi') {
+    if (name === 'SecurityError' || name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      return 'MIDI controller access was blocked. Allow MIDI Controller in Settings → Preferences and try again.';
+    }
+    if (name === 'NotSupportedError') {
+      return 'Web MIDI is not supported in this browser or WebView runtime.';
+    }
+    if (name === 'InvalidStateError' || name === 'AbortError') {
+      return 'Could not connect to your MIDI controller right now. Reconnect the USB cable and try again.';
+    }
+    return msg
+      ? `MIDI connection failed: ${msg}`
+      : 'Could not connect to your MIDI controller. Check the USB connection and try again.';
+  }
+
   const label = kind === 'mic' ? 'Microphone' : 'Camera';
   const privacyPath =
     kind === 'mic'
@@ -67,7 +83,7 @@ interface PermissionDialogProps {
 
 /**
  * Custom dark VJexa-styled Accept / Deny permission dialog shown before
- * requesting Microphone / Line-In or Camera access.
+ * requesting Microphone / Line-In, Camera, or MIDI controller access.
  */
 export function PermissionDialog({ kind, onAccept, onDeny }: PermissionDialogProps) {
   const [remember, setRemember] = useState(false);
@@ -80,13 +96,42 @@ export function PermissionDialog({ kind, onAccept, onDeny }: PermissionDialogPro
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onDeny]);
 
-  const isMic = kind === 'mic';
-  const title = isMic ? 'Allow Microphone / Line-In?' : 'Allow Camera Access?';
-  const icon = isMic ? (
-    <Mic className="h-4 w-4 text-vj-primary" />
-  ) : (
-    <Camera className="h-4 w-4 text-vj-secondary" />
-  );
+  const title =
+    kind === 'mic'
+      ? 'Allow Microphone / Line-In?'
+      : kind === 'midi'
+        ? 'Allow MIDI Controller Access?'
+        : 'Allow Camera Access?';
+
+  const icon =
+    kind === 'mic' ? (
+      <Mic className="h-4 w-4 text-vj-primary" />
+    ) : kind === 'midi' ? (
+      <Sliders className="h-4 w-4 text-vj-primary" />
+    ) : (
+      <Camera className="h-4 w-4 text-vj-secondary" />
+    );
+
+  const description =
+    kind === 'mic'
+      ? 'VJexa needs access to your microphone or audio line-in to drive live audio-reactive effects and real-time wave visualizers.'
+      : kind === 'midi'
+        ? 'Allow VJexa to connect to your USB MIDI controller (pads, knobs, and faders) to trigger clips and adjust live parameters.'
+        : 'VJexa needs access to your camera or HDMI capture card to display it as a live layer inside your mix.';
+
+  const privacyNote =
+    kind === 'mic'
+      ? 'Audio is analysed strictly locally in real time — never recorded, saved, or uploaded. Mic input is never sent to your speakers.'
+      : kind === 'midi'
+        ? 'MIDI messages stay strictly local on this machine. VJexa only reads pad/knob/fader input — SysEx is disabled.'
+        : 'Video stays strictly local on this machine — never recorded or uploaded.';
+
+  const tip =
+    kind === 'mic'
+      ? 'Tip: For playing music files (MP3, WAV, FLAC, OGG, M4A, AAC), import the track directly — no mic permission is needed.'
+      : kind === 'midi'
+        ? 'Tip: Once allowed, plug in your controller and use MIDI Learn in MIDI Controller Setup to bind pads and faders.'
+        : 'If Windows blocks the camera, check Windows Settings → Privacy & security → Camera.';
 
   return (
     <DialogFrame
@@ -120,19 +165,11 @@ export function PermissionDialog({ kind, onAccept, onDeny }: PermissionDialogPro
       }
     >
       <div className="space-y-4 text-[13px] leading-relaxed text-vj-text-secondary">
-        <p>
-          {isMic
-            ? 'VJexa needs access to your microphone or audio line-in to drive live audio-reactive effects and real-time wave visualizers.'
-            : 'VJexa needs access to your camera or HDMI capture card to display it as a live layer inside your mix.'}
-        </p>
+        <p>{description}</p>
 
         <div className="flex items-start gap-2.5 rounded-lg border border-vj-border bg-vj-canvas p-3 text-[12px] text-vj-text-muted">
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-vj-primary" />
-          <span>
-            {isMic
-              ? 'Audio is analysed strictly locally in real time — never recorded, saved, or uploaded. Mic input is never sent to your speakers.'
-              : 'Video stays strictly local on this machine — never recorded or uploaded.'}
-          </span>
+          <span>{privacyNote}</span>
         </div>
 
         <label className="flex items-center gap-2.5 text-[12px] text-vj-text cursor-pointer select-none">
@@ -145,11 +182,7 @@ export function PermissionDialog({ kind, onAccept, onDeny }: PermissionDialogPro
           <span>Remember my choice for this device</span>
         </label>
 
-        <p className="text-[11px] text-vj-text-muted">
-          {isMic
-            ? 'Tip: For playing music files (MP3, WAV, FLAC, OGG, M4A, AAC), import the track directly — no mic permission is needed.'
-            : 'If Windows blocks the camera, check Windows Settings → Privacy & security → Camera.'}
-        </p>
+        <p className="text-[11px] text-vj-text-muted">{tip}</p>
       </div>
     </DialogFrame>
   );

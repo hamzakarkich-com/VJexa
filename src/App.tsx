@@ -170,6 +170,7 @@ import {
   nativeRendererSetBlackout,
   nativeRendererSetEffects,
   nativeRendererSetFit,
+  nativeRendererSetFlash,
   nativeAudioControl,
   nativeAudioOpen,
   nativeAudioStop,
@@ -202,6 +203,7 @@ import {
   buildNativeTextSyncSignature,
   buildNativeVisualizerPayloads,
   classifyD3d11HealthStatus,
+  computeEffectiveFade,
   createD3d11SyncCache,
   effectsEqual,
   hasVisibleTextLayer,
@@ -244,6 +246,7 @@ import {
 import {
   PermissionDialog,
   evaluateStoredPermission,
+  formatMediaAccessError,
   resolvePermissionAction,
   type MediaPermissionKind,
 } from './components/PermissionDialog';
@@ -500,8 +503,12 @@ function VJexaStudio() {
   blackoutRef.current = blackout;
   const masterOpacityRef = useRef(masterOpacity);
   masterOpacityRef.current = masterOpacity;
+  const transitionTypeRef = useRef(transitionType);
+  transitionTypeRef.current = transitionType;
   const nativeAudioSyncRef = useRef<NativeAudioSyncState>(createNativeAudioSyncState());
   const nativeAudioBusyRef = useRef(false);
+  const nativeAudioPendingRef = useRef(false);
+  const [nativeAudioTick, setNativeAudioTick] = useState(0);
   const outputMetricsRef = useRef<OutputMetricsPayload | null>(null);
   const d3d11ImageFallbackRef = useRef(false);
   const settingsRef = useRef<OutputSettings>(initialSettings);
@@ -650,7 +657,9 @@ function VJexaStudio() {
         showStatus(
           kind === 'mic'
             ? 'Microphone access is blocked in Settings → Preferences'
-            : 'Camera access is blocked in Settings → Preferences',
+            : kind === 'midi'
+              ? 'MIDI controller access is blocked in Settings → Preferences'
+              : 'Camera access is blocked in Settings → Preferences',
           5000
         );
         return false;
@@ -1214,6 +1223,7 @@ function VJexaStudio() {
     );
 
     const liveAudioFrame = engine.getAudioModSignalFrame();
+    const liveAudioPulse = engine.getAudioPulse();
 
     // Multi-layer native path: route 2+ video layers, any scene containing native
     // static image layers, OR a single video with a visualizer/text overlay at/below
@@ -1227,6 +1237,8 @@ function VJexaStudio() {
         masterOpacity,
         masterVolume,
         masterMute,
+        transitionType,
+        audioPulse: Math.round(liveAudioPulse * 50),
         width: settings.width,
         height: settings.height,
         fitMode: settings.fitMode,
@@ -1240,6 +1252,7 @@ function VJexaStudio() {
             l.zIndex,
             l.playing,
             l.loop,
+            Math.round((l.speed ?? 1) * 100),
             Math.round(l.opacity * 100),
             Math.round(l.fadeFactor * 1000),
             l.blendMode,
@@ -1272,7 +1285,12 @@ function VJexaStudio() {
             await nativeEngineControl({ type: 'stop' });
           }
           if (d3d11TextReadyRef.current) {
-            const textPayloads = buildNativeTextPayloads(layers, { blackout, masterOpacity });
+            const textPayloads = buildNativeTextPayloads(layers, {
+              blackout,
+              masterOpacity,
+              audioFrame: liveAudioFrame,
+              transitionType,
+            });
             const textSig = buildNativeTextSyncSignature(textPayloads);
             if (textSig !== d3d11TextSigRef.current) {
               d3d11TextSigRef.current = textSig;
@@ -1281,7 +1299,9 @@ function VJexaStudio() {
             }
           }
           const poolStatus = await nativeSyncMultiLayers({
-            layers: activeNativeLayers.map((l) => buildNativeMultiLayerState(l, liveAudioFrame)),
+            layers: activeNativeLayers.map((l) =>
+              buildNativeMultiLayerState(l, liveAudioFrame, liveAudioPulse, transitionType)
+            ),
             blackout,
             master_opacity: masterOpacity,
             master_volume: masterVolume,
@@ -1314,7 +1334,12 @@ function VJexaStudio() {
     const effOpacity = topVideo
       ? Math.max(
           0,
-          Math.min(1, (topVideo.opacity / 100) * (masterOpacity / 100) * topVideo.fadeFactor)
+          Math.min(
+            1,
+            (topVideo.opacity / 100) *
+              (masterOpacity / 100) *
+              computeEffectiveFade(topVideo.fadeFactor, transitionType)
+          )
         )
       : 0;
     const plan = planD3d11Sync(
@@ -1322,7 +1347,13 @@ function VJexaStudio() {
       {
         blackout,
         fitCover: settings.fitMode === 'cover',
-        effects: buildD3d11EffectsPayload(topVideo, effOpacity, liveAudioFrame),
+        effects: buildD3d11EffectsPayload(
+          topVideo,
+          effOpacity,
+          liveAudioFrame,
+          liveAudioPulse,
+          transitionType
+        ),
         topVideo: topVideo
           ? {
               path: topVideo.path,
@@ -1405,6 +1436,7 @@ function VJexaStudio() {
     masterOpacity,
     masterVolume,
     masterMute,
+    transitionType,
     settings.fitMode,
     settings.computeMode,
     settings.selectedMonitorId,
@@ -1413,6 +1445,14 @@ function VJexaStudio() {
     engine,
     showStatus,
   ]);
+
+  // Sync full-screen Flash overlay (0.92 white alpha) to the native D3D11 presenter.
+  useEffect(() => {
+    if (!d3d11OutputActive) return;
+    const queue = d3d11IpcQueueRef.current;
+    const epoch = queue.currentEpoch();
+    void queue.enqueue(() => nativeRendererSetFlash(flashActive), epoch);
+  }, [d3d11OutputActive, flashActive]);
 
   // Sync 4-corner output mapping to the native D3D11 presenter independently of decoder pool sync.
   useEffect(() => {
@@ -1457,7 +1497,12 @@ function VJexaStudio() {
       const payloads = buildNativeVisualizerPayloads(
         currentLayers,
         engine.getVisualizerFrames(),
-        { blackout: blackoutRef.current, masterOpacity: masterOpacityRef.current }
+        {
+          blackout: blackoutRef.current,
+          masterOpacity: masterOpacityRef.current,
+          audioFrame: engine.getAudioModSignalFrame(),
+          transitionType: transitionTypeRef.current,
+        }
       );
       if (payloads.length === 0) {
         if (d3d11VisualizerHadLayersRef.current || bypassThrottle) {
@@ -1539,6 +1584,8 @@ function VJexaStudio() {
       if (cancelled || inFlight || !d3d11OutputActiveRef.current) return;
       const epoch = queue.currentEpoch();
       const liveAudioFrame = engine.getAudioModSignalFrame();
+      const liveAudioPulse = engine.getAudioPulse();
+      const currentTransition = transitionTypeRef.current;
       const currentLayers = engine.getLayers();
       const activeVideoLayers = currentLayers
         .filter((l) => l.enabled && l.mediaType === 'video' && Boolean(l.path))
@@ -1557,6 +1604,8 @@ function VJexaStudio() {
           masterOpacity,
           masterVolume,
           masterMute,
+          transitionType: currentTransition,
+          audioPulse: Math.round(liveAudioPulse * 50),
           width: settings.width,
           height: settings.height,
           fitMode: settings.fitMode,
@@ -1570,6 +1619,7 @@ function VJexaStudio() {
               l.zIndex,
               l.playing,
               l.loop,
+              Math.round((l.speed ?? 1) * 100),
               Math.round(l.opacity * 100),
               Math.round(l.fadeFactor * 1000),
               l.blendMode,
@@ -1600,7 +1650,9 @@ function VJexaStudio() {
           .enqueue(async () => {
             if (!d3d11OutputActiveRef.current || epoch !== queue.currentEpoch()) return;
             await nativeSyncMultiLayers({
-              layers: activeNativeLayers.map((l) => buildNativeMultiLayerState(l, liveAudioFrame)),
+              layers: activeNativeLayers.map((l) =>
+                buildNativeMultiLayerState(l, liveAudioFrame, liveAudioPulse, currentTransition)
+              ),
               blackout,
               master_opacity: masterOpacity,
               master_volume: masterVolume,
@@ -1620,9 +1672,20 @@ function VJexaStudio() {
       if (!topVideo || !hasActiveAudioMod(topVideo.audioMod)) return;
       const effOpacity = Math.max(
         0,
-        Math.min(1, (topVideo.opacity / 100) * (masterOpacity / 100) * topVideo.fadeFactor)
+        Math.min(
+          1,
+          (topVideo.opacity / 100) *
+            (masterOpacity / 100) *
+            computeEffectiveFade(topVideo.fadeFactor, currentTransition)
+        )
       );
-      const nextEffects = buildD3d11EffectsPayload(topVideo, effOpacity, liveAudioFrame);
+      const nextEffects = buildD3d11EffectsPayload(
+        topVideo,
+        effOpacity,
+        liveAudioFrame,
+        liveAudioPulse,
+        currentTransition
+      );
       if (
         d3d11SyncCacheRef.current.effects &&
         effectsEqual(d3d11SyncCacheRef.current.effects, nextEffects)
@@ -1660,15 +1723,22 @@ function VJexaStudio() {
   // Sync live DirectWrite text layers into the native D3D11 presenter whenever text
   // layers are added, edited, reordered, hidden, resized, blacked out, or removed.
   useEffect(() => {
+    const queue = d3d11IpcQueueRef.current;
+    const epoch = queue.currentEpoch();
     if (!d3d11OutputActive || !d3d11TextReady) {
       if (d3d11TextHadLayersRef.current && d3d11OutputActiveRef.current) {
         d3d11TextHadLayersRef.current = false;
         d3d11TextSigRef.current = '';
-        void nativeRendererSyncTextLayers([]);
+        void queue.enqueue(() => nativeRendererSyncTextLayers([]), epoch);
       }
       return;
     }
-    const payloads = buildNativeTextPayloads(layers, { blackout, masterOpacity });
+    const payloads = buildNativeTextPayloads(layers, {
+      blackout,
+      masterOpacity,
+      audioFrame: engine.getAudioModSignalFrame(),
+      transitionType,
+    });
     const sig = buildNativeTextSyncSignature(payloads);
     if (sig === d3d11TextSigRef.current) return;
     if (payloads.length === 0 && !d3d11TextHadLayersRef.current) {
@@ -1677,7 +1747,9 @@ function VJexaStudio() {
     }
     d3d11TextSigRef.current = sig;
     d3d11TextHadLayersRef.current = payloads.length > 0;
-    void nativeRendererSyncTextLayers(payloads).then((ok) => {
+    void queue.enqueue(async () => {
+      if (!d3d11OutputActiveRef.current || epoch !== queue.currentEpoch()) return;
+      const ok = await nativeRendererSyncTextLayers(payloads);
       if (!ok && payloads.length > 0) {
         d3d11TextErrorRef.current = 'DirectWrite text sync failed';
         d3d11TextReadyRef.current = false;
@@ -1687,8 +1759,17 @@ function VJexaStudio() {
           4500
         );
       }
-    });
-  }, [d3d11OutputActive, d3d11TextReady, layers, blackout, masterOpacity, showStatus]);
+    }, epoch);
+  }, [
+    d3d11OutputActive,
+    d3d11TextReady,
+    layers,
+    blackout,
+    masterOpacity,
+    transitionType,
+    engine,
+    showStatus,
+  ]);
 
   // Route local audio playback through native WASAPI/Symphonia on Windows desktop
   // when Direct3D 11 engine is selected, preventing double audio by suppressing the
@@ -1708,7 +1789,11 @@ function VJexaStudio() {
     // Always apply anti-double-playback guard strictly according to confirmed native state.
     engine.setNativeAudioSuppressedLayer(plan.suppressedWebviewLayerId);
 
-    if (plan.kind === 'noop' || nativeAudioBusyRef.current) {
+    if (plan.kind === 'noop') {
+      return;
+    }
+    if (nativeAudioBusyRef.current) {
+      nativeAudioPendingRef.current = true;
       return;
     }
 
@@ -1725,6 +1810,10 @@ function VJexaStudio() {
       if (prevLayerId) engine.setExternalVisualizerFrame(prevLayerId, null);
       void nativeAudioStop().finally(() => {
         nativeAudioBusyRef.current = false;
+        if (nativeAudioPendingRef.current) {
+          nativeAudioPendingRef.current = false;
+          setNativeAudioTick((t) => t + 1);
+        }
       });
       return;
     }
@@ -1778,6 +1867,10 @@ function VJexaStudio() {
         })
         .finally(() => {
           nativeAudioBusyRef.current = false;
+          if (nativeAudioPendingRef.current) {
+            nativeAudioPendingRef.current = false;
+            setNativeAudioTick((t) => t + 1);
+          }
         });
       return;
     }
@@ -1817,9 +1910,13 @@ function VJexaStudio() {
         })
         .finally(() => {
           nativeAudioBusyRef.current = false;
+          if (nativeAudioPendingRef.current) {
+            nativeAudioPendingRef.current = false;
+            setNativeAudioTick((t) => t + 1);
+          }
         });
     }
-  }, [layers, masterVolume, masterMute, blackout, settings.outputEngine, engine]);
+  }, [layers, masterVolume, masterMute, blackout, settings.outputEngine, engine, nativeAudioTick]);
 
   // Poll compact FFT visualizer frames from native WASAPI audio while a native track is active.
   useEffect(() => {
@@ -1905,6 +2002,7 @@ function VJexaStudio() {
       const initialPerms = normalizePermissions(settingsRef.current.permissions);
       void nativeSetMediaPermissionPolicy('camera', initialPerms.camera);
       void nativeSetMediaPermissionPolicy('mic', initialPerms.mic);
+      void nativeSetMediaPermissionPolicy('midi', initialPerms.midi);
 
       nativeLoadPreferences().then((rawPrefs) => {
         if (active && rawPrefs) {
@@ -1929,6 +2027,7 @@ function VJexaStudio() {
           const syncedPerms = normalizePermissions(finalPrefs.permissions);
           void nativeSetMediaPermissionPolicy('camera', syncedPerms.camera);
           void nativeSetMediaPermissionPolicy('mic', syncedPerms.mic);
+          void nativeSetMediaPermissionPolicy('midi', syncedPerms.midi);
         }
       });
 
@@ -3192,9 +3291,10 @@ function VJexaStudio() {
             setOutputOpen(true);
             const adapterLabel = rStatus.adapterName ?? 'GPU';
             const modeLabel = rStatus.isHardwareAdapter ? 'Hardware' : 'WARP';
+            const hasCamera = activeLayers.some((l) => l.mediaType === 'camera' && l.enabled);
             showStatus(
-              `Native Direct3D 11 output active (${adapterLabel}, ${modeLabel})${fellBackToPrimary ? ' — moved to available display' : ''}`,
-              5000
+              `Native Direct3D 11 output active (${adapterLabel}, ${modeLabel})${fellBackToPrimary ? ' — moved to available display' : ''}${hasCamera ? ' — note: live camera layers display in Preview only' : ''}`,
+              hasCamera ? 6000 : 5000
             );
             return true;
           }
@@ -3401,6 +3501,7 @@ function VJexaStudio() {
         const syncedPerms = normalizePermissions(next.permissions);
         void nativeSetMediaPermissionPolicy('camera', syncedPerms.camera);
         void nativeSetMediaPermissionPolicy('mic', syncedPerms.mic);
+        void nativeSetMediaPermissionPolicy('midi', syncedPerms.midi);
         const nextMode = normalizeComputeMode(next.computeMode);
         if (nextMode !== normalizeComputeMode(settingsRef.current.computeMode)) {
           d3d11SyncCacheRef.current = createD3d11SyncCache();
@@ -3411,7 +3512,14 @@ function VJexaStudio() {
         }
       }
       const prevSettings = settingsRef.current;
-      if (normalizePermissions(next.permissions).mic === 'deny' && audioReactOn) {
+      const nextPerms = normalizePermissions(next.permissions);
+      if (nextPerms.midi === 'deny' && midiConnected) {
+        midiRef.current.disconnect();
+        setMidiConnected(false);
+        setMidiInputs([]);
+        setMidiLearningTarget(null);
+      }
+      if (nextPerms.mic === 'deny' && audioReactOn) {
         setAudioReactOn(false);
         setActiveAudioLabel(null);
       } else if (audioReactOn) {
@@ -3439,7 +3547,7 @@ function VJexaStudio() {
       }
       showStatus('Settings saved', 2500);
     },
-    [audioReactOn, engine, openAudioInputPrompt, showStatus]
+    [audioReactOn, engine, midiConnected, openAudioInputPrompt, showStatus]
   );
 
   const handleSaveShortcuts = useCallback((next: Record<ShortcutActionName, string>) => {
@@ -6656,7 +6764,7 @@ function VJexaStudio() {
         />
       )}
 
-      {/* Custom Dark Accept / Deny Permission Dialog (Mic / Camera) */}
+      {/* Custom Dark Accept / Deny Permission Dialog (Mic / Camera / MIDI) */}
       {pendingPermission && (
         <PermissionDialog
           kind={pendingPermission.kind}
@@ -6687,9 +6795,18 @@ function VJexaStudio() {
           error={midiError}
           onConnect={() => {
             setMidiError(null);
-            midiRef.current
-              .connect()
-              .then((inputs) => {
+            void (async () => {
+              const allowed = await requestMediaPermission('midi');
+              if (!allowed) {
+                setMidiError(
+                  normalizePermissions(settingsRef.current.permissions).midi === 'deny'
+                    ? 'MIDI controller access is blocked in Settings → Preferences.'
+                    : 'MIDI controller permission was denied.'
+                );
+                return;
+              }
+              try {
+                const inputs = await midiRef.current.connect();
                 setMidiInputs(inputs);
                 setMidiConnected(true);
                 showStatus(
@@ -6698,10 +6815,10 @@ function VJexaStudio() {
                     : 'MIDI enabled — plug in a controller',
                   3000
                 );
-              })
-              .catch((err: unknown) => {
-                setMidiError(err instanceof Error ? err.message : 'Failed to enable Web MIDI');
-              });
+              } catch (err: unknown) {
+                setMidiError(formatMediaAccessError('midi', err));
+              }
+            })();
           }}
           onDisconnect={() => {
             midiRef.current.disconnect();

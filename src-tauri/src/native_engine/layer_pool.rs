@@ -13,6 +13,7 @@ use super::audio_pipeline::NativeTextOverlaySpec;
 use super::d3d11_backend::LayerRenderParams;
 use super::d3d11_renderer::blend_mode_shader_id;
 use super::decoder::{DecoderCommand, DecoderWorker};
+use super::hap_decoder::is_hap_file_candidate;
 use super::image_loader::{is_supported_static_image_ext, ImageFrameCache};
 use super::queue::{DecodedFrame, DecodedFrameQueue};
 use super::text_overlay_dwrite::is_native_text_supported;
@@ -53,6 +54,7 @@ struct SourceSlot {
     worker: DecoderWorker,
     playing: bool,
     loop_enabled: bool,
+    speed: f64,
     ref_layer_ids: HashSet<String>,
 }
 
@@ -73,6 +75,7 @@ pub struct NativeLayerBinding {
     pub z_index: i32,
     pub playing: bool,
     pub loop_enabled: bool,
+    pub speed: f64,
     pub params: LayerRenderParams,
     /// Present for pooled video layers fed by an FFmpeg `DecoderWorker`.
     pub frame_queue: Option<Arc<DecodedFrameQueue>>,
@@ -80,6 +83,8 @@ pub struct NativeLayerBinding {
     pub static_frame: Option<Arc<DecodedFrame>>,
     /// Monotonic generation incremented when a cached image reloads (e.g. file mtime changed).
     pub static_frame_generation: u64,
+    /// True when Media Foundation `d3d11va-mf` is expected to feed this layer without an FFmpeg pipe.
+    pub hw_mf_requested: bool,
 }
 
 /// Serializable summary of a single pooled native video or image layer.
@@ -124,6 +129,8 @@ struct DesiredSourceMeta {
     any_playing: bool,
     any_loop: bool,
     highest_z: i32,
+    start_ms: u64,
+    speed: f64,
     layer_ids: HashSet<String>,
 }
 
@@ -133,6 +140,8 @@ pub struct SourceDecoderPool {
     slots: HashMap<String, SourceSlot>,
     image_cache: ImageFrameCache,
     max_decoders: usize,
+    hw_mf_enabled: bool,
+    hw_failed_keys: HashSet<String>,
     last_status: MultiLayerPoolStatus,
 }
 
@@ -143,6 +152,8 @@ impl SourceDecoderPool {
             slots: HashMap::new(),
             image_cache: ImageFrameCache::for_gpu(GpuClass::Unknown),
             max_decoders: clamped,
+            hw_mf_enabled: false,
+            hw_failed_keys: HashSet::new(),
             last_status: MultiLayerPoolStatus {
                 max_decoders: clamped,
                 ..MultiLayerPoolStatus::default()
@@ -156,11 +167,43 @@ impl SourceDecoderPool {
             slots: HashMap::new(),
             image_cache: ImageFrameCache::for_gpu(gpu_class),
             max_decoders: clamped,
+            hw_mf_enabled: false,
+            hw_failed_keys: HashSet::new(),
             last_status: MultiLayerPoolStatus {
                 max_decoders: clamped,
                 ..MultiLayerPoolStatus::default()
             },
         }
+    }
+
+    /// Enables or disables skipping duplicate FFmpeg subprocess workers for files
+    /// eligible for the native `d3d11va-mf` zero-copy decoder path.
+    pub fn set_hw_mf_enabled(&mut self, enabled: bool) {
+        self.hw_mf_enabled = enabled;
+    }
+
+    pub fn hw_mf_enabled(&self) -> bool {
+        self.hw_mf_enabled
+    }
+
+    /// Records a path where `d3d11va-mf` failed to open/decode so future syncs
+    /// fall back to spawning an FFmpeg `DecoderWorker` for that file.
+    /// Returns `true` if this path was newly added.
+    pub fn mark_hw_failed(&mut self, path: &str) -> bool {
+        self.hw_failed_keys.insert(normalize_source_key(path))
+    }
+
+    /// Clears recorded `d3d11va-mf` failures (e.g. after D3D11 device recreation).
+    pub fn clear_hw_failed(&mut self) {
+        self.hw_failed_keys.clear();
+    }
+
+    /// Reconfigures decoder and static-image cache budgets to match the detected runtime GPU.
+    pub fn reconfigure_for_gpu(&mut self, gpu_class: GpuClass) {
+        let new_max = max_decoders_for_gpu(gpu_class).clamp(1, 16);
+        self.max_decoders = new_max;
+        self.last_status.max_decoders = new_max;
+        self.image_cache = ImageFrameCache::for_gpu(gpu_class);
     }
 
     pub fn set_max_decoders(&mut self, max_decoders: usize) {
@@ -362,17 +405,26 @@ impl SourceDecoderPool {
             }
 
             let key = normalize_source_key(&layer.path);
+            let layer_speed = if layer.speed.is_finite() {
+                (layer.speed as f64).clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
             let meta = desired.entry(key).or_insert_with(|| DesiredSourceMeta {
                 path: layer.path.clone(),
                 any_playing: false,
                 any_loop: false,
                 highest_z: layer.z_index,
+                start_ms: layer.position_ms,
+                speed: layer_speed,
                 layer_ids: HashSet::new(),
             });
             meta.any_playing = meta.any_playing || layer.playing;
             meta.any_loop = meta.any_loop || layer.loop_enabled;
-            if layer.z_index > meta.highest_z {
+            if layer.z_index >= meta.highest_z {
                 meta.highest_z = layer.z_index;
+                meta.start_ms = layer.position_ms;
+                meta.speed = layer_speed;
             }
             meta.layer_ids.insert(layer.id.clone());
             video_layers.push(layer);
@@ -381,12 +433,26 @@ impl SourceDecoderPool {
         // Evict cached images that are no longer referenced by any active static image layer.
         self.image_cache.retain_sources(&active_image_keys);
 
-        // Evict decoders whose source path is no longer referenced by any active video layer.
+        // Determine which desired video paths are handled directly by `d3d11va-mf`
+        // so we do not spawn duplicate FFmpeg subprocess workers for them.
+        let hw_mf_keys: HashSet<String> = if self.hw_mf_enabled {
+            desired
+                .iter()
+                .filter(|(key, meta)| {
+                    !is_hap_file_candidate(&meta.path) && !self.hw_failed_keys.contains(*key)
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        // Evict decoders whose source path is no longer referenced or now owned by `d3d11va-mf`.
         let mut evicted_decoders = 0usize;
         let stale_keys: Vec<String> = self
             .slots
             .keys()
-            .filter(|k| !desired.contains_key(*k))
+            .filter(|k| !desired.contains_key(*k) || hw_mf_keys.contains(*k))
             .cloned()
             .collect();
         for key in stale_keys {
@@ -399,6 +465,9 @@ impl SourceDecoderPool {
         // Update existing decoders first, then spawn missing ones prioritizing top z_index layers.
         let mut missing_keys: Vec<(String, i32)> = Vec::new();
         for (key, meta) in &desired {
+            if hw_mf_keys.contains(key) {
+                continue;
+            }
             let should_play = meta.any_playing && !snap.blackout;
             if let Some(slot) = self.slots.get_mut(key) {
                 slot.ref_layer_ids = meta.layer_ids.clone();
@@ -406,6 +475,12 @@ impl SourceDecoderPool {
                     slot.loop_enabled = meta.any_loop;
                     let _ = slot.worker.send(DecoderCommand::SetLoop {
                         enabled: meta.any_loop,
+                    });
+                }
+                if (slot.speed - meta.speed).abs() > 0.001 {
+                    slot.speed = meta.speed;
+                    let _ = slot.worker.send(DecoderCommand::SetSpeed {
+                        speed: meta.speed,
                     });
                 }
                 if slot.playing != should_play {
@@ -445,8 +520,13 @@ impl SourceDecoderPool {
                 prefer_hw,
                 autoplay: should_play,
                 loop_enabled: meta.any_loop,
-                start_ms: 0,
+                start_ms: meta.start_ms,
             });
+            if (meta.speed - 1.0).abs() > 0.001 {
+                let _ = worker.send(DecoderCommand::SetSpeed {
+                    speed: meta.speed,
+                });
+            }
             self.slots.insert(
                 key,
                 SourceSlot {
@@ -454,6 +534,7 @@ impl SourceDecoderPool {
                     worker,
                     playing: should_play,
                     loop_enabled: meta.any_loop,
+                    speed: meta.speed,
                     ref_layer_ids: meta.layer_ids.clone(),
                 },
             );
@@ -466,13 +547,47 @@ impl SourceDecoderPool {
 
         for layer in &video_layers {
             let key = normalize_source_key(&layer.path);
+            let eff_opacity =
+                ((layer.opacity / 100.0) * master_op * layer.fade_factor).clamp(0.0, 1.0);
+            let effective_playing = layer.playing && !snap.blackout;
+
+            if hw_mf_keys.contains(&key) {
+                let Some(meta) = desired.get(&key) else {
+                    continue;
+                };
+                let shared_source = meta.layer_ids.len() > 1;
+                bindings.push(NativeLayerBinding {
+                    layer_id: layer.id.clone(),
+                    source_key: key,
+                    path: layer.path.clone(),
+                    source_kind: NativeLayerSourceKind::Video,
+                    z_index: layer.z_index,
+                    playing: effective_playing,
+                    loop_enabled: layer.loop_enabled,
+                    speed: meta.speed,
+                    params: layer_state_to_render_params(layer, eff_opacity, cover),
+                    frame_queue: None,
+                    static_frame: None,
+                    static_frame_generation: 0,
+                    hw_mf_requested: true,
+                });
+                summaries.push(NativeLayerSummary {
+                    layer_id: layer.id.clone(),
+                    path: layer.path.clone(),
+                    z_index: layer.z_index,
+                    playing: effective_playing,
+                    loop_enabled: layer.loop_enabled,
+                    opacity: eff_opacity,
+                    blend_mode: layer.blend_mode.clone(),
+                    shared_source,
+                });
+                continue;
+            }
+
             let Some(slot) = self.slots.get(&key) else {
                 continue;
             };
-            let eff_opacity =
-                ((layer.opacity / 100.0) * master_op * layer.fade_factor).clamp(0.0, 1.0);
             let shared_source = slot.ref_layer_ids.len() > 1;
-            let effective_playing = layer.playing && !snap.blackout;
 
             bindings.push(NativeLayerBinding {
                 layer_id: layer.id.clone(),
@@ -482,10 +597,12 @@ impl SourceDecoderPool {
                 z_index: layer.z_index,
                 playing: effective_playing,
                 loop_enabled: layer.loop_enabled,
+                speed: slot.speed,
                 params: layer_state_to_render_params(layer, eff_opacity, cover),
                 frame_queue: Some(slot.worker.frame_queue()),
                 static_frame: None,
                 static_frame_generation: 0,
+                hw_mf_requested: false,
             });
             summaries.push(NativeLayerSummary {
                 layer_id: layer.id.clone(),
@@ -513,10 +630,12 @@ impl SourceDecoderPool {
                 z_index: layer.z_index,
                 playing: false,
                 loop_enabled: false,
+                speed: 1.0,
                 params: layer_state_to_render_params(layer, eff_opacity, cover),
                 frame_queue: None,
                 static_frame: Some(frame),
                 static_frame_generation: generation,
+                hw_mf_requested: false,
             });
             summaries.push(NativeLayerSummary {
                 layer_id: layer.id.clone(),
@@ -970,5 +1089,40 @@ mod tests {
         let expect_native = cfg!(all(windows, feature = "native-directwrite"));
         assert_eq!(!st_with_spec.requires_webview2_overlay, expect_native);
         assert_eq!(st_with_spec.active_text_layers, usize::from(expect_native));
+    }
+
+    #[test]
+    fn hw_mf_skips_duplicate_ffmpeg_worker_and_falls_back_on_failure() {
+        let mut pool = SourceDecoderPool::for_gpu(GpuClass::DedicatedNvidia);
+        assert_eq!(pool.max_decoders(), 8);
+        pool.reconfigure_for_gpu(GpuClass::Software);
+        assert_eq!(pool.max_decoders(), 2);
+
+        pool.set_hw_mf_enabled(true);
+        let snap = make_snapshot(
+            vec![make_layer("v1", "C:\\clips\\demo.mp4", "video", 1)],
+            false,
+        );
+        let (bindings, st) = pool.sync_snapshot(&snap, 2, 1024, None, true);
+        assert_eq!(pool.active_decoder_count(), 0);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].hw_mf_requested);
+        assert!(bindings[0].frame_queue.is_none());
+        assert_eq!(st.active_video_layers, 1);
+
+        // Once MF reports a failure for this path, next sync spawns FFmpeg fallback worker.
+        assert!(pool.mark_hw_failed("C:\\clips\\demo.mp4"));
+        let (fallback_bindings, _) = pool.sync_snapshot(&snap, 2, 1024, None, true);
+        assert_eq!(pool.active_decoder_count(), 1);
+        assert_eq!(fallback_bindings.len(), 1);
+        assert!(!fallback_bindings[0].hw_mf_requested);
+        assert!(fallback_bindings[0].frame_queue.is_some());
+
+        // Clearing failures (e.g. device-lost reset) returns eligibility to d3d11va-mf.
+        pool.clear_hw_failed();
+        let (re_bindings, re_st) = pool.sync_snapshot(&snap, 2, 1024, None, true);
+        assert_eq!(pool.active_decoder_count(), 0);
+        assert_eq!(re_st.evicted_decoders, 1);
+        assert!(re_bindings[0].hw_mf_requested);
     }
 }

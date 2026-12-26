@@ -521,4 +521,39 @@ describe('PlaybackEngine', () => {
     engine.dispose();
     host.remove();
   });
+
+  it('notifies subscribers when external FFT frames update an enabled audio visualizer without audioMod', () => {
+    const vizLayer = engine.triggerClip(
+      {
+        ...makeClip('aud-only', 'video'),
+        mediaType: 'audio',
+        extension: '.mp3',
+        path: 'C:\\Media\\beat.mp3',
+      },
+      'blob:mock-audio-only'
+    );
+
+    let emits = 0;
+    const unsub = engine.subscribe(() => {
+      emits += 1;
+    });
+
+    engine.setExternalVisualizerFrame(vizLayer.id, {
+      bins: [128, 192, 64],
+      wave: [128, 150, 100],
+      bass: 0.72,
+      mid: 0.41,
+      high: 0.18,
+    });
+    expect(emits).toBe(1);
+    expect(engine.getVisualizerFrames()?.[vizLayer.id]?.bass).toBeCloseTo(0.72, 5);
+
+    engine.setExternalVisualizerFrame(vizLayer.id, null);
+    expect(emits).toBe(2);
+    expect(engine.getVisualizerFrames()?.[vizLayer.id]).toBeUndefined();
+
+    unsub();
+    engine.dispose();
+    host.remove();
+  });
 });
