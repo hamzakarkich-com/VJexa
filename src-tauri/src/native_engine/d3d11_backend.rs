@@ -2772,6 +2772,7 @@ mod win_impl {
                                                     &[],
                                                     &[],
                                                     &output_mapping,
+                                                    &external_io_cfg,
                                                     0,
                                                 );
                                             }
@@ -2830,6 +2831,7 @@ mod win_impl {
                                                         &[],
                                                         &[],
                                                         &output_mapping,
+                                                        &external_io_cfg,
                                                         0,
                                                     );
                                                     show_output_noactivate(
