@@ -207,6 +207,7 @@ import {
   hasVisibleTextLayer,
   planD3d11Sync,
   shouldSendVisualizerSync,
+  shouldUseNativeMultiLayer,
   type D3d11SyncCache,
 } from './lib/d3d11Sync';
 import {
@@ -490,10 +491,15 @@ function VJexaStudio() {
   const d3d11VisualizerReadyRef = useRef(false);
   const d3d11VisualizerLastSentAtRef = useRef(0);
   const d3d11VisualizerHadLayersRef = useRef(false);
+  const d3d11VisualizerInFlightRef = useRef(false);
   const d3d11TextReadyRef = useRef(false);
   const d3d11TextErrorRef = useRef<string | null>(null);
   const d3d11TextSigRef = useRef('');
   const d3d11TextHadLayersRef = useRef(false);
+  const blackoutRef = useRef(blackout);
+  blackoutRef.current = blackout;
+  const masterOpacityRef = useRef(masterOpacity);
+  masterOpacityRef.current = masterOpacity;
   const nativeAudioSyncRef = useRef<NativeAudioSyncState>(createNativeAudioSyncState());
   const nativeAudioBusyRef = useRef(false);
   const outputMetricsRef = useRef<OutputMetricsPayload | null>(null);
@@ -1209,10 +1215,11 @@ function VJexaStudio() {
 
     const liveAudioFrame = engine.getAudioModSignalFrame();
 
-    // Multi-layer native path: route 2+ video layers OR any scene containing native
-    // static image layers through SourceDecoderPool + D3D11 compositor so image+video
-    // layers blend cleanly in exact z-order without duplicate single-layer decoders.
-    if (activeVideoLayers.length >= 2 || activeNativeImageLayers.length > 0) {
+    // Multi-layer native path: route 2+ video layers, any scene containing native
+    // static image layers, OR a single video with a visualizer/text overlay at/below
+    // its zIndex through SourceDecoderPool + D3D11 compositor so all layers blend in
+    // exact z-order without forcing overlays on top of the video.
+    if (shouldUseNativeMultiLayer(activeVideoLayers, activeNativeImageLayers, layers)) {
       const queue = d3d11IpcQueueRef.current;
       const epoch = queue.currentEpoch();
       const sig = JSON.stringify({
@@ -1414,8 +1421,13 @@ function VJexaStudio() {
     void nativeRendererSetOutputMapping(mapping);
   }, [d3d11OutputActive, settings.outputMapping]);
 
+  const hasActiveNativeVisualizer = hasVisibleAudioLayer(layers);
+  const masterOutputHidden = blackout || masterOpacity <= 0.1;
+
   // Stream compact audio visualizer frames (~30 Hz standard, ~25 Hz low-end) directly
   // into the native D3D11 instanced visualizer pass while active and shader-ready.
+  // Depends on boolean activity flags (not `layers`) so per-frame mic/audio-react
+  // updates never tear down the interval timer before it fires.
   useEffect(() => {
     if (!d3d11OutputActive || !d3d11VisualizerReady) {
       if (d3d11VisualizerHadLayersRef.current && d3d11OutputActiveRef.current) {
@@ -1430,45 +1442,57 @@ function VJexaStudio() {
     const intervalMs = lowEndTier
       ? VISUALIZER_SYNC_INTERVAL_LOW_END_MS
       : VISUALIZER_SYNC_INTERVAL_MS;
-    let inFlight = false;
     let cancelled = false;
 
-    const pushFrames = (forceClear: boolean) => {
-      if (cancelled || inFlight || !d3d11OutputActiveRef.current || !d3d11VisualizerReadyRef.current) {
+    const pushFrames = (bypassThrottle: boolean) => {
+      if (
+        cancelled ||
+        d3d11VisualizerInFlightRef.current ||
+        !d3d11OutputActiveRef.current ||
+        !d3d11VisualizerReadyRef.current
+      ) {
         return;
       }
       const currentLayers = engine.getLayers();
       const payloads = buildNativeVisualizerPayloads(
         currentLayers,
         engine.getVisualizerFrames(),
-        { blackout, masterOpacity }
+        { blackout: blackoutRef.current, masterOpacity: masterOpacityRef.current }
       );
       if (payloads.length === 0) {
-        if (d3d11VisualizerHadLayersRef.current || forceClear) {
+        if (d3d11VisualizerHadLayersRef.current || bypassThrottle) {
           d3d11VisualizerHadLayersRef.current = false;
           d3d11VisualizerLastSentAtRef.current = 0;
-          inFlight = true;
+          d3d11VisualizerInFlightRef.current = true;
           void nativeRendererSyncVisualizers([]).finally(() => {
-            inFlight = false;
+            d3d11VisualizerInFlightRef.current = false;
           });
         }
         return;
       }
       const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (!shouldSendVisualizerSync(d3d11VisualizerLastSentAtRef.current, nowMs, lowEndTier)) {
+      if (
+        !bypassThrottle &&
+        !shouldSendVisualizerSync(d3d11VisualizerLastSentAtRef.current, nowMs, lowEndTier)
+      ) {
         return;
       }
       d3d11VisualizerLastSentAtRef.current = nowMs;
       d3d11VisualizerHadLayersRef.current = true;
-      inFlight = true;
-      void nativeRendererSyncVisualizers(payloads).finally(() => {
-        inFlight = false;
-      });
+      d3d11VisualizerInFlightRef.current = true;
+      void nativeRendererSyncVisualizers(payloads)
+        .then((ok) => {
+          if (!ok) {
+            d3d11VisualizerHadLayersRef.current = false;
+          }
+        })
+        .finally(() => {
+          d3d11VisualizerInFlightRef.current = false;
+        });
     };
 
-    pushFrames(false);
-    const hasAudio = hasVisibleAudioLayer(layers);
-    if (!hasAudio || blackout || masterOpacity <= 0.1) {
+    pushFrames(true);
+    if (!hasActiveNativeVisualizer || masterOutputHidden) {
       return () => {
         cancelled = true;
       };
@@ -1485,9 +1509,8 @@ function VJexaStudio() {
   }, [
     d3d11OutputActive,
     d3d11VisualizerReady,
-    layers,
-    blackout,
-    masterOpacity,
+    hasActiveNativeVisualizer,
+    masterOutputHidden,
     settings.performanceMode,
     engine,
   ]);
@@ -1528,7 +1551,7 @@ function VJexaStudio() {
       );
       if (!activeNativeLayers.some((l) => hasActiveAudioMod(l.audioMod))) return;
 
-      if (activeVideoLayers.length >= 2 || activeNativeImageLayers.length > 0) {
+      if (shouldUseNativeMultiLayer(activeVideoLayers, activeNativeImageLayers, currentLayers)) {
         const sig = JSON.stringify({
           blackout,
           masterOpacity,

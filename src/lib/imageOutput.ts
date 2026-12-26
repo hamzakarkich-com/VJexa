@@ -131,7 +131,14 @@ export function isStaticScene(snapshot: SceneSyncMessage): boolean {
     if (!l.enabled) continue;
     if (l.fadingOut || l.fadeFactor < 0.999) return false;
     if (l.mediaType === 'camera') return false;
-    if (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')) return false;
+    if (
+      l.mediaType === 'audio' &&
+      (l.playing ||
+        l.visualizerConfig?.source === 'mic' ||
+        Boolean(snapshot.visualizerFrames?.[l.id]))
+    ) {
+      return false;
+    }
     if (l.mediaType === 'video' && l.playing && !l.ended) return false;
     if (l.opacity > 0.001 && hasActiveAudioMod(l.audioMod)) return false;
   }

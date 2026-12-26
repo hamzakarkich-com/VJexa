@@ -389,4 +389,92 @@ describe('PreScaledImageCache', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(0);
   });
+
+  it('keeps solo and stacked Live Visualizer scenes live in WebView2 compositor helpers', () => {
+    const vizPausedWithExternalFrame = {
+      id: 'viz-ext',
+      name: 'Track Viz',
+      mediaType: 'audio' as const,
+      sourceUrl: '',
+      zIndex: 2,
+      enabled: true,
+      playing: false,
+      ended: false,
+      opacity: 100,
+      blendMode: 'screen' as const,
+      fadeFactor: 1,
+      loop: false,
+      positionMs: 0,
+      visualizerConfig: {
+        mode: 'waveform' as const,
+        source: 'track' as const,
+        primaryColor: '#2fc4d9',
+        secondaryColor: '#e8a547',
+        sensitivity: 1.2,
+        smoothing: 0.72,
+        thickness: 3,
+        glow: true,
+      },
+    };
+    const imgLayer = {
+      id: 'img-bg',
+      name: 'bg.jpg',
+      mediaType: 'image' as const,
+      sourceUrl: 'file://bg.jpg',
+      zIndex: 1,
+      enabled: true,
+      playing: false,
+      ended: false,
+      opacity: 100,
+      blendMode: 'normal' as const,
+      fadeFactor: 1,
+      loop: false,
+      positionMs: 0,
+    };
+
+    const soloSnap = {
+      type: 'STATE_SNAPSHOT' as const,
+      layers: [vizPausedWithExternalFrame],
+      blackout: false,
+      flashActive: false,
+      audioPulse: 0,
+      masterOpacity: 100,
+      fitMode: 'contain' as const,
+      visualizerFrames: {
+        'viz-ext': { bins: [40, 80], wave: [128, 192], bass: 0.4, mid: 0.2, high: 0.1 },
+      },
+    };
+    expect(getDirectMediaLayerId(soloSnap)).toBeNull();
+    expect(isStaticScene(soloSnap)).toBe(false);
+    expect(isStaticScene({ ...soloSnap, visualizerFrames: undefined })).toBe(true);
+
+    const stackedSnap = {
+      ...soloSnap,
+      layers: [
+        vizPausedWithExternalFrame,
+        imgLayer,
+        {
+          id: 'txt-top',
+          name: 'Label',
+          mediaType: 'text' as const,
+          sourceUrl: '',
+          zIndex: 3,
+          enabled: true,
+          playing: false,
+          ended: false,
+          opacity: 100,
+          blendMode: 'normal' as const,
+          fadeFactor: 1,
+          loop: false,
+          positionMs: 0,
+        },
+      ],
+    };
+    expect(getDirectMediaLayerId(stackedSnap)).toBeNull();
+    const culled = computeVisibleLayers(stackedSnap.layers, 1920, 1080, 'cover', {
+      masterOpacity: 100,
+    });
+    expect(culled.visible.map((l) => l.id)).toEqual(['img-bg', 'viz-ext', 'txt-top']);
+    expect(culled.culledCount).toBe(0);
+  });
 });

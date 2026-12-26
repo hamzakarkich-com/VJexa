@@ -572,7 +572,12 @@ export function RemoteOutputWindow() {
         if (hasAudioModSignal && hasActiveAudioMod(l.audioMod)) {
           return { shouldLoop: true, rvfcTargets: null };
         }
-        if (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')) {
+        if (
+          l.mediaType === 'audio' &&
+          (l.playing ||
+            l.visualizerConfig?.source === 'mic' ||
+            Boolean(snap.visualizerFrames?.[l.id]))
+        ) {
           return { shouldLoop: true, rvfcTargets: null };
         }
         if (l.mediaType === 'video' && l.playing && !l.ended) {
@@ -813,6 +818,12 @@ export function RemoteOutputWindow() {
           if (renderedWithGl) {
             setVisibleCanvas('webgl');
             overlayCacheRef.current?.prune(activeOverlayIds);
+            for (const id of [...lastVizSigRef.current.keys()]) {
+              if (!activeOverlayIds.has(id)) {
+                lastVizSigRef.current.delete(id);
+                vizRevisionRef.current.delete(id);
+              }
+            }
             const drawMs = typeof performance !== 'undefined' ? performance.now() - startMs : 0;
             reportMetrics('webgl', visible.length, cull.culledCount, drawMs);
           }
@@ -1058,6 +1069,12 @@ export function RemoteOutputWindow() {
             vizRevisionRef.current.clear();
           } else {
             overlayCacheRef.current?.prune(activeOverlayIds);
+            for (const id of [...lastVizSigRef.current.keys()]) {
+              if (!activeOverlayIds.has(id)) {
+                lastVizSigRef.current.delete(id);
+                vizRevisionRef.current.delete(id);
+              }
+            }
           }
           const drawMs = typeof performance !== 'undefined' ? performance.now() - startMs : 0;
           reportMetrics('canvas2d', visible.length, cull.culledCount, drawMs);

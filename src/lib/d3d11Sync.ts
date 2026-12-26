@@ -447,6 +447,36 @@ export function buildNativeVisualizerPayloads(
 }
 
 /**
+ * Returns true when the native D3D11 compositor must use its 3-cursor multi-layer
+ * path (rather than the single-video fast path) to keep videos, images, audio
+ * visualizers, and text overlays in exact `zIndex` order.
+ */
+export function shouldUseNativeMultiLayer(
+  activeVideoLayers: ReadonlyArray<Pick<LayerState, 'zIndex'>>,
+  activeNativeImageLayers: ReadonlyArray<unknown>,
+  allLayers: ReadonlyArray<
+    Pick<LayerState, 'enabled' | 'mediaType' | 'opacity' | 'fadeFactor' | 'zIndex' | 'textConfig'>
+  >
+): boolean {
+  if (activeVideoLayers.length >= 2 || activeNativeImageLayers.length > 0) {
+    return true;
+  }
+  if (activeVideoLayers.length === 1) {
+    const videoZ = activeVideoLayers[0].zIndex;
+    return allLayers.some(
+      (l) =>
+        l.enabled &&
+        l.opacity > 0.001 &&
+        l.fadeFactor > 0.001 &&
+        l.zIndex <= videoZ &&
+        (l.mediaType === 'audio' ||
+          (l.mediaType === 'text' && Boolean(normalizeTextConfig(l.textConfig).text.trim())))
+    );
+  }
+  return false;
+}
+
+/**
  * Converts layer effects into the single-layer D3D11 shader payload.
  * NDC Y points up while UI Y points down, so `offsetY` and `rotationDeg` are negated
  * to match Canvas2D and WebGL visually.

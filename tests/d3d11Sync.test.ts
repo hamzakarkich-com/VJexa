@@ -18,6 +18,7 @@ import {
   parseCssHexToRgba01,
   planD3d11Sync,
   shouldSendVisualizerSync,
+  shouldUseNativeMultiLayer,
   type D3d11EffectsPayload,
   type D3d11MediaSnapshot,
 } from '../src/lib/d3d11Sync';
@@ -724,3 +725,98 @@ describe('native DirectWrite text sync contract', () => {
   });
 });
 
+describe('shouldUseNativeMultiLayer and visualizer stacking parity', () => {
+  it('routes single video with overlay at or below its zIndex through D3D11 multi-layer merge', () => {
+    const vid = { zIndex: 2 };
+    const vizBehind = {
+      enabled: true,
+      mediaType: 'audio' as const,
+      opacity: 100,
+      fadeFactor: 1,
+      zIndex: 1,
+    };
+    const vizAbove = { ...vizBehind, zIndex: 3 };
+    const textBehind = {
+      enabled: true,
+      mediaType: 'text' as const,
+      opacity: 100,
+      fadeFactor: 1,
+      zIndex: 2,
+      textConfig: {
+        text: 'LIVE',
+        fontSize: 48,
+        color: '#ffffff',
+        bgColor: '#000000',
+        bgOpacity: 0,
+        align: 'center' as const,
+        position: 'bottom' as const,
+      },
+    };
+    const emptyTextBehind = {
+      ...textBehind,
+      textConfig: { ...textBehind.textConfig, text: '   ' },
+    };
+
+    expect(shouldUseNativeMultiLayer([vid], [], [vizAbove])).toBe(false);
+    expect(shouldUseNativeMultiLayer([vid], [], [vizBehind])).toBe(true);
+    expect(shouldUseNativeMultiLayer([vid], [], [textBehind])).toBe(true);
+    expect(shouldUseNativeMultiLayer([vid], [], [emptyTextBehind])).toBe(false);
+    expect(shouldUseNativeMultiLayer([vid], [], [{ ...vizBehind, enabled: false }])).toBe(false);
+    expect(shouldUseNativeMultiLayer([vid], [], [{ ...vizBehind, opacity: 0 }])).toBe(false);
+    // Solo visualizer (no video/image) does not need decoder pool.
+    expect(shouldUseNativeMultiLayer([], [], [vizBehind])).toBe(false);
+    // 2+ videos or any native static image always uses multi-layer.
+    expect(shouldUseNativeMultiLayer([{ zIndex: 1 }, { zIndex: 2 }], [], [])).toBe(true);
+    expect(shouldUseNativeMultiLayer([], [{}], [])).toBe(true);
+  });
+
+  it('builds solo and z-ordered multi-layer visualizer payloads with safe silent fallbacks', () => {
+    const micViz = {
+      id: 'viz-mic',
+      mediaType: 'audio' as const,
+      enabled: true,
+      zIndex: 4,
+      opacity: 90,
+      fadeFactor: 1,
+      blendMode: 'screen' as const,
+      visualizerConfig: {
+        mode: 'bars' as const,
+        source: 'mic' as const,
+        primaryColor: '#2fc4d9',
+        secondaryColor: '#e8a547',
+        sensitivity: 1.2,
+        smoothing: 0.72,
+        thickness: 3,
+        glow: true,
+      },
+    };
+    const musicViz = {
+      ...micViz,
+      id: 'viz-music',
+      zIndex: 1,
+      opacity: 100,
+      blendMode: 'add' as const,
+      visualizerConfig: { ...micViz.visualizerConfig, mode: 'circle' as const, source: 'track' as const },
+    };
+
+    const solo = buildNativeVisualizerPayloads(
+      [micViz],
+      { 'viz-mic': { bins: [10, 20], wave: [128, 160], bass: 0.5, mid: 0.3, high: 0.2 } },
+      { blackout: false, masterOpacity: 100 }
+    );
+    expect(solo).toHaveLength(1);
+    expect(solo[0].layer_id).toBe('viz-mic');
+    expect(solo[0].opacity).toBeCloseTo(0.9, 5);
+    expect(solo[0].frame.bins).toEqual([10, 20]);
+
+    const stacked = buildNativeVisualizerPayloads(
+      [micViz, musicViz],
+      undefined,
+      { blackout: false, masterOpacity: 50 }
+    );
+    expect(stacked.map((p) => p.layer_id)).toEqual(['viz-music', 'viz-mic']);
+    expect(stacked[0].opacity).toBeCloseTo(0.5, 5);
+    expect(stacked[1].opacity).toBeCloseTo(0.45, 5);
+    expect(stacked[0].frame).toEqual({ bins: [], wave: [], bass: 0, mid: 0, high: 0 });
+  });
+});

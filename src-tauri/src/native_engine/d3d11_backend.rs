@@ -2784,7 +2784,7 @@ mod win_impl {
             }
 
             if !blackout {
-                if self.has_frame {
+                if self.has_frame && params.opacity > 0.0001 {
                     if let Some(ft) = self.frame_tex.as_ref() {
                         self.draw_textured_quad(ft, params)?;
                     }

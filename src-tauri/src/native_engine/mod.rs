@@ -1023,7 +1023,8 @@ impl NativeEngineManager {
         Ok(guard.layer_pool.status())
     }
 
-    /// Shuts down all pooled multi-layer decoders without disturbing the presenter.
+    /// Shuts down all pooled multi-layer decoders without disturbing the presenter
+    /// or independently managed visualizer/text overlay layers.
     pub fn stop_multi_layer_pool(&self) -> Result<(), String> {
         let mut guard = self
             .inner
@@ -1031,11 +1032,8 @@ impl NativeEngineManager {
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         guard.layer_pool.shutdown_all();
         guard.d3d11va_pool.release_all();
-        guard.native_text_specs.clear();
         if let Some(presenter) = guard.presenter.as_ref() {
             let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
-            let _ = presenter.send(PresenterCommand::SetVisualizerLayers(Vec::new()));
-            let _ = presenter.send(PresenterCommand::SetTextLayers(Vec::new()));
         }
         Ok(())
     }
