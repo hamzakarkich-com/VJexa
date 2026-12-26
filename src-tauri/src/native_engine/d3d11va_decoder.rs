@@ -416,7 +416,7 @@ pub mod mf_win {
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
     };
-    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     const DXGI_ERROR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A_0005u32 as i32);
@@ -425,8 +425,8 @@ pub mod mf_win {
 
     #[link(name = "propsys")]
     extern "system" {
-        fn InitPropVariantFromInt64(llval: i64, ppropvar: *mut PROPVARIANT) -> HRESULT;
-        fn PropVariantToInt64(propvarin: *const PROPVARIANT, pllret: *mut i64) -> HRESULT;
+        fn InitPropVariantFromInt64(llval: i64, ppropvar: *mut c_void) -> HRESULT;
+        fn PropVariantToInt64(propvarin: *const c_void, pllret: *mut i64) -> HRESULT;
     }
 
     fn map_mf_hresult(hr: HRESULT) -> HwFallbackReason {
@@ -542,8 +542,11 @@ pub mod mf_win {
             let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
             unsafe {
                 let _ = self.reader.Flush(stream_idx);
-                let mut pos_var = PROPVARIANT::default();
-                let init_hr = InitPropVariantFromInt64(clamped, &mut pos_var);
+                let mut pos_var = Default::default();
+                let init_hr = InitPropVariantFromInt64(
+                    clamped,
+                    std::ptr::addr_of_mut!(pos_var).cast::<c_void>(),
+                );
                 if init_hr.is_err() {
                     return Err(HwFallbackReason::DecoderInitFailed);
                 }
@@ -754,7 +757,10 @@ pub mod mf_win {
             reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
         } {
             let mut raw = 0i64;
-            if unsafe { PropVariantToInt64(&dur_var, &mut raw) }.is_ok() && raw > 0 {
+            if unsafe { PropVariantToInt64(std::ptr::addr_of!(dur_var).cast::<c_void>(), &mut raw) }
+                .is_ok()
+                && raw > 0
+            {
                 duration_100ns = raw;
             }
             let _ = unsafe { PropVariantClear(&mut dur_var) };
