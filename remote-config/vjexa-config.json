@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-26T17:10:33Z",
+  "updatedAt": "2026-12-26T17:39:22Z",
   "updatePolicy": {
-    "recommendedVersion": "0.2.96",
+    "recommendedVersion": "0.2.97",
     "minimumSafeVersion": null,
     "disabledVersions": [],
     "criticalVersions": [],
@@ -26,8 +26,8 @@
   },
   "announcements": [
     {
-      "id": "vjexa-0-2-96-release",
-      "title": "VJexa 0.2.96",
+      "id": "vjexa-0-2-97-release",
+      "title": "VJexa 0.2.97",
       "message": "A new stable update of VJexa is available with the latest improvements, fixes, and performance enhancements.",
       "date": "2026-12-26",
       "severity": "feature",
