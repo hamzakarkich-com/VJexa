@@ -41,35 +41,14 @@ for (const perm of permissions) {
 }
 fs.writeFileSync(manifestPath, manifest, 'utf8');
 
-// 2. Patch app/build.gradle versionName, versionCode, and release signing config hooks
+// 2. Patch app/build.gradle versionName and versionCode (signing handled cleanly by sign-android-release action)
 const gradlePath = 'android/app/build.gradle';
 let gradle = fs.readFileSync(gradlePath, 'utf8');
 
 gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
 gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${buildVer}"`);
 
-if (!gradle.includes('SIGNING_KEY_FILE')) {
-  gradle = gradle.replace(
-    /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
-    '$1\n            if (System.getenv("SIGNING_KEY_FILE")) {\n                signingConfig signingConfigs.release\n            }'
-  );
-
-  const signingBlock = [
-    '    signingConfigs {',
-    '        release {',
-    '            if (System.getenv("SIGNING_KEY_FILE")) {',
-    '                storeFile file(System.getenv("SIGNING_KEY_FILE"))',
-    '                storePassword System.getenv("KEY_STORE_PASSWORD")',
-    '                keyAlias System.getenv("KEY_ALIAS")',
-    '                keyPassword System.getenv("KEY_PASSWORD")',
-    '            }',
-    '        }',
-    '    }',
-    '',
-  ].join('\n');
-
-  gradle = gradle.replace('buildTypes {', `${signingBlock}\n    buildTypes {`);
-}
-
 fs.writeFileSync(gradlePath, gradle, 'utf8');
-console.log(`Patched Android manifest & build.gradle (versionName=${buildVer}, versionCode=${versionCode})`);
+console.log(
+  `Patched Android manifest & build.gradle (versionName=${buildVer}, versionCode=${versionCode})`
+);

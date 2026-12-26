@@ -17,6 +17,8 @@ on:
       - "index.html"
       - "package.json"
       - "package-lock.json"
+      - "scripts/patch-android.mjs"
+      - "scripts/optimize-android-bundle.mjs"
       - ".github/workflows/android.yml"
     tags:
       - "v*.*.*"
@@ -27,6 +29,8 @@ on:
       - "capacitor.config.ts"
       - "src/components/MobileStudio.tsx"
       - "src/lib/remoteProtocol.ts"
+      - "scripts/patch-android.mjs"
+      - "scripts/optimize-android-bundle.mjs"
       - ".github/workflows/android.yml"
   workflow_dispatch:
     inputs:
@@ -65,13 +69,14 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Set up Java 21
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
 
       - name: Configure Android SDK
         run: |
@@ -93,16 +98,12 @@ jobs:
           MAJOR_MINOR="$(echo "$BASE_VER" | awk -F. '{print $1"."$2}')"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             BUILD_VER="${GITHUB_REF_NAME#v}"
-            IS_TAG="true"
           else
             BUILD_VER="${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
-            IS_TAG="false"
           fi
           VERSION_CODE="${GITHUB_RUN_NUMBER}"
-          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
           echo "build_ver=${BUILD_VER}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
           echo "Android versionName=${BUILD_VER} | versionCode=${VERSION_CODE}"
 
       - name: Type check
@@ -118,18 +119,33 @@ jobs:
             VITE_APP_BUILD_NUMBER="${BUILD_RUN_NUMBER}" npm run build
           fi
 
-      - name: Sync Capacitor Android project
+      - name: Add Android platform
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
           fi
-          npx cap sync android
 
-      - name: Update manifest, permissions, and version
+      - name: Generate app icons and splash screen
+        run: |
+          mkdir -p assets
+          npx -y sharp-cli --input public/assets/logo.png --output assets/icon-only.png resize 1024 1024
+          npx -y sharp-cli --input public/assets/logo.png --output assets/icon-foreground.png resize 1024 1024
+          npx -y sharp-cli --input public/assets/logo.png --output assets/icon-background.png resize 1024 1024
+          npx -y sharp-cli --input public/assets/logo.png --output assets/splash.png resize 2732 2732 --fit contain --background "#0d0f12"
+          npx -y @capacitor/assets generate --android --iconBackgroundColor "#15171b" --splashBackgroundColor "#0d0f12" || echo "Icon generation skipped"
+
+      - name: Sync and optimize Android bundle
         env:
           BUILD_VER: ${{ steps.ver.outputs.build_ver }}
           VERSION_CODE: ${{ steps.ver.outputs.version_code }}
-        run: node scripts/patch-android.mjs
+        run: |
+          npx cap sync android
+          node scripts/patch-android.mjs
+          node scripts/optimize-android-bundle.mjs
+
+      - name: Make gradlew executable
+        working-directory: android
+        run: chmod +x ./gradlew
 
       - name: Check signing secrets availability
         id: signing
@@ -140,53 +156,68 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
         run: |
-          if [ -n "$SIGNING_KEY" ] && [ -n "$KEY_STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+          if [ -n "${SIGNING_KEY//[[:space:]]/}" ] && [ -n "$KEY_STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "can_sign=true" >> "$GITHUB_OUTPUT"
           else
             echo "can_sign=false" >> "$GITHUB_OUTPUT"
-            echo "Signing secrets not configured yet; building Debug APK only."
+            echo "::warning::Signing secrets not configured yet; building debug APK only."
           fi
-          if [ -n "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" ]; then
+          if [ -n "${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON//[[:space:]]/}" ]; then
             echo "has_play_json=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_play_json=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::GOOGLE_PLAY_SERVICE_ACCOUNT_JSON secret missing or empty; skipping Play upload."
           fi
 
-      - name: Decode signing keystore
+      - name: Build release APK and AAB
         if: steps.signing.outputs.can_sign == 'true'
-        env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-        run: |
-          printf '%s' "$SIGNING_KEY" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/vjexa-release.jks"
-          echo "SIGNING_KEY_FILE=$RUNNER_TEMP/vjexa-release.jks" >> "$GITHUB_ENV"
-
-      - name: Build signed release APK and AAB
-        if: steps.signing.outputs.can_sign == 'true'
-        env:
-          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         working-directory: android
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleRelease bundleRelease --no-daemon
+        run: ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Sign release APK
+        if: steps.signing.outputs.can_sign == 'true'
+        id: sign_apk
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: android/app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
+          alias: ${{ secrets.KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+        env:
+          BUILD_TOOLS_VERSION: "34.0.0"
+
+      - name: Sign release AAB
+        if: steps.signing.outputs.can_sign == 'true'
+        id: sign_aab
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: android/app/build/outputs/bundle/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
+          alias: ${{ secrets.KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+        env:
+          BUILD_TOOLS_VERSION: "34.0.0"
 
       - name: Build debug APK
         if: steps.signing.outputs.can_sign != 'true'
         working-directory: android
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon
 
       - name: Stage APK and AAB packages
         env:
           BUILD_VER: ${{ steps.ver.outputs.build_ver }}
           CAN_SIGN: ${{ steps.signing.outputs.can_sign }}
+          SIGNED_APK: ${{ steps.sign_apk.outputs.signedReleaseFile }}
+          SIGNED_AAB: ${{ steps.sign_aab.outputs.signedReleaseFile }}
         run: |
           mkdir -p out/android
           if [ "$CAN_SIGN" = "true" ]; then
-            cp android/app/build/outputs/apk/release/app-release.apk "out/android/VJexa-${BUILD_VER}.apk"
-            cp android/app/build/outputs/bundle/release/app-release.aab "out/android/VJexa-${BUILD_VER}.aab"
+            cp "$SIGNED_APK" "out/android/VJexa-${BUILD_VER}.apk"
+            cp "$SIGNED_AAB" "out/android/VJexa-${BUILD_VER}.aab"
+            keytool -printcert -jarfile "out/android/VJexa-${BUILD_VER}.apk" > out/android/sha-fingerprint.txt || true
+            grep -i "SHA256:" out/android/sha-fingerprint.txt || true
           else
             cp android/app/build/outputs/apk/debug/app-debug.apk "out/android/VJexa-${BUILD_VER}-debug.apk"
           fi
@@ -229,7 +260,3 @@ jobs:
           tag_name: ${{ github.ref_name }}
           files: out/android/*.apk
           fail_on_unmatched_files: false
-
-      - name: Remove temporary keystore
-        if: always()
-        run: rm -f "$RUNNER_TEMP/vjexa-release.jks"
