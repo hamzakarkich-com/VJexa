@@ -1371,6 +1371,14 @@ fn native_renderer_sync_visualizers(
 }
 
 #[tauri::command]
+fn native_renderer_sync_text_layers(
+    state: tauri::State<'_, NativeEngineManager>,
+    layers: Vec<native_engine::text_overlay_dwrite::NativeTextOverlayLayer>,
+) -> Result<bool, String> {
+    state.sync_native_text_layers(layers)
+}
+
+#[tauri::command]
 fn native_renderer_open_output(
     app: AppHandle,
     state: tauri::State<'_, NativeEngineManager>,
@@ -1561,6 +1569,14 @@ fn get_d3d11va_pool_status(
 }
 
 #[tauri::command]
+fn native_renderer_set_loop_mode(
+    state: tauri::State<'_, NativeEngineManager>,
+    mode: native_engine::d3d11va_decoder::LoopMode,
+) -> Result<(), String> {
+    state.set_native_loop_mode(mode)
+}
+
+#[tauri::command]
 fn get_native_text_status(
     state: tauri::State<'_, NativeEngineManager>,
 ) -> native_engine::text_overlay_dwrite::TextRasterizerStatus {
@@ -1636,6 +1652,7 @@ pub fn run() {
             native_engine_multi_layer_status,
             native_engine_stop_layers,
             native_renderer_sync_visualizers,
+            native_renderer_sync_text_layers,
             native_renderer_open_output,
             native_renderer_close_output,
             native_renderer_status,
@@ -1650,6 +1667,7 @@ pub fn run() {
             native_audio_open,
             native_audio_control,
             native_audio_stop,
+            native_renderer_set_loop_mode,
             get_d3d11va_pool_status,
             get_native_text_status,
         ])

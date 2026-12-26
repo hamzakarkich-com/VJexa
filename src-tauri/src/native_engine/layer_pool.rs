@@ -9,11 +9,13 @@
 //! - Layers requiring WebView2 compositing (`text`, `camera`, `audio`) are flagged
 //!   explicitly without silently dropping them.
 
+use super::audio_pipeline::NativeTextOverlaySpec;
 use super::d3d11_backend::LayerRenderParams;
 use super::d3d11_renderer::blend_mode_shader_id;
 use super::decoder::{DecoderCommand, DecoderWorker};
 use super::image_loader::{is_supported_static_image_ext, ImageFrameCache};
 use super::queue::{DecodedFrame, DecodedFrameQueue};
+use super::text_overlay_dwrite::is_native_text_supported;
 use super::GpuClass;
 use crate::playback::{EngineSnapshot, NativeLayerState};
 use serde::{Deserialize, Serialize};
@@ -107,6 +109,8 @@ pub struct MultiLayerPoolStatus {
     pub cached_image_bytes: usize,
     #[serde(default)]
     pub active_audio_layers: usize,
+    #[serde(default)]
+    pub active_text_layers: usize,
     pub deduplicated_layers: usize,
     pub skipped_over_budget: usize,
     pub evicted_decoders: usize,
@@ -229,6 +233,32 @@ impl SourceDecoderPool {
         prefer_hw: bool,
         visualizer_shader_ready: bool,
     ) -> (Vec<NativeLayerBinding>, MultiLayerPoolStatus) {
+        self.sync_snapshot_with_capabilities(
+            snap,
+            max_frames_per_decoder,
+            max_bytes_per_decoder,
+            app_managed_dir,
+            prefer_hw,
+            visualizer_shader_ready,
+            false,
+            None,
+        )
+    }
+
+    /// Reconciles active decoders with `snap` while factoring in both D3D11 visualizer
+    /// shader readiness and native DirectWrite text rasterizer readiness/specs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_snapshot_with_capabilities(
+        &mut self,
+        snap: &EngineSnapshot,
+        max_frames_per_decoder: usize,
+        max_bytes_per_decoder: usize,
+        app_managed_dir: Option<&PathBuf>,
+        prefer_hw: bool,
+        visualizer_shader_ready: bool,
+        native_text_ready: bool,
+        text_specs: Option<&HashMap<String, NativeTextOverlaySpec>>,
+    ) -> (Vec<NativeLayerBinding>, MultiLayerPoolStatus) {
         let mut enabled_layers: Vec<&NativeLayerState> =
             snap.layers.iter().filter(|l| l.enabled).collect();
         enabled_layers.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.id.cmp(&b.id)));
@@ -239,18 +269,45 @@ impl SourceDecoderPool {
         let mut image_layers: Vec<(&NativeLayerState, String, Arc<DecodedFrame>, u64)> =
             Vec::new();
         let mut active_audio_layers = 0usize;
+        let mut active_text_layers = 0usize;
         let mut active_image_keys: HashSet<String> = HashSet::new();
         let mut image_ref_counts: HashMap<String, usize> = HashMap::new();
         let mut desired: HashMap<String, DesiredSourceMeta> = HashMap::new();
 
         for layer in enabled_layers {
-            if layer.media_type == "camera" || layer.media_type == "text" {
+            if layer.media_type == "camera" {
                 requires_webview2_overlay = true;
                 if fallback_reason.is_none() {
                     fallback_reason = Some(format!(
-                        "Layer '{}' ({}) requires WebView2 overlay compositing.",
-                        layer.name, layer.media_type
+                        "Layer '{}' (camera) requires WebView2 overlay compositing.",
+                        layer.name
                     ));
+                }
+                continue;
+            }
+            if layer.media_type == "text" {
+                let supported = native_text_ready
+                    && text_specs
+                        .and_then(|specs| specs.get(&layer.id))
+                        .map(is_native_text_supported)
+                        .unwrap_or(false);
+                if supported {
+                    active_text_layers = active_text_layers.saturating_add(1);
+                } else {
+                    requires_webview2_overlay = true;
+                    if fallback_reason.is_none() {
+                        let reason = if !native_text_ready {
+                            "native DirectWrite text rasterizer unavailable"
+                        } else if text_specs.and_then(|s| s.get(&layer.id)).is_none() {
+                            "missing native text overlay specification"
+                        } else {
+                            "text overlay spec not eligible for native rasterization"
+                        };
+                        fallback_reason = Some(format!(
+                            "Layer '{}' (text) requires WebView2 overlay ({}).",
+                            layer.name, reason
+                        ));
+                    }
                 }
                 continue;
             }
@@ -489,6 +546,7 @@ impl SourceDecoderPool {
             cached_images: self.image_cache.len(),
             cached_image_bytes: self.image_cache.total_bytes(),
             active_audio_layers,
+            active_text_layers,
             deduplicated_layers,
             skipped_over_budget,
             evicted_decoders,
@@ -849,6 +907,68 @@ mod tests {
         );
         assert!(st_txt.requires_webview2_overlay);
         assert_eq!(st_txt.active_audio_layers, 1);
+        assert_eq!(st_txt.active_text_layers, 0);
         assert!(st_txt.fallback_reason.is_some());
+    }
+
+    #[test]
+    fn text_overlay_contract_honestly_gates_native_directwrite_support() {
+        let mut pool = SourceDecoderPool::new(4);
+        let text = make_layer("txt1", "text://1", "text", 3);
+        let snap = make_snapshot(vec![text], false);
+
+        let mut specs = HashMap::new();
+        specs.insert(
+            "txt1".to_string(),
+            NativeTextOverlaySpec {
+                layer_id: "txt1".to_string(),
+                text: "VJexa مرحبا".to_string(),
+                ..NativeTextOverlaySpec::default()
+            },
+        );
+
+        // Runtime unavailable (e.g. default CI or COM failure) -> always WebView2 fallback.
+        let (_, st_unavail) = pool.sync_snapshot_with_capabilities(
+            &snap,
+            2,
+            1024,
+            None,
+            false,
+            true,
+            false,
+            Some(&specs),
+        );
+        assert!(st_unavail.requires_webview2_overlay);
+        assert_eq!(st_unavail.active_text_layers, 0);
+        assert!(st_unavail.fallback_reason.is_some());
+
+        // Missing spec -> always WebView2 fallback even if rasterizer reports ready.
+        let (_, st_missing_spec) = pool.sync_snapshot_with_capabilities(
+            &snap,
+            2,
+            1024,
+            None,
+            false,
+            true,
+            true,
+            None,
+        );
+        assert!(st_missing_spec.requires_webview2_overlay);
+        assert_eq!(st_missing_spec.active_text_layers, 0);
+
+        // With spec present, outcome matches compiled DirectWrite feature honestly.
+        let (_, st_with_spec) = pool.sync_snapshot_with_capabilities(
+            &snap,
+            2,
+            1024,
+            None,
+            false,
+            true,
+            true,
+            Some(&specs),
+        );
+        let expect_native = cfg!(all(windows, feature = "native-directwrite"));
+        assert_eq!(!st_with_spec.requires_webview2_overlay, expect_native);
+        assert_eq!(st_with_spec.active_text_layers, usize::from(expect_native));
     }
 }

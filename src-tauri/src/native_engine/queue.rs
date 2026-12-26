@@ -18,20 +18,43 @@ pub enum PixelFormat {
     Bgra8,
     /// Packed 32-bit RGBA.
     Rgba8,
+    /// Block-compressed DXT1 / `DXGI_FORMAT_BC1_UNORM` (HAP RGB, 8 bytes per 4×4 block).
+    HapBc1,
+    /// Block-compressed DXT5 / `DXGI_FORMAT_BC3_UNORM` (HAP Alpha, 16 bytes per 4×4 block).
+    HapBc3,
+    /// Block-compressed DXT5 YCoCg / `DXGI_FORMAT_BC3_UNORM` (HAP Q, decoded via HLSL).
+    HapYcocg,
 }
 
 impl PixelFormat {
     /// Estimates tight byte size for a frame of the given dimensions.
     pub fn expected_byte_len(self, width: u32, height: u32) -> Option<usize> {
-        let pixels = (width as u64).checked_mul(height as u64)?;
         let bytes = match self {
             Self::Nv12 | Self::Yuv420p => {
                 // 12 bits per pixel (Y plane + half-res UV planes), rounded up.
+                let pixels = (width as u64).checked_mul(height as u64)?;
                 pixels.checked_mul(3)?.checked_add(1)? / 2
             }
-            Self::Bgra8 | Self::Rgba8 => pixels.checked_mul(4)?,
+            Self::Bgra8 | Self::Rgba8 => {
+                let pixels = (width as u64).checked_mul(height as u64)?;
+                pixels.checked_mul(4)?
+            }
+            Self::HapBc1 => {
+                let bx = (width as u64).checked_add(3)? / 4;
+                let by = (height as u64).checked_add(3)? / 4;
+                bx.checked_mul(by)?.checked_mul(8)?
+            }
+            Self::HapBc3 | Self::HapYcocg => {
+                let bx = (width as u64).checked_add(3)? / 4;
+                let by = (height as u64).checked_add(3)? / 4;
+                bx.checked_mul(by)?.checked_mul(16)?
+            }
         };
         usize::try_from(bytes).ok()
+    }
+
+    pub fn is_block_compressed(self) -> bool {
+        matches!(self, Self::HapBc1 | Self::HapBc3 | Self::HapYcocg)
     }
 }
 
@@ -973,6 +996,11 @@ mod tests {
         assert_eq!(PixelFormat::Yuv420p.expected_byte_len(1280, 720), Some(1_382_400));
         assert_eq!(PixelFormat::Bgra8.expected_byte_len(1920, 1080), Some(8_294_400));
         assert_eq!(PixelFormat::Rgba8.expected_byte_len(640, 360), Some(921_600));
+        assert_eq!(PixelFormat::HapBc1.expected_byte_len(1920, 1080), Some(480 * 270 * 8));
+        assert_eq!(PixelFormat::HapBc3.expected_byte_len(1920, 1080), Some(480 * 270 * 16));
+        assert_eq!(PixelFormat::HapYcocg.expected_byte_len(1920, 1080), Some(480 * 270 * 16));
+        assert!(PixelFormat::HapBc1.is_block_compressed());
+        assert!(!PixelFormat::Bgra8.is_block_compressed());
     }
 
     #[test]

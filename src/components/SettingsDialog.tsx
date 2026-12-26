@@ -636,15 +636,22 @@ export function SettingsDialog({
                       </p>
                     )}
                     {spoutReady && draftSettings.spoutEnabled && (
-                      <input
-                        type="text"
-                        maxLength={64}
-                        aria-label="Spout2 sender name"
-                        placeholder="VJexa Output"
-                        value={draftSettings.spoutSenderName ?? 'VJexa Output'}
-                        onChange={(e) => syncExternalIo({ spoutSenderName: e.target.value })}
-                        className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
-                      />
+                      <>
+                        <input
+                          type="text"
+                          maxLength={64}
+                          aria-label="Spout2 sender name"
+                          placeholder="VJexa Output"
+                          value={draftSettings.spoutSenderName ?? 'VJexa Output'}
+                          onChange={(e) => syncExternalIo({ spoutSenderName: e.target.value })}
+                          className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
+                        />
+                        {externalIoStatus?.spout_error && (
+                          <p className="pl-1 text-[10px] text-amber-400">
+                            {externalIoStatus.spout_error}
+                          </p>
+                        )}
+                      </>
                     )}
                   </div>
 
@@ -673,15 +680,22 @@ export function SettingsDialog({
                       </p>
                     )}
                     {ndiReady && draftSettings.ndiEnabled && (
-                      <input
-                        type="text"
-                        maxLength={64}
-                        aria-label="NDI sender name"
-                        placeholder="VJexa Output"
-                        value={draftSettings.ndiSenderName ?? 'VJexa Output'}
-                        onChange={(e) => syncExternalIo({ ndiSenderName: e.target.value })}
-                        className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
-                      />
+                      <>
+                        <input
+                          type="text"
+                          maxLength={64}
+                          aria-label="NDI sender name"
+                          placeholder="VJexa Output"
+                          value={draftSettings.ndiSenderName ?? 'VJexa Output'}
+                          onChange={(e) => syncExternalIo({ ndiSenderName: e.target.value })}
+                          className="w-full rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 text-[12px] text-vj-text focus:border-vj-primary focus:outline-none"
+                        />
+                        {externalIoStatus?.ndi_error && (
+                          <p className="pl-1 text-[10px] text-amber-400">
+                            {externalIoStatus.ndi_error}
+                          </p>
+                        )}
+                      </>
                     )}
                   </div>
                 </>

@@ -50,12 +50,20 @@ impl BenchmarkConfig {
 pub struct BenchmarkReport {
     pub config: BenchmarkConfig,
     pub sample_count: usize,
+    #[serde(default)]
+    pub target_frame_budget_ms: f64,
+    #[serde(default)]
+    pub min_frame_ms: f64,
     pub avg_frame_ms: f64,
     pub p95_frame_ms: f64,
     pub p99_frame_ms: f64,
     pub max_frame_ms: f64,
     pub dropped_frames: usize,
     pub estimated_vram_bytes: u64,
+    #[serde(default)]
+    pub estimated_vram_mb: f64,
+    #[serde(default)]
+    pub soak_mode: String,
     pub passed_frame_budget: bool,
 }
 
@@ -85,6 +93,16 @@ pub fn compute_percentile_ms(sorted: &[f64], p: f64) -> f64 {
 
 /// Builds a `BenchmarkReport` directly from measured frame-time milliseconds.
 pub fn summarize_samples(cfg: &BenchmarkConfig, raw_samples_ms: &[f64]) -> BenchmarkReport {
+    summarize_samples_with_mode(cfg, raw_samples_ms, "cpu_fft_mapping_only")
+}
+
+/// Builds a `BenchmarkReport` with an explicit execution mode label so CPU-only
+/// microbenchmarks are never confused with full physical GPU compositor runs.
+pub fn summarize_samples_with_mode(
+    cfg: &BenchmarkConfig,
+    raw_samples_ms: &[f64],
+    soak_mode: &str,
+) -> BenchmarkReport {
     let mut samples: Vec<f64> = raw_samples_ms
         .iter()
         .copied()
@@ -95,21 +113,28 @@ pub fn summarize_samples(cfg: &BenchmarkConfig, raw_samples_ms: &[f64]) -> Bench
     let budget_ms = cfg.target_frame_budget_ms();
     let count = samples.len();
     let sum: f64 = samples.iter().sum();
+    let min = samples.first().copied().unwrap_or(0.0);
     let avg = if count > 0 { sum / count as f64 } else { 0.0 };
     let p95 = compute_percentile_ms(&samples, 0.95);
     let p99 = compute_percentile_ms(&samples, 0.99);
     let max = samples.last().copied().unwrap_or(0.0);
     let dropped = samples.iter().filter(|&&v| v > budget_ms).count();
+    let estimated_vram_bytes = estimate_scenario_vram_bytes(cfg);
+    let estimated_vram_mb = estimated_vram_bytes as f64 / (1024.0 * 1024.0);
 
     BenchmarkReport {
         config: cfg.clone(),
         sample_count: count,
+        target_frame_budget_ms: budget_ms,
+        min_frame_ms: min,
         avg_frame_ms: avg,
         p95_frame_ms: p95,
         p99_frame_ms: p99,
         max_frame_ms: max,
         dropped_frames: dropped,
-        estimated_vram_bytes: estimate_scenario_vram_bytes(cfg),
+        estimated_vram_bytes,
+        estimated_vram_mb,
+        soak_mode: soak_mode.to_string(),
         passed_frame_budget: count > 0 && p95 <= budget_ms,
     }
 }
@@ -124,10 +149,26 @@ mod tests {
         let samples = [4.0, 5.0, 6.0, 8.0, 12.0, 18.0];
         let report = summarize_samples(&cfg, &samples);
         assert_eq!(report.sample_count, 6);
+        assert_eq!(report.min_frame_ms, 4.0);
         assert_eq!(report.dropped_frames, 1); // 18.0 > 16.667 ms
         assert_eq!(report.max_frame_ms, 18.0);
+        assert!((report.target_frame_budget_ms - (1000.0 / 60.0)).abs() < 1e-6);
         assert!(!report.passed_frame_budget);
         assert!(report.estimated_vram_bytes > 50 * 1024 * 1024);
+        assert!((report.estimated_vram_mb - (report.estimated_vram_bytes as f64 / (1024.0 * 1024.0))).abs() < 1e-6);
+        assert_eq!(report.soak_mode, "cpu_fft_mapping_only");
+    }
+
+    #[test]
+    fn handles_budget_boundary_and_custom_soak_mode() {
+        let cfg = BenchmarkConfig::soak_4x_1080p60();
+        let budget = cfg.target_frame_budget_ms();
+        let report = summarize_samples_with_mode(&cfg, &[budget, budget, budget], "d3d11_gpu_soak");
+        assert_eq!(report.dropped_frames, 0);
+        assert!(report.passed_frame_budget);
+        assert_eq!(report.soak_mode, "d3d11_gpu_soak");
+        assert_eq!(report.min_frame_ms, budget);
+        assert_eq!(report.max_frame_ms, budget);
     }
 
     #[test]
@@ -135,6 +176,8 @@ mod tests {
         let cfg = BenchmarkConfig::soak_4x_1080p60();
         let report = summarize_samples(&cfg, &[f64::NAN, -1.0, f64::INFINITY]);
         assert_eq!(report.sample_count, 0);
+        assert_eq!(report.min_frame_ms, 0.0);
+        assert_eq!(report.max_frame_ms, 0.0);
         assert!(!report.passed_frame_budget);
     }
 
@@ -164,7 +207,24 @@ mod tests {
             }
         }
 
-        let report = summarize_samples(&cfg, &samples);
+        // Note: This harness currently exercises the CPU FFT + output mapping path only;
+        // full GPU compositor/D3D11VA timings must be captured on physical Windows GPU hardware.
+        let report = summarize_samples_with_mode(&cfg, &samples, "cpu_fft_mapping_only");
+        println!(
+            "SOAK SUMMARY [{}]: n={} min={:.3}ms avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms dropped={}/{} budget={:.3}ms est_vram={:.2}MB passed={}",
+            report.soak_mode,
+            report.sample_count,
+            report.min_frame_ms,
+            report.avg_frame_ms,
+            report.p95_frame_ms,
+            report.p99_frame_ms,
+            report.max_frame_ms,
+            report.dropped_frames,
+            report.sample_count,
+            report.target_frame_budget_ms,
+            report.estimated_vram_mb,
+            report.passed_frame_budget,
+        );
         println!(
             "{}",
             serde_json::to_string_pretty(&report).expect("serialize benchmark report")

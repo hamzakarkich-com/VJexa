@@ -202,8 +202,11 @@ struct ManagerInner {
     external_io: video_io::ExternalVideoIoConfig,
     native_audio: native_audio_backend::NativeAudioController,
     d3d11va_pool: d3d11va_decoder::D3d11vaDecoderPool,
+    native_text_specs: std::collections::HashMap<String, audio_pipeline::NativeTextOverlaySpec>,
     last_playing: bool,
     last_loop_enabled: bool,
+    last_loop_mode: d3d11va_decoder::LoopMode,
+    last_device_lost_recoveries: u32,
     last_speed: f64,
     last_blackout: Option<bool>,
     last_fit_cover: Option<bool>,
@@ -239,8 +242,11 @@ impl NativeEngineManager {
                 external_io: video_io::ExternalVideoIoConfig::default(),
                 native_audio: native_audio_backend::NativeAudioController::new(),
                 d3d11va_pool: d3d11va_decoder::D3d11vaDecoderPool::for_gpu(config.gpu_class),
+                native_text_specs: std::collections::HashMap::new(),
                 last_playing: false,
                 last_loop_enabled: false,
+                last_loop_mode: d3d11va_decoder::LoopMode::Forward,
+                last_device_lost_recoveries: 0,
                 last_speed: 1.0,
                 last_blackout: None,
                 last_fit_cover: None,
@@ -438,12 +444,15 @@ impl NativeEngineManager {
         let last_blackout = guard.last_blackout;
         let last_fit_cover = guard.last_fit_cover;
         let last_output_mapping = guard.last_output_mapping.clone();
+        let last_loop_mode = guard.last_loop_mode;
+        let external_io_cfg = guard.external_io.clone();
         let presenter = guard
             .presenter
             .as_ref()
             .ok_or_else(|| "D3D11 presenter failed to initialize".to_string())?;
         presenter.send(PresenterCommand::SetComputeMode(compute_mode))?;
         presenter.send(PresenterCommand::SetFrameSource(frame_src))?;
+        let _ = presenter.send(PresenterCommand::SetLoopMode(last_loop_mode));
         if let Some(blackout) = last_blackout {
             let _ = presenter.send(PresenterCommand::SetBlackout(blackout));
         }
@@ -451,6 +460,7 @@ impl NativeEngineManager {
             let _ = presenter.send(PresenterCommand::SetFitCover(cover));
         }
         let _ = presenter.send(PresenterCommand::SetOutputMapping(last_output_mapping));
+        let _ = presenter.send(PresenterCommand::SetExternalVideoIo(external_io_cfg));
         presenter.send(PresenterCommand::OpenOutput {
             x,
             y,
@@ -471,6 +481,12 @@ impl NativeEngineManager {
         guard.config.compute_mode = mode;
         guard.config.prefer_hw_decode = mode.prefer_hw_decode(guard.config.gpu_class);
         let hw = guard.config.prefer_hw_decode;
+
+        if matches!(mode, ComputeMode::Cpu) {
+            guard.d3d11va_pool.reconfigure_for_gpu(GpuClass::Software);
+        } else {
+            guard.d3d11va_pool.reconfigure_for_gpu(guard.config.gpu_class);
+        }
 
         if let Some(presenter) = guard.presenter.as_ref() {
             let _ = presenter.send(PresenterCommand::SetComputeMode(mode));
@@ -544,11 +560,7 @@ impl NativeEngineManager {
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
-        let safe_speed = if speed.is_finite() {
-            speed.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
+        let safe_speed = d3d11va_decoder::clamp_playback_speed(speed);
         guard.last_playing = playing;
         guard.last_speed = safe_speed;
         if let Some(presenter) = guard.presenter.as_ref() {
@@ -559,6 +571,31 @@ impl NativeEngineManager {
             })?;
         }
         Ok(())
+    }
+
+    /// Updates the active playback `LoopMode` (`Once`, `Forward`, `Reverse`, `Bounce`)
+    /// and forwards it to the D3D11 presenter.
+    pub fn set_native_loop_mode(&self, mode: d3d11va_decoder::LoopMode) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        guard.last_loop_mode = mode;
+        guard.last_loop_enabled = !matches!(mode, d3d11va_decoder::LoopMode::Once);
+        if let Some(presenter) = guard.presenter.as_ref() {
+            presenter.send(PresenterCommand::SetLoopMode(mode))?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_d3d11va_device_loss(guard: &mut ManagerInner) {
+        if let Some(presenter) = guard.presenter.as_ref() {
+            let rs = presenter.status();
+            if rs.device_lost_recoveries > guard.last_device_lost_recoveries {
+                guard.last_device_lost_recoveries = rs.device_lost_recoveries;
+                guard.d3d11va_pool.record_device_lost();
+            }
+        }
     }
 
     pub fn set_native_blackout(&self, blackout: bool) -> Result<(), String> {
@@ -711,7 +748,13 @@ impl NativeEngineManager {
             }
             DecoderCommand::SetLoop { enabled } => {
                 guard.last_loop_enabled = *enabled;
-                None
+                let mode = if *enabled {
+                    d3d11va_decoder::LoopMode::Forward
+                } else {
+                    d3d11va_decoder::LoopMode::Once
+                };
+                guard.last_loop_mode = mode;
+                Some(PresenterCommand::SetLoopMode(mode))
             }
             DecoderCommand::Play => {
                 guard.last_playing = true;
@@ -728,9 +771,7 @@ impl NativeEngineManager {
                 })
             }
             DecoderCommand::SetSpeed { speed } => {
-                if speed.is_finite() {
-                    guard.last_speed = speed.clamp(0.25, 4.0);
-                }
+                guard.last_speed = d3d11va_decoder::clamp_playback_speed(*speed);
                 Some(PresenterCommand::SetPlaybackState {
                     playing: guard.last_playing,
                     speed: guard.last_speed,
@@ -825,10 +866,13 @@ impl NativeEngineManager {
             worker.shutdown();
         }
         guard.layer_pool.shutdown_all();
+        guard.d3d11va_pool.release_all();
         guard.texture_pool.clear();
+        guard.native_text_specs.clear();
         if let Some(presenter) = guard.presenter.as_ref() {
             let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
             let _ = presenter.send(PresenterCommand::SetVisualizerLayers(Vec::new()));
+            let _ = presenter.send(PresenterCommand::SetTextLayers(Vec::new()));
         }
         Ok(())
     }
@@ -845,6 +889,7 @@ impl NativeEngineManager {
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
+        Self::reconcile_d3d11va_device_loss(&mut guard);
         let max_frames = guard.config.max_queued_frames;
         let max_bytes = guard.config.max_queue_bytes;
         let managed_dir = guard.app_managed_dir.clone();
@@ -856,13 +901,23 @@ impl NativeEngineManager {
                 .as_ref()
                 .map(|p| p.status().visualizer_shader_ready)
                 .unwrap_or(false);
-        let (bindings, status) = guard.layer_pool.sync_snapshot_with_visualizer(
+        let native_text_ready = guard.config.preferred_backend
+            == EngineBackend::NativeFfmpegD3d11
+            && guard
+                .presenter
+                .as_ref()
+                .map(|p| p.status().text_rasterizer_ready)
+                .unwrap_or(false);
+        let text_specs = guard.native_text_specs.clone();
+        let (bindings, status) = guard.layer_pool.sync_snapshot_with_capabilities(
             snap,
             max_frames,
             max_bytes,
             managed_dir.as_ref(),
             prefer_hw,
             visualizer_shader_ready,
+            native_text_ready,
+            Some(&text_specs),
         );
         let cover = snap.fit_mode == "cover";
         let has_presenter = if let Some(presenter) = guard.presenter.as_ref() {
@@ -909,6 +964,35 @@ impl NativeEngineManager {
         Ok(true)
     }
 
+    /// Updates declarative text overlay specs and pushes eligible layers to the
+    /// DirectWrite/Direct2D LRU GPU cache on the D3D11 presenter thread.
+    /// Returns `Ok(false)` when DirectWrite is disabled or unavailable so the
+    /// caller keeps WebView2 overlay fallback active.
+    pub fn sync_native_text_layers(
+        &self,
+        layers: Vec<text_overlay_dwrite::NativeTextOverlayLayer>,
+    ) -> Result<bool, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        guard.native_text_specs = layers
+            .iter()
+            .map(|l| (l.layer_id.clone(), l.spec.clone()))
+            .collect();
+        if guard.config.preferred_backend != EngineBackend::NativeFfmpegD3d11 {
+            return Ok(false);
+        }
+        let Some(presenter) = guard.presenter.as_ref() else {
+            return Ok(false);
+        };
+        if !presenter.status().text_rasterizer_ready {
+            return Ok(false);
+        }
+        presenter.send(PresenterCommand::SetTextLayers(layers))?;
+        Ok(true)
+    }
+
     /// Returns the latest status snapshot for the multi-layer native decoder pool.
     pub fn multi_layer_status(&self) -> Result<MultiLayerPoolStatus, String> {
         let guard = self
@@ -925,9 +1009,12 @@ impl NativeEngineManager {
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         guard.layer_pool.shutdown_all();
+        guard.d3d11va_pool.release_all();
+        guard.native_text_specs.clear();
         if let Some(presenter) = guard.presenter.as_ref() {
             let _ = presenter.send(PresenterCommand::SetLayerBindings(Vec::new()));
             let _ = presenter.send(PresenterCommand::SetVisualizerLayers(Vec::new()));
+            let _ = presenter.send(PresenterCommand::SetTextLayers(Vec::new()));
         }
         Ok(())
     }
@@ -938,7 +1025,23 @@ impl NativeEngineManager {
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
-        Ok(video_io::query_external_io_status(&guard.external_io))
+        let runtime = guard
+            .presenter
+            .as_ref()
+            .map(|p| {
+                let s = p.status();
+                video_io::ExternalVideoIoRuntimeState {
+                    spout_active: s.spout_active,
+                    spout_error: s.spout_error,
+                    ndi_active: s.ndi_active,
+                    ndi_error: s.ndi_error,
+                }
+            })
+            .unwrap_or_default();
+        Ok(video_io::query_external_io_status_with_runtime(
+            &guard.external_io,
+            &runtime,
+        ))
     }
 
     /// Updates sanitized Spout2 / NDI sender preferences and returns honest status.
@@ -959,7 +1062,22 @@ impl NativeEngineManager {
             ndi_sender_enabled: cfg.ndi_sender_enabled,
             ndi_sender_name: video_io::sanitize_sender_name(&cfg.ndi_sender_name, "VJexa Output"),
         };
-        Ok(video_io::query_external_io_status(&guard.external_io))
+        let runtime = if let Some(presenter) = guard.presenter.as_ref() {
+            let _ = presenter.send(PresenterCommand::SetExternalVideoIo(guard.external_io.clone()));
+            let s = presenter.status();
+            video_io::ExternalVideoIoRuntimeState {
+                spout_active: s.spout_active,
+                spout_error: s.spout_error,
+                ndi_active: s.ndi_active,
+                ndi_error: s.ndi_error,
+            }
+        } else {
+            video_io::ExternalVideoIoRuntimeState::default()
+        };
+        Ok(video_io::query_external_io_status_with_runtime(
+            &guard.external_io,
+            &runtime,
+        ))
     }
 
     /// Returns honest status of the optional native WASAPI audio engine.
@@ -1041,16 +1159,33 @@ impl NativeEngineManager {
 
     /// Returns honest pool budget and compilation status for zero-copy D3D11VA hardware decode.
     pub fn d3d11va_pool_status(&self) -> Result<d3d11va_decoder::D3d11vaPoolStatus, String> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
+        Self::reconcile_d3d11va_device_loss(&mut guard);
         Ok(guard.d3d11va_pool.status())
     }
 
     /// Returns honest readiness status for native DirectWrite text rasterization.
     pub fn text_rasterizer_status(&self) -> text_overlay_dwrite::TextRasterizerStatus {
-        text_overlay_dwrite::TextRasterizerStatus::default()
+        let mut status = text_overlay_dwrite::TextRasterizerStatus::default();
+        if status.compiled_with_directwrite {
+            if let Ok(guard) = self.inner.lock() {
+                if let Some(presenter) = guard.presenter.as_ref() {
+                    let rs = presenter.status();
+                    if rs.device_created {
+                        status.available = rs.text_rasterizer_ready;
+                        if !rs.text_rasterizer_ready {
+                            status.reason = rs.text_error.or_else(|| {
+                                Some("DirectWrite text rasterizer failed to initialize on D3D11 device; falling back to WebView2 overlay.".to_string())
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        status
     }
 
     /// Returns whether the optional HAP codec feature flag is compiled into this build.

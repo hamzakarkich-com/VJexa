@@ -850,6 +850,65 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') || startsWith(github.ref_name, 'v0.') }}
           body_path: CHANGELOG.md
 
+  verify-rust-features:
+    name: Verify Optional Rust Features (${{ matrix.name }})
+    needs: verify-web
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: native-audio
+            features: native-audio
+          - name: native-directwrite
+            features: native-directwrite
+          - name: d3d11va-mf
+            features: d3d11va-mf
+          - name: hap
+            features: hap
+          - name: spout
+            features: spout
+          - name: ndi
+            features: ndi
+          - name: all-phase3-4
+            features: native-audio,native-directwrite,d3d11va-mf,hap,spout,ndi
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: feature-${{ matrix.name }}
+
+      - name: Check and test feature (${{ matrix.features }})
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $features = "${{ matrix.features }}"
+          if (Test-Path "Cargo.lock") {
+            cargo metadata --locked --format-version 1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "src-tauri/Cargo.lock is up to date — running locked feature tests for: $features"
+              cargo test --locked --features "$features"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              $global:LASTEXITCODE = 0
+              Write-Warning "src-tauri/Cargo.lock is out of sync with Cargo.toml — running unlocked feature tests for: $features"
+              cargo test --features "$features"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            Write-Warning "src-tauri/Cargo.lock is missing — running unlocked feature tests for: $features"
+            cargo test --features "$features"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
   cleanup-old-runs:
     name: Cleanup Old Runs & Deployments
     needs: [verify-web, windows-tauri]

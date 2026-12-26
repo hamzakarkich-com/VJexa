@@ -16,11 +16,17 @@ use super::audio_pipeline::{NativeAudioVisualizerPipeline, RingBufferAudioSource
 use super::decoder::validate_media_path;
 use super::visualizer_native::VisualizerSyncFrame;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Default ring buffer capacity (~1.5s stereo @ 48 kHz = 65,536 frames, power of two).
 pub const AUDIO_RING_CAPACITY_FRAMES: usize = 65_536;
+
+/// Lock-free stream error codes written from the real-time WASAPI callback thread
+/// (zero allocations, zero mutex locks).
+pub const STREAM_ERR_NONE: u8 = 0;
+pub const STREAM_ERR_DEVICE_NOT_AVAILABLE: u8 = 1;
+pub const STREAM_ERR_BACKEND_SPECIFIC: u8 = 2;
 
 /// Honest runtime status of the native audio engine backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +88,9 @@ pub fn normalize_audio_path(raw: &str) -> Result<String, String> {
 
 /// Lock-free atomic audio mix state read inside the real-time WASAPI callback
 /// with zero heap allocations and zero mutex locking.
+///
+/// NOTE: `decode_error` is strictly decode-thread/UI-thread only; the real-time
+/// audio callback ONLY writes `stream_error_code` (`AtomicU8`).
 #[derive(Debug)]
 pub struct SharedAudioMixParams {
     pub playing: AtomicBool,
@@ -96,6 +105,8 @@ pub struct SharedAudioMixParams {
     pub sample_rate_hz: AtomicU32,
     pub seek_request_ms: AtomicU64,
     pub has_seek_request: AtomicBool,
+    pub stream_error_code: AtomicU8,
+    decode_error: Mutex<Option<String>>,
 }
 
 impl Default for SharedAudioMixParams {
@@ -113,6 +124,8 @@ impl Default for SharedAudioMixParams {
             sample_rate_hz: AtomicU32::new(48_000),
             seek_request_ms: AtomicU64::new(0),
             has_seek_request: AtomicBool::new(false),
+            stream_error_code: AtomicU8::new(STREAM_ERR_NONE),
+            decode_error: Mutex::new(None),
         }
     }
 }
@@ -162,6 +175,149 @@ impl SharedAudioMixParams {
     pub fn request_seek(&self, target_ms: u64) {
         self.seek_request_ms.store(target_ms, Ordering::Release);
         self.has_seek_request.store(true, Ordering::Release);
+    }
+
+    /// Lock-free, zero-allocation error code setter safe to call from the WASAPI error callback.
+    #[inline]
+    pub fn set_stream_error_code(&self, code: u8) {
+        self.stream_error_code.store(code, Ordering::Release);
+    }
+
+    pub fn stream_error_message(&self) -> Option<String> {
+        match self.stream_error_code.load(Ordering::Acquire) {
+            STREAM_ERR_DEVICE_NOT_AVAILABLE => {
+                Some("Audio output device became unavailable.".to_string())
+            }
+            STREAM_ERR_BACKEND_SPECIFIC => {
+                Some("WASAPI audio output stream encountered a backend error.".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// Records a decode-thread error string (never called from the real-time audio callback).
+    pub fn set_decode_error(&self, message: impl Into<String>) {
+        if let Ok(mut slot) = self.decode_error.lock() {
+            *slot = Some(message.into());
+        }
+    }
+
+    pub fn take_decode_error_clone(&self) -> Option<String> {
+        self.decode_error.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn clear_errors(&self) {
+        self.stream_error_code
+            .store(STREAM_ERR_NONE, Ordering::Release);
+        if let Ok(mut slot) = self.decode_error.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// Stateful linear stereo resampler used strictly on the decode thread so tracks
+/// whose sample rate differs from the WASAPI output device play at exact speed
+/// and pitch without clicks across packet boundaries.
+#[derive(Debug, Clone)]
+pub struct LinearStereoResampler {
+    src_rate_hz: u32,
+    dst_rate_hz: u32,
+    phase: f64,
+    prev_l: f32,
+    prev_r: f32,
+    has_prev: bool,
+}
+
+impl LinearStereoResampler {
+    pub fn new(src_rate_hz: u32, dst_rate_hz: u32) -> Self {
+        Self {
+            src_rate_hz: src_rate_hz.clamp(8_000, 384_000),
+            dst_rate_hz: dst_rate_hz.clamp(8_000, 384_000),
+            phase: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            has_prev: false,
+        }
+    }
+
+    pub fn set_rates(&mut self, src_rate_hz: u32, dst_rate_hz: u32) {
+        let new_src = src_rate_hz.clamp(8_000, 384_000);
+        let new_dst = dst_rate_hz.clamp(8_000, 384_000);
+        if new_src != self.src_rate_hz || new_dst != self.dst_rate_hz {
+            self.src_rate_hz = new_src;
+            self.dst_rate_hz = new_dst;
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 0.0;
+        self.prev_l = 0.0;
+        self.prev_r = 0.0;
+        self.has_prev = false;
+    }
+
+    /// Resamples interleaved stereo frames (`in_stereo`) and appends output frames into `out_stereo`.
+    /// Returns the number of stereo frames written to `out_stereo`.
+    pub fn process_interleaved(&mut self, in_stereo: &[f32], out_stereo: &mut Vec<f32>) -> usize {
+        let in_frames = in_stereo.len() / 2;
+        if in_frames == 0 {
+            return 0;
+        }
+        let sanitize = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+
+        if self.src_rate_hz == self.dst_rate_hz {
+            out_stereo.reserve(in_frames * 2);
+            for f in 0..in_frames {
+                let l = sanitize(in_stereo[f * 2]);
+                let r = sanitize(in_stereo[f * 2 + 1]);
+                out_stereo.push(l);
+                out_stereo.push(r);
+            }
+            self.prev_l = sanitize(in_stereo[(in_frames - 1) * 2]);
+            self.prev_r = sanitize(in_stereo[(in_frames - 1) * 2 + 1]);
+            self.has_prev = true;
+            return in_frames;
+        }
+
+        let step = (self.src_rate_hz as f64) / (self.dst_rate_hz as f64);
+        let est_out = ((in_frames as f64) / step).ceil() as usize + 2;
+        out_stereo.reserve(est_out * 2);
+
+        // Index `-1` corresponds to `(prev_l, prev_r)` carried from the previous packet.
+        let mut produced = 0usize;
+        let max_idx = (in_frames - 1) as f64;
+        while self.phase <= max_idx {
+            let base = self.phase.floor() as isize;
+            let frac = (self.phase - base as f64) as f32;
+            let (l0, r0) = if base < 0 {
+                if self.has_prev {
+                    (self.prev_l, self.prev_r)
+                } else {
+                    (sanitize(in_stereo[0]), sanitize(in_stereo[1]))
+                }
+            } else {
+                let i0 = (base as usize).min(in_frames - 1);
+                (sanitize(in_stereo[i0 * 2]), sanitize(in_stereo[i0 * 2 + 1]))
+            };
+            let i1 = if base + 1 < 0 {
+                0
+            } else {
+                ((base + 1) as usize).min(in_frames - 1)
+            };
+            let l1 = sanitize(in_stereo[i1 * 2]);
+            let r1 = sanitize(in_stereo[i1 * 2 + 1]);
+            out_stereo.push(l0 + (l1 - l0) * frac);
+            out_stereo.push(r0 + (r1 - r0) * frac);
+            produced += 1;
+            self.phase += step;
+        }
+
+        self.phase -= in_frames as f64;
+        self.prev_l = sanitize(in_stereo[(in_frames - 1) * 2]);
+        self.prev_r = sanitize(in_stereo[(in_frames - 1) * 2 + 1]);
+        self.has_prev = true;
+        produced
     }
 }
 
@@ -226,28 +382,31 @@ impl NativeAudioController {
         let cleaned = normalize_audio_path(raw_path)?;
         self.stop();
 
-        self.shared.playing.store(autoplay, Ordering::Release);
+        self.shared.clear_errors();
         self.shared
             .loop_enabled
             .store(loop_enabled, Ordering::Release);
         self.shared.position_ms.store(start_ms, Ordering::Release);
-        self.active_path = Some(cleaned.clone());
+        self.shared.playing.store(autoplay, Ordering::Release);
 
         #[cfg(feature = "native-audio")]
         {
             match imp::ActiveAudioRuntime::start(
-                cleaned,
+                cleaned.clone(),
                 Arc::clone(&self.shared),
                 Arc::clone(&self.ring),
                 Arc::clone(&self.analysis_ring),
                 start_ms,
             ) {
                 Ok(rt) => {
+                    self.active_path = Some(cleaned);
                     self.runtime = Some(rt);
                     self.last_error = None;
                     return Ok(self.status());
                 }
                 Err(err) => {
+                    self.shared.playing.store(false, Ordering::Release);
+                    self.active_path = None;
                     self.last_error = Some(err.clone());
                     return Err(err);
                 }
@@ -256,6 +415,9 @@ impl NativeAudioController {
 
         #[cfg(not(feature = "native-audio"))]
         {
+            let _ = cleaned;
+            self.shared.playing.store(false, Ordering::Release);
+            self.active_path = None;
             let msg = "Native audio feature (cpal/symphonia) not enabled; falling back to WebView2 audio.".to_string();
             self.last_error = Some(msg.clone());
             Err(msg)
@@ -308,6 +470,10 @@ impl NativeAudioController {
         self.analysis_ring.clear();
         self.active_path = None;
         self.shared.position_ms.store(0, Ordering::Release);
+        self.shared.duration_ms.store(0, Ordering::Release);
+        self.shared.has_seek_request.store(false, Ordering::Release);
+        self.shared.clear_errors();
+        self.last_error = None;
     }
 
     /// Drains pending analysis samples into `pipeline` and returns the latest FFT frame.
@@ -344,6 +510,12 @@ impl NativeAudioController {
         #[cfg(not(feature = "native-audio"))]
         let available = false;
 
+        let last_error = self
+            .shared
+            .take_decode_error_clone()
+            .or_else(|| self.shared.stream_error_message())
+            .or_else(|| self.last_error.clone());
+
         NativeAudioStatus {
             compiled_with_native_audio: cfg!(feature = "native-audio"),
             available,
@@ -361,7 +533,7 @@ impl NativeAudioController {
             volume: f32::from_bits(self.shared.layer_volume_bits.load(Ordering::Relaxed)),
             mute: self.shared.layer_mute.load(Ordering::Relaxed),
             blackout: self.shared.blackout.load(Ordering::Relaxed),
-            last_error: self.last_error.clone(),
+            last_error,
         }
     }
 }
@@ -432,11 +604,16 @@ mod imp {
             let cb_ring = Arc::clone(&ring);
             let cb_analysis = Arc::clone(&analysis_ring);
             let cb_shared = Arc::clone(&shared);
-            let err_fn = |err| {
-                let _ = err;
+            let err_shared = Arc::clone(&shared);
+            let err_fn = move |err: cpal::StreamError| {
+                let code = match err {
+                    cpal::StreamError::DeviceNotAvailable => STREAM_ERR_DEVICE_NOT_AVAILABLE,
+                    _ => STREAM_ERR_BACKEND_SPECIFIC,
+                };
+                err_shared.set_stream_error_code(code);
             };
 
-            let stream = match sample_format {
+            let stream_res = match sample_format {
                 SampleFormat::F32 => build_stream::<f32>(
                     &device,
                     &config,
@@ -445,7 +622,7 @@ mod imp {
                     cb_analysis,
                     cb_shared,
                     err_fn,
-                )?,
+                ),
                 SampleFormat::I16 => build_stream::<i16>(
                     &device,
                     &config,
@@ -454,7 +631,7 @@ mod imp {
                     cb_analysis,
                     cb_shared,
                     err_fn,
-                )?,
+                ),
                 SampleFormat::U16 => build_stream::<u16>(
                     &device,
                     &config,
@@ -463,17 +640,24 @@ mod imp {
                     cb_analysis,
                     cb_shared,
                     err_fn,
-                )?,
-                other => {
+                ),
+                other => Err(format!("Unsupported WASAPI sample format: {:?}", other)),
+            };
+
+            let stream = match stream_res {
+                Ok(s) => s,
+                Err(msg) => {
                     shutdown.store(true, Ordering::Release);
                     let _ = decoder_thread.join();
-                    return Err(format!("Unsupported WASAPI sample format: {:?}", other));
+                    return Err(msg);
                 }
             };
 
-            stream
-                .play()
-                .map_err(|e| format!("Failed to start audio output stream: {}", e))?;
+            if let Err(e) = stream.play() {
+                shutdown.store(true, Ordering::Release);
+                let _ = decoder_thread.join();
+                return Err(format!("Failed to start audio output stream: {}", e));
+            }
 
             Ok(Self {
                 shutdown,
@@ -553,21 +737,31 @@ mod imp {
         ring: Arc<AudioRingBuffer>,
         start_ms: u64,
     ) {
-        let Ok(file) = File::open(path) else {
-            return;
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                shared.set_decode_error(format!("Failed to open audio file: {}", e));
+                shared.playing.store(false, Ordering::Release);
+                return;
+            }
         };
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
-        let Ok(probed) = symphonia::default::get_probe().format(
+        let probed = match symphonia::default::get_probe().format(
             &hint,
             mss,
             &FormatOptions::default(),
             &MetadataOptions::default(),
-        ) else {
-            return;
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                shared.set_decode_error(format!("Unsupported or unreadable audio container: {}", e));
+                shared.playing.store(false, Ordering::Release);
+                return;
+            }
         };
         let mut format = probed.format;
         let Some(track) = format
@@ -575,10 +769,14 @@ mod imp {
             .iter()
             .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         else {
+            shared.set_decode_error("No decodable audio track found in file.");
+            shared.playing.store(false, Ordering::Release);
             return;
         };
         let track_id = track.id;
         let time_base = track.codec_params.time_base;
+        let out_rate = shared.sample_rate_hz.load(Ordering::Relaxed).max(8_000);
+        let initial_src_rate = track.codec_params.sample_rate.unwrap_or(out_rate);
         if let (Some(n_frames), Some(tb)) = (track.codec_params.n_frames, time_base) {
             let t = tb.calc_time(n_frames);
             let dur_ms = (t.seconds as u64)
@@ -586,39 +784,52 @@ mod imp {
                 .saturating_add((t.frac * 1000.0).round() as u64);
             shared.duration_ms.store(dur_ms, Ordering::Release);
         }
-        let Ok(mut decoder) = symphonia::default::get_codecs()
+        let mut decoder = match symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
-        else {
-            return;
+        {
+            Ok(d) => d,
+            Err(e) => {
+                shared.set_decode_error(format!("Failed to initialize audio decoder: {}", e));
+                shared.playing.store(false, Ordering::Release);
+                return;
+            }
         };
 
         if start_ms > 0 {
             let target = Time::new(start_ms / 1000, ((start_ms % 1000) as f64) / 1000.0);
-            let _ = format.seek(
+            if let Err(e) = format.seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
                     time: target,
                     track_id: Some(track_id),
                 },
-            );
+            ) {
+                shared.set_decode_error(format!("Initial seek failed: {}", e));
+            }
             decoder.reset();
         }
 
         let mut sample_buf: Option<SampleBuffer<f32>> = None;
         let mut stereo_tmp: Vec<f32> = Vec::with_capacity(8192);
+        let mut resampled_tmp: Vec<f32> = Vec::with_capacity(12288);
+        let mut resampler = LinearStereoResampler::new(initial_src_rate, out_rate);
+        let mut consecutive_decode_errors: u32 = 0;
 
         while !shutdown.load(Ordering::Acquire) {
             if shared.has_seek_request.swap(false, Ordering::AcqRel) {
                 let target_ms = shared.seek_request_ms.load(Ordering::Acquire);
                 let target = Time::new(target_ms / 1000, ((target_ms % 1000) as f64) / 1000.0);
-                let _ = format.seek(
+                if let Err(e) = format.seek(
                     SeekMode::Accurate,
                     SeekTo::Time {
                         time: target,
                         track_id: Some(track_id),
                     },
-                );
+                ) {
+                    shared.set_decode_error(format!("Audio seek failed: {}", e));
+                }
                 decoder.reset();
+                resampler.reset();
                 ring.clear();
             }
 
@@ -644,6 +855,7 @@ mod imp {
                             },
                         );
                         decoder.reset();
+                        resampler.reset();
                         shared.position_ms.store(0, Ordering::Release);
                         continue;
                     } else {
@@ -652,7 +864,16 @@ mod imp {
                         continue;
                     }
                 }
-                Err(_) => break,
+                Err(SymphoniaError::ResetRequired) => {
+                    decoder.reset();
+                    resampler.reset();
+                    continue;
+                }
+                Err(e) => {
+                    shared.set_decode_error(format!("Audio packet read failed: {}", e));
+                    shared.playing.store(false, Ordering::Release);
+                    break;
+                }
             };
 
             if packet.track_id() != track_id {
@@ -667,11 +888,35 @@ mod imp {
                 shared.position_ms.store(pos_ms, Ordering::Release);
             }
 
-            let Ok(decoded) = decoder.decode(&packet) else {
-                continue;
+            let decoded = match decoder.decode(&packet) {
+                Ok(d) => {
+                    consecutive_decode_errors = 0;
+                    d
+                }
+                Err(SymphoniaError::DecodeError(msg)) => {
+                    consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
+                    if consecutive_decode_errors >= 16 {
+                        shared.set_decode_error(format!(
+                            "Repeated audio decode errors: {}",
+                            msg
+                        ));
+                        shared.playing.store(false, Ordering::Release);
+                        break;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    shared.set_decode_error(format!("Fatal audio decode error: {}", e));
+                    shared.playing.store(false, Ordering::Release);
+                    break;
+                }
             };
+
             let spec = *decoded.spec();
             let channels = spec.channels.count().max(1);
+            let dst_rate = shared.sample_rate_hz.load(Ordering::Relaxed).max(8_000);
+            resampler.set_rates(spec.rate.max(8_000), dst_rate);
+
             let capacity = decoded.capacity() as u64;
             let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(capacity, spec));
             buf.copy_interleaved_ref(decoded);
@@ -686,7 +931,9 @@ mod imp {
                 stereo_tmp.push(l);
                 stereo_tmp.push(r);
             }
-            let _ = ring.push_interleaved(&stereo_tmp);
+            resampled_tmp.clear();
+            let _ = resampler.process_interleaved(&stereo_tmp, &mut resampled_tmp);
+            let _ = ring.push_interleaved(&resampled_tmp);
         }
     }
 }
@@ -745,5 +992,100 @@ mod tests {
         assert!((ctrl.status().volume - 75.0).abs() < 1e-5);
         ctrl.stop();
         assert!(!ctrl.status().playing);
+    }
+
+    #[test]
+    fn error_slots_surface_stream_and_decode_errors_with_clear() {
+        let ctrl = NativeAudioController::new();
+        assert!(ctrl.status().last_error.is_none());
+
+        ctrl.shared
+            .set_stream_error_code(STREAM_ERR_DEVICE_NOT_AVAILABLE);
+        assert_eq!(
+            ctrl.status().last_error.as_deref(),
+            Some("Audio output device became unavailable.")
+        );
+
+        ctrl.shared
+            .set_stream_error_code(STREAM_ERR_BACKEND_SPECIFIC);
+        assert_eq!(
+            ctrl.status().last_error.as_deref(),
+            Some("WASAPI audio output stream encountered a backend error.")
+        );
+
+        // Decode error takes priority over stream error code.
+        ctrl.shared.set_decode_error("Corrupt audio frame header");
+        assert_eq!(
+            ctrl.status().last_error.as_deref(),
+            Some("Corrupt audio frame header")
+        );
+
+        ctrl.shared.clear_errors();
+        assert!(ctrl.status().last_error.is_none());
+    }
+
+    #[test]
+    fn resampler_preserves_ratio_identity_continuity_and_sanitizes() {
+        // Identity passthrough
+        let mut id = LinearStereoResampler::new(48_000, 48_000);
+        let input = [0.2, -0.2, f32::NAN, 2.5];
+        let mut out = Vec::new();
+        let written = id.process_interleaved(&input, &mut out);
+        assert_eq!(written, 2);
+        assert_eq!(out, vec![0.2, -0.2, 0.0, 1.0]);
+
+        // 44.1 kHz -> 48 kHz upsampling ratio (~1.088435x) across two chunks
+        let mut up = LinearStereoResampler::new(44_100, 48_000);
+        let chunk_a: Vec<f32> = (0..4410).flat_map(|i| {
+            let v = (i as f32 * 0.01).sin();
+            [v, -v]
+        }).collect();
+        let chunk_b: Vec<f32> = (4410..8820).flat_map(|i| {
+            let v = (i as f32 * 0.01).sin();
+            [v, -v]
+        }).collect();
+        let mut up_out = Vec::new();
+        let w1 = up.process_interleaved(&chunk_a, &mut up_out);
+        let w2 = up.process_interleaved(&chunk_b, &mut up_out);
+        let total = w1 + w2;
+        assert!((total as isize - 9600).abs() <= 2, "expected ~9600 frames, got {}", total);
+
+        // 96 kHz -> 48 kHz downsampling ratio (0.5x)
+        let mut down = LinearStereoResampler::new(96_000, 48_000);
+        let input_96k: Vec<f32> = (0..2000).flat_map(|_| [0.5_f32, -0.5_f32]).collect();
+        let mut down_out = Vec::new();
+        let w_down = down.process_interleaved(&input_96k, &mut down_out);
+        assert!((w_down as isize - 1000).abs() <= 2, "expected ~1000 frames, got {}", w_down);
+
+        // Reset clears phase and history cleanly
+        down.reset();
+        down_out.clear();
+        assert_eq!(down.process_interleaved(&[], &mut down_out), 0);
+    }
+
+    #[test]
+    fn open_track_seek_and_stop_maintain_consistent_state() {
+        let mut ctrl = NativeAudioController::new();
+        ctrl.play();
+        ctrl.set_loop(true);
+        ctrl.seek(4200);
+        let st = ctrl.status();
+        assert!(st.playing);
+        assert!(st.loop_enabled);
+        assert_eq!(st.position_ms, 4200);
+        assert!(ctrl.shared.has_seek_request.load(Ordering::Acquire));
+
+        // Failing open_track (missing file) must return Err and never leave stale playing state.
+        let res = ctrl.open_track("/nonexistent/test-track.wav", true, true, 1234);
+        assert!(res.is_err());
+
+        ctrl.stop();
+        let after_stop = ctrl.status();
+        assert!(!after_stop.playing);
+        assert_eq!(after_stop.position_ms, 0);
+        assert_eq!(after_stop.duration_ms, 0);
+        assert!(after_stop.active_path.is_none());
+        assert!(after_stop.last_error.is_none());
+        assert!(!ctrl.shared.has_seek_request.load(Ordering::Acquire));
     }
 }

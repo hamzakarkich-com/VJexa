@@ -39,7 +39,14 @@ pub fn plan_frame_transfer(
         FrameTransferStrategy::ZeroCopyD3d11vaShared
     } else if matches!(format, PixelFormat::Nv12 | PixelFormat::Yuv420p) && supports_nv12_srv {
         FrameTransferStrategy::DynamicPlaneUpload
-    } else if matches!(format, PixelFormat::Bgra8 | PixelFormat::Rgba8) {
+    } else if matches!(
+        format,
+        PixelFormat::Bgra8
+            | PixelFormat::Rgba8
+            | PixelFormat::HapBc1
+            | PixelFormat::HapBc3
+            | PixelFormat::HapYcocg
+    ) {
         FrameTransferStrategy::DynamicPlaneUpload
     } else {
         FrameTransferStrategy::SoftwareBgraUpload

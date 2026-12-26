@@ -7,6 +7,10 @@
 
 use super::queue::{AvSyncClock, DecodedFrame, DecodedFrameQueue, PixelFormat, QueueMetrics};
 use super::runtime::discover_runtime_tools_with_dir;
+#[cfg(feature = "hap")]
+use super::hap_decoder::{
+    decode_hap_frame_into, is_hap_file_candidate, HapDemuxReader, HapVariant,
+};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
@@ -27,6 +31,7 @@ const MAX_STDERR_TAIL_BYTES: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DecoderBackendKind {
     D3d11vaHardware,
+    NativeHapGpu,
     SoftwareFallback,
     Unavailable,
 }
@@ -370,6 +375,8 @@ pub fn ffmpeg_pix_fmt(format: PixelFormat) -> &'static str {
         PixelFormat::Yuv420p => "yuv420p",
         PixelFormat::Bgra8 => "bgra",
         PixelFormat::Rgba8 => "rgba",
+        // Block-compressed HAP frames bypass FFmpeg; fallback format is BGRA.
+        PixelFormat::HapBc1 | PixelFormat::HapBc3 | PixelFormat::HapYcocg => "bgra",
     }
 }
 
@@ -429,6 +436,7 @@ pub fn validate_media_path(raw: &str) -> Result<String, DecoderError> {
 pub fn preferred_frame_format(backend: DecoderBackendKind) -> PixelFormat {
     match backend {
         DecoderBackendKind::D3d11vaHardware => PixelFormat::Nv12,
+        DecoderBackendKind::NativeHapGpu => PixelFormat::HapYcocg,
         DecoderBackendKind::SoftwareFallback | DecoderBackendKind::Unavailable => {
             PixelFormat::Yuv420p
         }
@@ -549,13 +557,34 @@ struct ActiveSession {
     child: Option<Child>,
     stdout_reader: Option<BufReader<ChildStdout>>,
     stderr_capture: Option<StderrCapture>,
+    #[cfg(feature = "hap")]
+    hap_reader: Option<HapDemuxReader>,
+    #[cfg(feature = "hap")]
+    hap_packet_scratch: Vec<u8>,
     d3d11va_allowed: bool,
     tried_sw_fallback: bool,
     app_managed_dir: Option<PathBuf>,
 }
 
 impl ActiveSession {
+    #[cfg(feature = "hap")]
+    fn is_hap_active(&self) -> bool {
+        self.hap_reader.is_some()
+    }
+
+    #[cfg(not(feature = "hap"))]
+    fn is_hap_active(&self) -> bool {
+        false
+    }
+
     fn restart_pipe(&mut self, seek_ms: u64) -> Result<(), DecoderError> {
+        #[cfg(feature = "hap")]
+        if let Some(hap) = self.hap_reader.as_mut() {
+            hap.seek_ms(seek_ms);
+            self.next_pts_us = (seek_ms as f64) * 1000.0;
+            self.frames_from_child = 0;
+            return Ok(());
+        }
         let _ = self.shutdown();
         self.next_pts_us = (seek_ms as f64) * 1000.0;
         self.frames_from_child = 0;
@@ -573,6 +602,11 @@ impl ActiveSession {
     }
 
     fn shutdown(&mut self) -> String {
+        #[cfg(feature = "hap")]
+        {
+            self.hap_reader = None;
+            self.hap_packet_scratch.clear();
+        }
         self.stdout_reader = None;
         terminate_child(&mut self.child);
         if let Some(mut cap) = self.stderr_capture.take() {
@@ -671,7 +705,7 @@ impl DecoderWorker {
             }
             DecoderCommand::Play => {
                 if let Some(active) = session.as_mut() {
-                    if active.child.is_none() {
+                    if !active.is_hap_active() && active.child.is_none() {
                         let start_ms = clock.position_ms();
                         if let Err(err) = active.restart_pipe(start_ms) {
                             if let Ok(mut s) = status.lock() {
@@ -891,6 +925,165 @@ impl DecoderWorker {
             let Some(active) = session.as_mut() else {
                 continue;
             };
+
+            #[cfg(feature = "hap")]
+            if let Some(hap) = active.hap_reader.as_mut() {
+                match hap.next_packet(&mut active.hap_packet_scratch) {
+                    Ok(entry) => {
+                        let mut buf = frames.take_buffer(active.frame_bytes);
+                        match decode_hap_frame_into(
+                            &active.hap_packet_scratch,
+                            active.stream.width,
+                            active.stream.height,
+                            &mut buf,
+                        ) {
+                            Ok(variant) => {
+                                let fmt = match variant {
+                                    HapVariant::HapRgb => PixelFormat::HapBc1,
+                                    HapVariant::HapAlpha => PixelFormat::HapBc3,
+                                    HapVariant::HapQ => PixelFormat::HapYcocg,
+                                };
+                                active.format = fmt;
+                                active.frame_bytes = buf.len();
+                                active.next_pts_us =
+                                    entry.pts_us.saturating_add(entry.duration_us) as f64;
+                                active.frames_from_child =
+                                    active.frames_from_child.saturating_add(1);
+
+                                let frame = DecodedFrame::cpu_frame_us(
+                                    entry.pts_us,
+                                    entry.duration_us,
+                                    active.stream.width,
+                                    active.stream.height,
+                                    fmt,
+                                    clock.seek_epoch(),
+                                    buf,
+                                );
+
+                                fps_window_frames = fps_window_frames.saturating_add(1);
+                                let window_elapsed = fps_window_start.elapsed().as_secs_f64();
+                                let updated_fps = if window_elapsed >= 0.5 {
+                                    let fps = (fps_window_frames as f64) / window_elapsed;
+                                    fps_window_start = Instant::now();
+                                    fps_window_frames = 0;
+                                    Some(fps)
+                                } else {
+                                    None
+                                };
+                                if let Ok(mut s) = status.lock() {
+                                    s.position_ms = entry.pts_us / 1000;
+                                    s.decoded_frames = s.decoded_frames.saturating_add(1);
+                                    s.active_pixel_format = Some(fmt);
+                                    s.state = DecoderState::Playing;
+                                    if let Some(fps) = updated_fps {
+                                        s.decoder_fps = fps;
+                                    }
+                                }
+                                match frames.push_blocking_timeout(frame, Duration::from_millis(12)) {
+                                    Ok(_) => {}
+                                    Err(held) => pending_frame = Some(held),
+                                }
+                            }
+                            Err(hap_err) => {
+                                frames.recycle_buffer(buf);
+                                let resume_ms = (active.next_pts_us / 1000.0).max(0.0).round() as u64;
+                                active.hap_reader = None;
+                                active.hap_packet_scratch.clear();
+                                active.backend = if active.d3d11va_allowed {
+                                    DecoderBackendKind::D3d11vaHardware
+                                } else {
+                                    DecoderBackendKind::SoftwareFallback
+                                };
+                                active.format = preferred_frame_format(active.backend);
+                                active.frame_bytes = active
+                                    .format
+                                    .expected_byte_len(active.stream.width, active.stream.height)
+                                    .unwrap_or(active.frame_bytes);
+                                active.tried_sw_fallback =
+                                    active.backend == DecoderBackendKind::SoftwareFallback;
+                                let reason = format!(
+                                    "Native HAP decode failed ({}); falling back to FFmpeg pipe.",
+                                    hap_err
+                                );
+                                match active.restart_pipe(resume_ms) {
+                                    Ok(()) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.backend = active.backend;
+                                            s.active_pixel_format = Some(active.format);
+                                            s.fallback_reason = Some(reason);
+                                        }
+                                    }
+                                    Err(ff_err) => {
+                                        clock.set_playing(false);
+                                        if let Ok(mut s) = status.lock() {
+                                            s.state = DecoderState::Error;
+                                            s.decoder_fps = 0.0;
+                                            s.last_error = Some(ff_err.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(super::hap_decoder::HapError::EndOfStream) => {
+                        if should_loop_after_eof(loop_enabled, active.frames_from_child) {
+                            let epoch = clock.seek_to(0);
+                            frames.retain_epoch(epoch);
+                            hap.seek_start();
+                            active.next_pts_us = 0.0;
+                            if let Ok(mut s) = status.lock() {
+                                s.position_ms = 0;
+                                s.seek_epoch = epoch;
+                                s.state = DecoderState::Playing;
+                            }
+                        } else {
+                            clock.set_playing(false);
+                            if let Ok(mut s) = status.lock() {
+                                s.state = DecoderState::EndOfStream;
+                                s.decoder_fps = 0.0;
+                            }
+                        }
+                    }
+                    Err(hap_err) => {
+                        let resume_ms = (active.next_pts_us / 1000.0).max(0.0).round() as u64;
+                        active.hap_reader = None;
+                        active.hap_packet_scratch.clear();
+                        active.backend = if active.d3d11va_allowed {
+                            DecoderBackendKind::D3d11vaHardware
+                        } else {
+                            DecoderBackendKind::SoftwareFallback
+                        };
+                        active.format = preferred_frame_format(active.backend);
+                        active.frame_bytes = active
+                            .format
+                            .expected_byte_len(active.stream.width, active.stream.height)
+                            .unwrap_or(active.frame_bytes);
+                        let reason = format!(
+                            "Native HAP demux error ({}); falling back to FFmpeg pipe.",
+                            hap_err
+                        );
+                        match active.restart_pipe(resume_ms) {
+                            Ok(()) => {
+                                if let Ok(mut s) = status.lock() {
+                                    s.backend = active.backend;
+                                    s.active_pixel_format = Some(active.format);
+                                    s.fallback_reason = Some(reason);
+                                }
+                            }
+                            Err(ff_err) => {
+                                clock.set_playing(false);
+                                if let Ok(mut s) = status.lock() {
+                                    s.state = DecoderState::Error;
+                                    s.decoder_fps = 0.0;
+                                    s.last_error = Some(ff_err.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
             let Some(reader) = active.stdout_reader.as_mut() else {
                 continue;
             };
@@ -1128,6 +1321,73 @@ impl DecoderWorker {
             }
         };
 
+        #[cfg(feature = "hap")]
+        if is_hap_file_candidate(&validated) {
+            if let Ok(mut hap) = HapDemuxReader::open(&validated) {
+                let fmt = match hap.index.variant {
+                    HapVariant::HapRgb => PixelFormat::HapBc1,
+                    HapVariant::HapAlpha => PixelFormat::HapBc3,
+                    HapVariant::HapQ => PixelFormat::HapYcocg,
+                };
+                if let Some(frame_bytes) = fmt.expected_byte_len(hap.index.width, hap.index.height) {
+                    let clamped_start_ms = if hap.index.duration_ms > 0 {
+                        start_ms.min(hap.index.duration_ms.saturating_sub(50))
+                    } else {
+                        start_ms
+                    };
+                    hap.seek_ms(clamped_start_ms);
+                    let frame_duration_us = 1_000_000.0 / hap.index.fps.max(1.0);
+                    let epoch = clock.seek_to(clamped_start_ms);
+                    frames.retain_epoch(epoch);
+                    clock.set_playing(autoplay);
+                    let stream = ProbedVideoStream {
+                        codec: hap.index.variant.codec_label().to_string(),
+                        width: hap.index.width,
+                        height: hap.index.height,
+                        fps: hap.index.fps,
+                        duration_ms: hap.index.duration_ms,
+                    };
+                    if let Ok(mut s) = status.lock() {
+                        s.state = if autoplay {
+                            DecoderState::Playing
+                        } else {
+                            DecoderState::Paused
+                        };
+                        s.backend = DecoderBackendKind::NativeHapGpu;
+                        s.path = Some(validated.clone());
+                        s.codec = Some(stream.codec.clone());
+                        s.width = stream.width;
+                        s.height = stream.height;
+                        s.fps = stream.fps;
+                        s.duration_ms = stream.duration_ms;
+                        s.position_ms = clamped_start_ms;
+                        s.seek_epoch = epoch;
+                        s.active_pixel_format = Some(fmt);
+                        s.fallback_reason = None;
+                        s.last_error = None;
+                    }
+                    return Some(ActiveSession {
+                        path: validated,
+                        stream,
+                        backend: DecoderBackendKind::NativeHapGpu,
+                        format: fmt,
+                        frame_bytes,
+                        frame_duration_us,
+                        next_pts_us: (clamped_start_ms as f64) * 1000.0,
+                        frames_from_child: 0,
+                        child: None,
+                        stdout_reader: None,
+                        stderr_capture: None,
+                        hap_reader: Some(hap),
+                        hap_packet_scratch: Vec::new(),
+                        d3d11va_allowed: hw_probe.d3d11va_listed,
+                        tried_sw_fallback: false,
+                        app_managed_dir: app_managed_dir.map(Path::to_path_buf),
+                    });
+                }
+            }
+        }
+
         if !hw_probe.ffmpeg_found {
             let err = DecoderError::BackendUnavailable(
                 "FFmpeg runtime was not found (bundled, auto-installed, or on PATH).".to_string(),
@@ -1210,6 +1470,10 @@ impl DecoderWorker {
                 child: None,
                 stdout_reader: None,
                 stderr_capture: None,
+                #[cfg(feature = "hap")]
+                hap_reader: None,
+                #[cfg(feature = "hap")]
+                hap_packet_scratch: Vec::new(),
                 d3d11va_allowed: hw_probe.d3d11va_listed,
                 tried_sw_fallback: backend == DecoderBackendKind::SoftwareFallback,
                 app_managed_dir: app_managed_dir.map(Path::to_path_buf),
@@ -1287,6 +1551,10 @@ impl DecoderWorker {
             child: Some(child),
             stdout_reader,
             stderr_capture,
+            #[cfg(feature = "hap")]
+            hap_reader: None,
+            #[cfg(feature = "hap")]
+            hap_packet_scratch: Vec::new(),
             d3d11va_allowed: hw_probe.d3d11va_listed,
             tried_sw_fallback: backend == DecoderBackendKind::SoftwareFallback,
             app_managed_dir: app_managed_dir.map(Path::to_path_buf),

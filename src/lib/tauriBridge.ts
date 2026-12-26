@@ -1145,11 +1145,13 @@ export interface ExternalVideoIoStatusPayload {
   spout_compiled: boolean;
   spout_active: boolean;
   spout_sender_name: string;
+  spout_error?: string | null;
   ndi_compiled: boolean;
   ndi_runtime_found: boolean;
   ndi_runtime_path: string | null;
   ndi_active: boolean;
   ndi_sender_name: string;
+  ndi_error?: string | null;
 }
 
 export interface NativeAudioStatusPayload {

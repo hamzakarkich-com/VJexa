@@ -7,8 +7,10 @@
 //! into reusable dynamic GPU textures respecting `RowPitch`, and presents frames
 //! with VSync and bounded `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` recovery.
 
+use super::d3d11va_decoder::{clamp_playback_speed, LoopMode};
 use super::output_mapping::OutputMappingConfig;
 use super::queue::{DecodedFrameQueue, PixelFormat};
+use super::text_overlay_dwrite::NativeTextOverlayLayer;
 use super::visualizer_native::{VisualizerConfig, VisualizerSyncFrame};
 use super::GpuClass;
 use serde::{Deserialize, Serialize};
@@ -271,6 +273,20 @@ pub struct NativeRendererStatus {
     pub visualizer_shader_ready: bool,
     #[serde(default)]
     pub visualizer_error: Option<String>,
+    #[serde(default)]
+    pub text_rasterizer_ready: bool,
+    #[serde(default)]
+    pub text_error: Option<String>,
+    #[serde(default)]
+    pub loop_mode: LoopMode,
+    #[serde(default)]
+    pub spout_active: bool,
+    #[serde(default)]
+    pub spout_error: Option<String>,
+    #[serde(default)]
+    pub ndi_active: bool,
+    #[serde(default)]
+    pub ndi_error: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -362,6 +378,8 @@ pub enum PresenterCommand {
     SetFrameSource(Option<Arc<DecodedFrameQueue>>),
     SetLayerBindings(Vec<crate::native_engine::layer_pool::NativeLayerBinding>),
     SetVisualizerLayers(Vec<NativeVisualizerLayerState>),
+    SetTextLayers(Vec<NativeTextOverlayLayer>),
+    SetLoopMode(LoopMode),
     SetPlaybackState {
         playing: bool,
         speed: f64,
@@ -396,6 +414,7 @@ pub enum PresenterCommand {
         rotation_rad: f32,
     },
     SetOutputMapping(OutputMappingConfig),
+    SetExternalVideoIo(crate::native_engine::video_io::ExternalVideoIoConfig),
     SetComputeMode(crate::native_engine::ComputeMode),
     CloseOutput,
     Shutdown,
@@ -449,6 +468,20 @@ mod win_impl {
         build_visualizer_draw_batch, VisualizerQuadInstance, VISUALIZER_INSTANCED_PS_HLSL,
         VISUALIZER_INSTANCED_VS_HLSL,
     };
+    use crate::native_engine::hap_decoder::{
+        align_to_block_dim, hap_texture_block_layout, HapVariant, HAP_YCOCG_PS_HLSL,
+    };
+    #[cfg(feature = "native-directwrite")]
+    use crate::native_engine::text_overlay_dwrite::{
+        dwrite_win::DWriteTextCache, is_native_text_supported, PREMUL_TEXT_PS_HLSL,
+    };
+    use crate::native_engine::video_io::{
+        ExternalVideoIoConfig, ExternalVideoIoRuntimeState,
+    };
+    #[cfg(feature = "spout")]
+    use crate::native_engine::video_io::spout_win::Spout2Sender;
+    #[cfg(feature = "ndi")]
+    use crate::native_engine::video_io::ndi_win::NdiSender;
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::ptr;
@@ -481,8 +514,9 @@ mod win_impl {
         D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
+        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
@@ -770,6 +804,7 @@ mod win_impl {
         ps_nv12: ID3D11PixelShader,
         ps_yuv420p: ID3D11PixelShader,
         ps_bgra: ID3D11PixelShader,
+        ps_hap_ycocg: Option<ID3D11PixelShader>,
         sampler: ID3D11SamplerState,
         blend_normal: ID3D11BlendState,
         blend_screen: ID3D11BlendState,
@@ -781,6 +816,20 @@ mod win_impl {
         visualizer_init_error: Option<String>,
         mapping_pass: Option<OutputMappingGpuPass>,
         mapping_init_error: Option<String>,
+        #[cfg(feature = "native-directwrite")]
+        text_cache: Option<DWriteTextCache>,
+        #[cfg(feature = "native-directwrite")]
+        ps_premul_text: Option<ID3D11PixelShader>,
+        #[cfg(feature = "native-directwrite")]
+        text_init_error: Option<String>,
+        #[cfg(feature = "spout")]
+        spout_sender: Option<Spout2Sender>,
+        #[cfg(feature = "spout")]
+        spout_error: Option<String>,
+        #[cfg(feature = "ndi")]
+        ndi_sender: Option<NdiSender>,
+        #[cfg(feature = "ndi")]
+        ndi_error: Option<String>,
         frame_tex: Option<FrameTextures>,
         layer_textures: HashMap<String, FrameTextures>,
         layer_texture_versions: HashMap<String, u64>,
@@ -1063,6 +1112,21 @@ mod win_impl {
         Ok(())
     }
 
+    /// Uploads a tightly packed BC1/BC3 block-compressed plane iterating over 4×4
+    /// block rows (`(height + 3) / 4`), never pixel rows, respecting D3D11 `RowPitch`.
+    fn upload_compressed_plane(
+        context: &ID3D11DeviceContext,
+        target: &DynamicTexture,
+        src: &[u8],
+        src_row_pitch: usize,
+        block_rows: usize,
+    ) -> Result<(), String> {
+        if src_row_pitch == 0 || block_rows == 0 {
+            return Err("Invalid compressed block layout".to_string());
+        }
+        upload_plane(context, target, src, src_row_pitch, block_rows)
+    }
+
     fn create_constant_buffer<T: Copy>(device: &ID3D11Device) -> Result<ID3D11Buffer, String> {
         let size = ((std::mem::size_of::<T>() + 15) / 16) * 16;
         let desc = D3D11_BUFFER_DESC {
@@ -1229,6 +1293,22 @@ mod win_impl {
             .map_err(|e| format!("CreatePixelShader (BGRA) failed: {}", e))?;
             let ps_bgra = ps_bgra_opt.ok_or_else(|| "BGRA PixelShader was None".to_string())?;
 
+            let ps_hap_ycocg = match compile_hlsl(HAP_YCOCG_PS_HLSL, s!("ps_5_0")) {
+                Ok(blob) => {
+                    let mut ps_opt: Option<ID3D11PixelShader> = None;
+                    if unsafe {
+                        device.CreatePixelShader(blob_bytes(&blob), None, Some(&mut ps_opt))
+                    }
+                    .is_ok()
+                    {
+                        ps_opt
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+
             let sampler_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -1292,6 +1372,35 @@ mod win_impl {
                 Ok(pass) => (Some(pass), None),
                 Err(err) => (None, Some(err)),
             };
+            #[cfg(feature = "native-directwrite")]
+            let (text_cache, ps_premul_text, text_init_error) = {
+                match DWriteTextCache::new() {
+                    Ok(cache) => match compile_hlsl(PREMUL_TEXT_PS_HLSL, s!("ps_5_0")) {
+                        Ok(blob) => {
+                            let mut ps_opt: Option<ID3D11PixelShader> = None;
+                            match unsafe {
+                                device.CreatePixelShader(blob_bytes(&blob), None, Some(&mut ps_opt))
+                            } {
+                                Ok(()) => match ps_opt {
+                                    Some(ps) => (Some(cache), Some(ps), None),
+                                    None => (
+                                        None,
+                                        None,
+                                        Some("DirectWrite premultiplied PS was None".to_string()),
+                                    ),
+                                },
+                                Err(e) => (
+                                    None,
+                                    None,
+                                    Some(format!("DirectWrite CreatePixelShader failed: {}", e)),
+                                ),
+                            }
+                        }
+                        Err(e) => (None, None, Some(e)),
+                    },
+                    Err(e) => (None, None, Some(e)),
+                }
+            };
 
             Ok(Self {
                 device,
@@ -1303,6 +1412,7 @@ mod win_impl {
                 ps_nv12,
                 ps_yuv420p,
                 ps_bgra,
+                ps_hap_ycocg,
                 sampler,
                 blend_normal,
                 blend_screen,
@@ -1314,6 +1424,20 @@ mod win_impl {
                 visualizer_init_error,
                 mapping_pass,
                 mapping_init_error,
+                #[cfg(feature = "native-directwrite")]
+                text_cache,
+                #[cfg(feature = "native-directwrite")]
+                ps_premul_text,
+                #[cfg(feature = "native-directwrite")]
+                text_init_error,
+                #[cfg(feature = "spout")]
+                spout_sender: None,
+                #[cfg(feature = "spout")]
+                spout_error: None,
+                #[cfg(feature = "ndi")]
+                ndi_sender: None,
+                #[cfg(feature = "ndi")]
+                ndi_error: None,
                 frame_tex: None,
                 layer_textures: HashMap::new(),
                 layer_texture_versions: HashMap::new(),
@@ -1352,6 +1476,285 @@ mod win_impl {
             if let Some(mp) = self.mapping_pass.as_mut() {
                 mp.release_target();
             }
+        }
+
+        fn ensure_text_pass(&mut self) {
+            #[cfg(feature = "native-directwrite")]
+            {
+                if self.text_cache.is_none() && self.text_init_error.is_none() {
+                    match DWriteTextCache::new() {
+                        Ok(cache) => self.text_cache = Some(cache),
+                        Err(err) => self.text_init_error = Some(err),
+                    }
+                }
+                if self.ps_premul_text.is_none() && self.text_init_error.is_none() {
+                    match compile_hlsl(PREMUL_TEXT_PS_HLSL, s!("ps_5_0")) {
+                        Ok(blob) => {
+                            let mut ps_opt: Option<ID3D11PixelShader> = None;
+                            match unsafe {
+                                self.device
+                                    .CreatePixelShader(blob_bytes(&blob), None, Some(&mut ps_opt))
+                            } {
+                                Ok(()) => self.ps_premul_text = ps_opt,
+                                Err(e) => {
+                                    self.text_init_error = Some(format!(
+                                        "DirectWrite CreatePixelShader failed: {}",
+                                        e
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => self.text_init_error = Some(e),
+                    }
+                }
+            }
+        }
+
+        fn release_text_pass(&mut self) {
+            #[cfg(feature = "native-directwrite")]
+            {
+                unsafe {
+                    self.context.PSSetShaderResources(0, Some(&[None]));
+                }
+                if let Some(cache) = self.text_cache.as_mut() {
+                    cache.clear_textures();
+                }
+                self.text_cache = None;
+                self.ps_premul_text = None;
+            }
+        }
+
+        fn text_rasterizer_ready(&self) -> bool {
+            #[cfg(feature = "native-directwrite")]
+            {
+                self.text_cache.is_some() && self.ps_premul_text.is_some()
+            }
+            #[cfg(not(feature = "native-directwrite"))]
+            {
+                false
+            }
+        }
+
+        fn text_error(&self) -> Option<String> {
+            #[cfg(feature = "native-directwrite")]
+            {
+                self.text_init_error.clone()
+            }
+            #[cfg(not(feature = "native-directwrite"))]
+            {
+                Some(
+                    "DirectWrite native text feature not enabled; routing text layers to WebView2 overlay."
+                        .to_string(),
+                )
+            }
+        }
+
+        fn release_external_io(&mut self) {
+            #[cfg(feature = "spout")]
+            {
+                self.spout_sender = None;
+                self.spout_error = None;
+            }
+            #[cfg(feature = "ndi")]
+            {
+                self.ndi_sender = None;
+                self.ndi_error = None;
+            }
+        }
+
+        fn external_io_runtime_state(&self) -> ExternalVideoIoRuntimeState {
+            #[cfg(feature = "spout")]
+            let (spout_active, spout_error) = (self.spout_sender.is_some(), self.spout_error.clone());
+            #[cfg(not(feature = "spout"))]
+            let (spout_active, spout_error) = (false, None);
+
+            #[cfg(feature = "ndi")]
+            let (ndi_active, ndi_error) = (self.ndi_sender.is_some(), self.ndi_error.clone());
+            #[cfg(not(feature = "ndi"))]
+            let (ndi_active, ndi_error) = (false, None);
+
+            ExternalVideoIoRuntimeState {
+                spout_active,
+                spout_error,
+                ndi_active,
+                ndi_error,
+            }
+        }
+
+        #[allow(unused_variables)]
+        fn sync_and_publish_external_io(
+            &mut self,
+            sc: &IDXGISwapChain1,
+            cfg: &ExternalVideoIoConfig,
+        ) {
+            let need_backbuffer = cfg.spout_sender_enabled || cfg.ndi_sender_enabled;
+            if !need_backbuffer {
+                self.release_external_io();
+                return;
+            }
+
+            let back_buffer: Option<ID3D11Texture2D> = unsafe { sc.GetBuffer(0).ok() };
+
+            #[cfg(feature = "spout")]
+            {
+                if !cfg.spout_sender_enabled {
+                    self.spout_sender = None;
+                    self.spout_error = None;
+                } else {
+                    let needs_recreate = match self.spout_sender.as_ref() {
+                        Some(sender) => {
+                            !sender.matches(&cfg.spout_sender_name, self.width, self.height)
+                        }
+                        None => true,
+                    };
+                    if needs_recreate {
+                        self.spout_sender = None;
+                        match Spout2Sender::new(
+                            &self.device,
+                            &cfg.spout_sender_name,
+                            self.width,
+                            self.height,
+                        ) {
+                            Ok(sender) => {
+                                self.spout_sender = Some(sender);
+                                self.spout_error = None;
+                            }
+                            Err(err) => {
+                                self.spout_error = Some(err);
+                            }
+                        }
+                    }
+                    if let (Some(sender), Some(bb)) =
+                        (self.spout_sender.as_ref(), back_buffer.as_ref())
+                    {
+                        if let Err(err) = sender.publish_texture(&self.context, bb) {
+                            self.spout_error = Some(err);
+                            self.spout_sender = None;
+                        }
+                    }
+                }
+            }
+
+            #[cfg(feature = "ndi")]
+            {
+                if !cfg.ndi_sender_enabled {
+                    self.ndi_sender = None;
+                    self.ndi_error = None;
+                } else {
+                    let needs_recreate = match self.ndi_sender.as_ref() {
+                        Some(sender) => !sender.matches_name(&cfg.ndi_sender_name),
+                        None => true,
+                    };
+                    if needs_recreate {
+                        self.ndi_sender = None;
+                        match NdiSender::new(&cfg.ndi_sender_name) {
+                            Ok(sender) => {
+                                self.ndi_sender = Some(sender);
+                                self.ndi_error = None;
+                            }
+                            Err(err) => {
+                                self.ndi_error = Some(err);
+                            }
+                        }
+                    }
+                    if let (Some(sender), Some(bb)) =
+                        (self.ndi_sender.as_mut(), back_buffer.as_ref())
+                    {
+                        if let Err(err) = sender.publish_texture(
+                            &self.device,
+                            &self.context,
+                            bb,
+                            self.width,
+                            self.height,
+                        ) {
+                            self.ndi_error = Some(err);
+                            self.ndi_sender = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "native-directwrite")]
+        fn draw_text_layer(&mut self, layer: &NativeTextOverlayLayer) -> Result<(), (bool, String)> {
+            if layer.spec.opacity <= 0.0001 || !is_native_text_supported(&layer.spec) {
+                return Ok(());
+            }
+            let (Some(cache), Some(ps_premul)) =
+                (self.text_cache.as_mut(), self.ps_premul_text.clone())
+            else {
+                return Ok(());
+            };
+            let srv = match cache.get_or_rasterize(&self.device, &layer.spec, self.width, self.height)
+            {
+                Ok((cached, _hit)) => cached.srv.clone(),
+                Err(err) => {
+                    // Fail honestly to WebView2 fallback without crashing D3D11 video output.
+                    self.text_init_error = Some(err);
+                    self.text_cache = None;
+                    return Ok(());
+                }
+            };
+            let transform = LayerTransformCb {
+                rect_ndc: [-1.0, 1.0, 2.0, -2.0],
+                mirror_scale_rot: [1.0, 1.0, 1.0, 0.0],
+                offset_viewport: [0.0, 0.0, self.width as f32, self.height as f32],
+            };
+            // Opacity is already baked into Direct2D brushes so keep shader opacity at 1.0.
+            let effects = LayerEffectsCb {
+                opacity: 1.0,
+                brightness: 1.0,
+                contrast: 1.0,
+                saturation: 1.0,
+                invert_flag: 0.0,
+                hue_shift_rad: 0.0,
+                vignette: 0.0,
+                rgb_split: 0.0,
+            };
+            write_constant_buffer(&self.context, &self.cb_transform, &transform)
+                .map_err(|e| (false, e))?;
+            write_constant_buffer(&self.context, &self.cb_effects, &effects)
+                .map_err(|e| (false, e))?;
+            let blend_id = blend_mode_shader_id(&layer.blend_mode);
+            let active_blend = match blend_id {
+                1 => &self.blend_screen,
+                2 => &self.blend_add,
+                3 => &self.blend_multiply,
+                _ => &self.blend_normal,
+            };
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: self.width as f32,
+                Height: self.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            unsafe {
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context.IASetInputLayout(None);
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                self.context.VSSetShader(&self.vs, None);
+                self.context
+                    .VSSetConstantBuffers(0, Some(&[Some(self.cb_transform.clone())]));
+                self.context.PSSetShader(&ps_premul, None);
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(self.cb_effects.clone())]));
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                self.context
+                    .PSSetShaderResources(0, Some(&[Some(srv), None, None]));
+                self.context
+                    .OMSetBlendState(Some(active_blend), None, 0xFFFF_FFFF);
+                self.context.Draw(4, 0);
+            }
+            Ok(())
+        }
+
+        #[cfg(not(feature = "native-directwrite"))]
+        fn draw_text_layer(&mut self, _layer: &NativeTextOverlayLayer) -> Result<(), (bool, String)> {
+            Ok(())
         }
 
         fn ensure_mapping_pass_and_target(
@@ -1578,6 +1981,8 @@ mod win_impl {
                 return Ok(());
             }
             if let Some(sc) = self.swap_chain.as_ref() {
+                // Release shared Spout2 handles and NDI staging textures before resizing buffers.
+                self.release_external_io();
                 unsafe {
                     self.context.OMSetRenderTargets(None, None);
                     self.rtv = None;
@@ -1657,6 +2062,32 @@ mod win_impl {
                     plane1: None,
                     plane2: None,
                 }),
+                PixelFormat::HapBc1 => Ok(FrameTextures {
+                    format,
+                    width,
+                    height,
+                    plane0: create_dynamic_texture(
+                        device,
+                        align_to_block_dim(width),
+                        align_to_block_dim(height),
+                        DXGI_FORMAT_BC1_UNORM,
+                    )?,
+                    plane1: None,
+                    plane2: None,
+                }),
+                PixelFormat::HapBc3 | PixelFormat::HapYcocg => Ok(FrameTextures {
+                    format,
+                    width,
+                    height,
+                    plane0: create_dynamic_texture(
+                        device,
+                        align_to_block_dim(width),
+                        align_to_block_dim(height),
+                        DXGI_FORMAT_BC3_UNORM,
+                    )?,
+                    plane1: None,
+                    plane2: None,
+                }),
             }
         }
 
@@ -1706,6 +2137,21 @@ mod win_impl {
                 }
                 PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
                     upload_plane(context, &ft.plane0, data, w * 4, h)?;
+                }
+                PixelFormat::HapBc1 => {
+                    let (row_pitch, block_rows, _) =
+                        hap_texture_block_layout(frame.width, frame.height, HapVariant::HapRgb);
+                    upload_compressed_plane(context, &ft.plane0, data, row_pitch, block_rows)?;
+                }
+                PixelFormat::HapBc3 => {
+                    let (row_pitch, block_rows, _) =
+                        hap_texture_block_layout(frame.width, frame.height, HapVariant::HapAlpha);
+                    upload_compressed_plane(context, &ft.plane0, data, row_pitch, block_rows)?;
+                }
+                PixelFormat::HapYcocg => {
+                    let (row_pitch, block_rows, _) =
+                        hap_texture_block_layout(frame.width, frame.height, HapVariant::HapQ);
+                    upload_compressed_plane(context, &ft.plane0, data, row_pitch, block_rows)?;
                 }
             }
             Ok(())
@@ -1917,8 +2363,22 @@ mod win_impl {
                         ];
                         self.context.PSSetShaderResources(0, Some(&srvs));
                     }
-                    PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                    PixelFormat::Bgra8
+                    | PixelFormat::Rgba8
+                    | PixelFormat::HapBc1
+                    | PixelFormat::HapBc3 => {
                         self.context.PSSetShader(&self.ps_bgra, None);
+                        let srvs = [Some(ft.plane0.srv.clone()), None, None];
+                        self.context.PSSetShaderResources(0, Some(&srvs));
+                    }
+                    PixelFormat::HapYcocg => {
+                        let Some(ps) = self.ps_hap_ycocg.as_ref() else {
+                            return Err((
+                                false,
+                                "HAP YCoCg pixel shader is unavailable on this GPU driver".to_string(),
+                            ));
+                        };
+                        self.context.PSSetShader(ps, None);
                         let srvs = [Some(ft.plane0.srv.clone()), None, None];
                         self.context.PSSetShaderResources(0, Some(&srvs));
                     }
@@ -1934,7 +2394,9 @@ mod win_impl {
             blackout: bool,
             params: LayerRenderParams,
             visualizers: &[NativeVisualizerLayerState],
+            text_layers: &[NativeTextOverlayLayer],
             mapping: &OutputMappingConfig,
+            external_io: &ExternalVideoIoConfig,
             sync_interval: u32,
         ) -> Result<(), (bool, String)> {
             let Some(rtv) = self.rtv.clone() else {
@@ -1967,13 +2429,33 @@ mod win_impl {
                         self.draw_textured_quad(ft, params)?;
                     }
                 }
-                for viz in visualizers {
-                    self.draw_visualizer_layer(viz)?;
+                let mut vi = 0usize;
+                let mut ti = 0usize;
+                while vi < visualizers.len() || ti < text_layers.len() {
+                    let take_viz = match (visualizers.get(vi), text_layers.get(ti)) {
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (Some(v), Some(t)) => {
+                            (v.z_index, v.layer_id.as_str()) <= (t.z_index, t.layer_id.as_str())
+                        }
+                        (None, None) => break,
+                    };
+                    if take_viz {
+                        let viz = &visualizers[vi];
+                        vi += 1;
+                        self.draw_visualizer_layer(viz)?;
+                    } else {
+                        let txt = &text_layers[ti];
+                        ti += 1;
+                        self.draw_text_layer(txt)?;
+                    }
                 }
                 if let Some((_, scene_srv)) = offscreen.as_ref() {
                     self.draw_output_mapping_warp(&rtv, scene_srv, mapping)?;
                 }
             }
+
+            self.sync_and_publish_external_io(&sc, external_io);
 
             let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
             if hr.is_err() {
@@ -1988,7 +2470,9 @@ mod win_impl {
             blackout: bool,
             bindings: &[NativeLayerBinding],
             visualizers: &[NativeVisualizerLayerState],
+            text_layers: &[NativeTextOverlayLayer],
             mapping: &OutputMappingConfig,
+            external_io: &ExternalVideoIoConfig,
             sync_interval: u32,
         ) -> Result<(), (bool, String)> {
             let Some(rtv) = self.rtv.clone() else {
@@ -2016,37 +2500,52 @@ mod win_impl {
             }
 
             if !blackout {
-                // Two-pointer merge keeps video, image, and visualizer layers in exact z-order.
+                // Three-cursor merge keeps video, image, visualizer, and text layers in exact z-order.
                 let mut bi = 0usize;
                 let mut vi = 0usize;
-                while bi < bindings.len() || vi < visualizers.len() {
-                    let take_binding = match (bindings.get(bi), visualizers.get(vi)) {
-                        (Some(_), None) => true,
-                        (None, Some(_)) => false,
-                        (Some(b), Some(v)) => {
-                            (b.z_index, b.layer_id.as_str()) <= (v.z_index, v.layer_id.as_str())
+                let mut ti = 0usize;
+                while bi < bindings.len() || vi < visualizers.len() || ti < text_layers.len() {
+                    let b_key = bindings.get(bi).map(|b| (b.z_index, b.layer_id.as_str()));
+                    let v_key = visualizers.get(vi).map(|v| (v.z_index, v.layer_id.as_str()));
+                    let t_key = text_layers.get(ti).map(|t| (t.z_index, t.layer_id.as_str()));
+                    let next = [
+                        (0u8, b_key),
+                        (1u8, v_key),
+                        (2u8, t_key),
+                    ]
+                    .into_iter()
+                    .filter_map(|(kind, k)| k.map(|key| (key, kind)))
+                    .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    match next.map(|(_, kind)| kind) {
+                        Some(0) => {
+                            let binding = &bindings[bi];
+                            bi += 1;
+                            if binding.params.opacity <= 0.0001 {
+                                continue;
+                            }
+                            if let Some(ft) = self.layer_textures.get(&binding.source_key) {
+                                self.draw_textured_quad(ft, binding.params)?;
+                            }
                         }
-                        (None, None) => break,
-                    };
-                    if take_binding {
-                        let binding = &bindings[bi];
-                        bi += 1;
-                        if binding.params.opacity <= 0.0001 {
-                            continue;
+                        Some(1) => {
+                            let viz = &visualizers[vi];
+                            vi += 1;
+                            self.draw_visualizer_layer(viz)?;
                         }
-                        if let Some(ft) = self.layer_textures.get(&binding.source_key) {
-                            self.draw_textured_quad(ft, binding.params)?;
+                        Some(2) => {
+                            let txt = &text_layers[ti];
+                            ti += 1;
+                            self.draw_text_layer(txt)?;
                         }
-                    } else {
-                        let viz = &visualizers[vi];
-                        vi += 1;
-                        self.draw_visualizer_layer(viz)?;
+                        _ => break,
                     }
                 }
                 if let Some((_, scene_srv)) = offscreen.as_ref() {
                     self.draw_output_mapping_warp(&rtv, scene_srv, mapping)?;
                 }
             }
+
+            self.sync_and_publish_external_io(&sc, external_io);
 
             let hr = unsafe { sc.Present(sync_interval, DXGI_PRESENT(0)) };
             if hr.is_err() {
@@ -2109,8 +2608,10 @@ mod win_impl {
             if let Some(p) = pipeline.as_mut() {
                 p.has_frame = false;
                 p.clear_layer_textures();
+                p.release_external_io();
                 p.release_visualizer_pass();
                 p.release_mapping_pass();
+                p.release_text_pass();
             }
             lifecycle.handle_close();
             *dirty = false;
@@ -2121,6 +2622,11 @@ mod win_impl {
                 s.output_hwnd_active = false;
                 s.presented_fps = 0.0;
                 s.visualizer_shader_ready = false;
+                s.text_rasterizer_ready = false;
+                s.spout_active = false;
+                s.spout_error = None;
+                s.ndi_active = false;
+                s.ndi_error = None;
                 s.last_error = None;
             }
         }
@@ -2158,11 +2664,14 @@ mod win_impl {
             let mut frame_source: Option<Arc<DecodedFrameQueue>> = None;
             let mut layer_bindings: Vec<NativeLayerBinding> = Vec::new();
             let mut visualizer_layers: Vec<NativeVisualizerLayerState> = Vec::new();
+            let mut text_layers: Vec<NativeTextOverlayLayer> = Vec::new();
             let mut layer_clocks: HashMap<String, PresentationClock> = HashMap::new();
             let mut use_multi_layer = false;
             let mut blackout = false;
+            let mut loop_mode = LoopMode::Forward;
             let mut params = LayerRenderParams::default();
             let mut output_mapping = OutputMappingConfig::default();
+            let mut external_io_cfg = ExternalVideoIoConfig::default();
             let mut recovery = DeviceLossRecovery::new(3);
             let mut dirty = false;
             let mut always_on_top_state = true;
@@ -2198,6 +2707,8 @@ mod win_impl {
                                             s.nv12_srv_supported = p.nv12_srv_supported;
                                             s.visualizer_shader_ready = p.visualizer_pass.is_some();
                                             s.visualizer_error = p.visualizer_init_error.clone();
+                                            s.text_rasterizer_ready = p.text_rasterizer_ready();
+                                            s.text_error = p.text_error();
                                             s.last_error = None;
                                         }
                                         pipeline = Some(p);
@@ -2222,6 +2733,7 @@ mod win_impl {
                                         p.clear_layer_textures();
                                         p.release_visualizer_pass();
                                         p.release_mapping_pass();
+                                        p.release_text_pass();
                                     }
                                     layer_clocks.clear();
                                     hwnd = None;
@@ -2246,14 +2758,18 @@ mod win_impl {
                                     match res {
                                         Ok(()) => {
                                             p.ensure_visualizer_pass();
+                                            p.ensure_text_pass();
                                             let viz_ready = p.visualizer_pass.is_some();
                                             let viz_err = p.visualizer_init_error.clone();
+                                            let txt_ready = p.text_rasterizer_ready();
+                                            let txt_err = p.text_error();
                                             if plan.was_hidden {
                                                 // Clear any previous session's frame before revealing.
                                                 p.has_frame = false;
                                                 let _ = p.render_and_present(
                                                     true,
                                                     params,
+                                                    &[],
                                                     &[],
                                                     &output_mapping,
                                                     0,
@@ -2278,6 +2794,8 @@ mod win_impl {
                                                 s.presented_fps = 0.0;
                                                 s.visualizer_shader_ready = viz_ready;
                                                 s.visualizer_error = viz_err;
+                                                s.text_rasterizer_ready = txt_ready;
+                                                s.text_error = txt_err;
                                                 s.last_error = None;
                                             }
                                         }
@@ -2300,12 +2818,16 @@ mod win_impl {
                                             match p.attach_hwnd(h, safe_w, safe_h) {
                                                 Ok(()) => {
                                                     p.ensure_visualizer_pass();
+                                                    p.ensure_text_pass();
                                                     let viz_ready = p.visualizer_pass.is_some();
                                                     let viz_err = p.visualizer_init_error.clone();
+                                                    let txt_ready = p.text_rasterizer_ready();
+                                                    let txt_err = p.text_error();
                                                     p.has_frame = false;
                                                     let _ = p.render_and_present(
                                                         true,
                                                         params,
+                                                        &[],
                                                         &[],
                                                         &output_mapping,
                                                         0,
@@ -2326,6 +2848,8 @@ mod win_impl {
                                                         s.presented_fps = 0.0;
                                                         s.visualizer_shader_ready = viz_ready;
                                                         s.visualizer_error = viz_err;
+                                                        s.text_rasterizer_ready = txt_ready;
+                                                        s.text_error = txt_err;
                                                         s.last_error = None;
                                                     }
                                                     dirty = true;
@@ -2459,9 +2983,30 @@ mod win_impl {
                                 dirty = true;
                             }
                         }
+                        PresenterCommand::SetTextLayers(mut layers) => {
+                            layers.sort_by(|a, b| {
+                                a.z_index
+                                    .cmp(&b.z_index)
+                                    .then_with(|| a.layer_id.cmp(&b.layer_id))
+                            });
+                            text_layers = layers;
+                            if lifecycle.visible {
+                                dirty = true;
+                            }
+                        }
+                        PresenterCommand::SetLoopMode(mode) => {
+                            loop_mode = mode;
+                            if let Ok(mut s) = status.lock() {
+                                s.loop_mode = loop_mode;
+                            }
+                            if lifecycle.visible {
+                                dirty = true;
+                            }
+                        }
                         PresenterCommand::SetPlaybackState { playing, speed } => {
+                            let safe_speed = clamp_playback_speed(speed);
                             clock.set_playing(playing);
-                            clock.set_speed(speed);
+                            clock.set_speed(safe_speed);
                             last_clock_tick = Instant::now();
                             if !playing {
                                 if let Ok(mut s) = status.lock() {
@@ -2474,9 +3019,10 @@ mod win_impl {
                             playing,
                             speed,
                         } => {
+                            let safe_speed = clamp_playback_speed(speed);
                             clock.reset_for_seek(position_ms);
                             clock.set_playing(playing);
-                            clock.set_speed(speed);
+                            clock.set_speed(safe_speed);
                             last_clock_tick = Instant::now();
                             fps_window_start = Instant::now();
                             fps_window_presents = 0;
@@ -2491,7 +3037,8 @@ mod win_impl {
                             playing,
                             speed,
                         } => {
-                            clock.sync_external_clock(position_ms, playing, speed);
+                            let safe_speed = clamp_playback_speed(speed);
+                            clock.sync_external_clock(position_ms, playing, safe_speed);
                             if let Ok(mut s) = status.lock() {
                                 s.clock_drift_ms = clock.last_drift_ms();
                                 if !playing {
@@ -2550,14 +3097,34 @@ mod win_impl {
                             output_mapping = cfg.sanitized();
                             dirty = true;
                         }
+                        PresenterCommand::SetExternalVideoIo(cfg) => {
+                            external_io_cfg = cfg;
+                            if !external_io_cfg.spout_sender_enabled
+                                && !external_io_cfg.ndi_sender_enabled
+                            {
+                                if let Some(p) = pipeline.as_mut() {
+                                    p.release_external_io();
+                                }
+                                if let Ok(mut s) = status.lock() {
+                                    s.spout_active = false;
+                                    s.spout_error = None;
+                                    s.ndi_active = false;
+                                    s.ndi_error = None;
+                                }
+                            } else {
+                                dirty = true;
+                            }
+                        }
                         PresenterCommand::SetComputeMode(new_mode) => {
                             if new_mode != compute_mode {
                                 compute_mode = new_mode;
                                 if let Some(mut old_p) = pipeline.take() {
                                     let prev_w = old_p.width.max(320);
                                     let prev_h = old_p.height.max(180);
+                                    old_p.release_external_io();
                                     old_p.release_visualizer_pass();
                                     old_p.release_mapping_pass();
+                                    old_p.release_text_pass();
                                     old_p.detach_swapchain();
                                     drop(old_p);
                                     match D3d11Pipeline::new(compute_mode) {
@@ -2581,6 +3148,9 @@ mod win_impl {
                                                                 new_p.visualizer_pass.is_some();
                                                             s.visualizer_error =
                                                                 new_p.visualizer_init_error.clone();
+                                                            s.text_rasterizer_ready =
+                                                                new_p.text_rasterizer_ready();
+                                                            s.text_error = new_p.text_error();
                                                             s.last_error = None;
                                                         }
                                                         if active {
@@ -2591,6 +3161,7 @@ mod win_impl {
                                                         if let Ok(mut s) = status.lock() {
                                                             s.swapchain_active = false;
                                                             s.visualizer_shader_ready = false;
+                                                            s.text_rasterizer_ready = false;
                                                             s.presented_fps = 0.0;
                                                             s.last_error = Some(err);
                                                         }
@@ -2608,6 +3179,9 @@ mod win_impl {
                                                     new_p.visualizer_pass.is_some();
                                                 s.visualizer_error =
                                                     new_p.visualizer_init_error.clone();
+                                                s.text_rasterizer_ready =
+                                                    new_p.text_rasterizer_ready();
+                                                s.text_error = new_p.text_error();
                                                 s.last_error = None;
                                             }
                                             pipeline = Some(new_p);
@@ -2617,6 +3191,7 @@ mod win_impl {
                                                 s.device_created = false;
                                                 s.swapchain_active = false;
                                                 s.visualizer_shader_ready = false;
+                                                s.text_rasterizer_ready = false;
                                                 s.presented_fps = 0.0;
                                                 s.last_error = Some(err);
                                             }
@@ -2630,6 +3205,7 @@ mod win_impl {
                             // re-opening does not re-trigger GPU overlay/DWM hooks or lag.
                             OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
                             visualizer_layers.clear();
+                            text_layers.clear();
                             layer_clocks.clear();
                             Self::park_output_closed(
                                 hwnd,
@@ -2645,11 +3221,14 @@ mod win_impl {
                             OUTPUT_CLOSE_REQUESTED.store(false, Ordering::Release);
                             layer_bindings.clear();
                             visualizer_layers.clear();
+                            text_layers.clear();
                             layer_clocks.clear();
                             if let Some(p) = pipeline.as_mut() {
                                 p.clear_layer_textures();
+                                p.release_external_io();
                                 p.release_visualizer_pass();
                                 p.release_mapping_pass();
+                                p.release_text_pass();
                                 p.detach_swapchain();
                             }
                             drop(pipeline);
@@ -2661,10 +3240,15 @@ mod win_impl {
                                 }
                             }
                             if let Ok(mut s) = status.lock() {
+                                s.spout_active = false;
+                                s.spout_error = None;
+                                s.ndi_active = false;
+                                s.ndi_error = None;
                                 s.swapchain_active = false;
                                 s.output_hwnd_active = false;
                                 s.device_created = false;
                                 s.visualizer_shader_ready = false;
+                                s.text_rasterizer_ready = false;
                                 s.presented_fps = 0.0;
                             }
                             return;
@@ -2681,6 +3265,7 @@ mod win_impl {
                             p.clear_layer_textures();
                             p.release_visualizer_pass();
                             p.release_mapping_pass();
+                            p.release_text_pass();
                             p.detach_swapchain();
                         }
                         layer_clocks.clear();
@@ -2847,7 +3432,9 @@ mod win_impl {
                                 blackout,
                                 &layer_bindings,
                                 &visualizer_layers,
+                                &text_layers,
                                 &output_mapping,
+                                &external_io_cfg,
                                 1,
                             )
                         } else {
@@ -2855,10 +3442,15 @@ mod win_impl {
                                 blackout,
                                 params,
                                 &visualizer_layers,
+                                &text_layers,
                                 &output_mapping,
+                                &external_io_cfg,
                                 1,
                             )
                         };
+                        let txt_ready = p.text_rasterizer_ready();
+                        let txt_err = p.text_error();
+                        let io_state = p.external_io_runtime_state();
                         match present_res {
                             Ok(()) => {
                                 dirty = false;
@@ -2875,6 +3467,12 @@ mod win_impl {
                                 };
                                 if let Ok(mut s) = status.lock() {
                                     s.presented_frames = s.presented_frames.saturating_add(1);
+                                    s.text_rasterizer_ready = txt_ready;
+                                    s.text_error = txt_err;
+                                    s.spout_active = io_state.spout_active;
+                                    s.spout_error = io_state.spout_error;
+                                    s.ndi_active = io_state.ndi_active;
+                                    s.ndi_error = io_state.ndi_error;
                                     if let Some(fps) = updated_fps {
                                         s.presented_fps = fps;
                                     }
@@ -2886,13 +3484,18 @@ mod win_impl {
                                     if let Ok(mut s) = status.lock() {
                                         s.device_lost_recoveries =
                                             s.device_lost_recoveries.saturating_add(1);
+                                        s.text_rasterizer_ready = false;
+                                        s.spout_active = false;
+                                        s.ndi_active = false;
                                         s.last_error = Some(format!(
                                             "{} (recreating device, attempt {})",
                                             err, recovery.attempts
                                         ));
                                     }
+                                    p.release_external_io();
                                     p.release_visualizer_pass();
                                     p.release_mapping_pass();
+                                    p.release_text_pass();
                                     p.detach_swapchain();
                                     pipeline = None;
                                     let mut cancelled_during_backoff = false;
@@ -2927,6 +3530,8 @@ mod win_impl {
                                                     .store(false, Ordering::Release);
                                                 deferred_cmds.clear();
                                                 layer_bindings.clear();
+                                                visualizer_layers.clear();
+                                                text_layers.clear();
                                                 layer_clocks.clear();
                                                 if lifecycle.handle_shutdown() {
                                                     if let Some(h) = hwnd.take() {
@@ -3008,6 +3613,10 @@ mod win_impl {
                                                                         new_p.visualizer_pass.is_some();
                                                                     s.visualizer_error =
                                                                         new_p.visualizer_init_error.clone();
+                                                                    s.text_rasterizer_ready =
+                                                                        new_p.text_rasterizer_ready();
+                                                                    s.text_error =
+                                                                        new_p.text_error();
                                                                     s.last_error = None;
                                                                 }
                                                                 unsafe {
