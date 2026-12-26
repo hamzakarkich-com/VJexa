@@ -21,6 +21,7 @@ use tauri::{AppHandle, Emitter};
 pub const DEFAULT_REMOTE_PORT: u16 = 8787;
 const MAX_CLIENTS: usize = 8;
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADER_LINES: usize = 64;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const REMOTE_COMMAND_EVENT: &str = "vjexa-remote-command";
 
@@ -38,7 +39,8 @@ pub struct RemoteServerStatus {
 }
 
 struct ClientHandle {
-    stream: TcpStream,
+    id: u64,
+    writer: Arc<Mutex<TcpStream>>,
 }
 
 struct RunningServer {
@@ -49,6 +51,7 @@ struct RunningServer {
     shutdown: Arc<AtomicBool>,
     clients: Arc<Mutex<Vec<ClientHandle>>>,
     client_count: Arc<AtomicUsize>,
+    next_client_id: Arc<AtomicUsize>,
     last_state_json: Arc<Mutex<Option<String>>>,
 }
 
@@ -128,11 +131,13 @@ impl RemoteServerState {
         let shutdown = Arc::new(AtomicBool::new(false));
         let clients: Arc<Mutex<Vec<ClientHandle>>> = Arc::new(Mutex::new(Vec::new()));
         let client_count = Arc::new(AtomicUsize::new(0));
+        let next_client_id = Arc::new(AtomicUsize::new(1));
         let last_state_json: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_clients = Arc::clone(&clients);
         let accept_count = Arc::clone(&client_count);
+        let accept_next_id = Arc::clone(&next_client_id);
         let accept_state = Arc::clone(&last_state_json);
         let accept_pin = pin.clone();
 
@@ -140,10 +145,16 @@ impl RemoteServerState {
             while !accept_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _addr)) => {
+                        // CRITICAL (Windows Winsock2): accepted sockets inherit non-blocking mode
+                        // from the listener, causing immediate WouldBlock errors during handshake.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+
                         if accept_count.load(Ordering::Relaxed) >= MAX_CLIENTS {
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
                         }
+                        let client_id = accept_next_id.fetch_add(1, Ordering::Relaxed) as u64;
                         let pin_copy = accept_pin.clone();
                         let clients_copy = Arc::clone(&accept_clients);
                         let count_copy = Arc::clone(&accept_count);
@@ -152,6 +163,7 @@ impl RemoteServerState {
                         let app_copy = app.clone();
                         thread::spawn(move || {
                             handle_connection(
+                                client_id,
                                 stream,
                                 &pin_copy,
                                 clients_copy,
@@ -184,6 +196,7 @@ impl RemoteServerState {
             shutdown,
             clients,
             client_count,
+            next_client_id,
             last_state_json,
         });
         drop(guard);
@@ -196,7 +209,9 @@ impl RemoteServerState {
                 srv.shutdown.store(true, Ordering::Relaxed);
                 if let Ok(mut clients) = srv.clients.lock() {
                     for client in clients.drain(..) {
-                        let _ = client.stream.shutdown(Shutdown::Both);
+                        if let Ok(s) = client.writer.lock() {
+                            let _ = s.shutdown(Shutdown::Both);
+                        }
                     }
                 }
                 srv.client_count.store(0, Ordering::Relaxed);
@@ -220,7 +235,12 @@ impl RemoteServerState {
 
         let frame = encode_ws_text_frame(payload_json);
         let Ok(mut list) = clients_arc.lock() else { return };
-        list.retain_mut(|client| client.stream.write_all(&frame).is_ok());
+        list.retain(|client| {
+            let Ok(mut s) = client.writer.lock() else {
+                return false;
+            };
+            s.write_all(&frame).is_ok()
+        });
     }
 }
 
@@ -256,14 +276,29 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 fn detect_lan_ips() -> Vec<String> {
-    let mut ips = Vec::new();
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-        // connect() on UDP does not send packets; it asks the OS routing table which local IP is primary.
-        if socket.connect("10.255.255.255:1").is_ok() {
-            if let Ok(local) = socket.local_addr() {
-                let ip = local.ip().to_string();
-                if ip != "0.0.0.0" && ip != "127.0.0.1" {
-                    ips.push(ip);
+    let mut ips: Vec<String> = Vec::new();
+    // Probe common LAN/internet routing targets (UDP connect sends zero packets).
+    // Ordering prefers real internet-facing Wi-Fi/Ethernet adapters over isolated virtual subnets.
+    const PROBE_TARGETS: &[&str] = &[
+        "8.8.8.8:80",
+        "1.1.1.1:80",
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "192.168.43.1:80",
+        "10.255.255.255:1",
+    ];
+    for target in PROBE_TARGETS {
+        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect(target).is_ok() {
+                if let Ok(local) = socket.local_addr() {
+                    let ip = local.ip().to_string();
+                    if ip != "0.0.0.0"
+                        && ip != "127.0.0.1"
+                        && !ip.starts_with("169.254.")
+                        && !ips.contains(&ip)
+                    {
+                        ips.push(ip);
+                    }
                 }
             }
         }
@@ -457,6 +492,7 @@ fn read_ws_frame(reader: &mut impl Read) -> ReadFrameOutcome {
 }
 
 fn handle_connection(
+    client_id: u64,
     mut stream: TcpStream,
     expected_pin: &str,
     clients: Arc<Mutex<Vec<ClientHandle>>>,
@@ -465,6 +501,9 @@ fn handle_connection(
     last_state_json: Arc<Mutex<Option<String>>>,
     app: AppHandle,
 ) {
+    // Ensure blocking mode + TCP_NODELAY even if called directly in tests.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -479,7 +518,7 @@ fn handle_connection(
     }
 
     let mut ws_key: Option<String> = None;
-    loop {
+    for _ in 0..MAX_HTTP_HEADER_LINES {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() {
             return;
@@ -511,6 +550,7 @@ fn handle_connection(
         let err_json = r#"{"type":"AUTH_ERROR","message":"Invalid PIN"}"#;
         let _ = stream.write_all(&encode_ws_text_frame(err_json));
         let _ = stream.write_all(&encode_ws_close_frame(4401, "Invalid PIN"));
+        let _ = stream.flush();
         let _ = stream.shutdown(Shutdown::Both);
         return;
     }
@@ -531,10 +571,13 @@ fn handle_connection(
         }
     }
 
-    let Ok(writer_clone) = stream.try_clone() else { return };
+    let writer = Arc::new(Mutex::new(stream));
     client_count.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut list) = clients.lock() {
-        list.push(ClientHandle { stream: writer_clone });
+        list.push(ClientHandle {
+            id: client_id,
+            writer: Arc::clone(&writer),
+        });
     }
 
     let _ = reader.get_ref().set_read_timeout(Some(Duration::from_millis(500)));
@@ -545,19 +588,27 @@ fn handle_connection(
             ReadFrameOutcome::Closed => break,
             ReadFrameOutcome::Frame(0x8, _) => break, // Close frame
             ReadFrameOutcome::Frame(0x9, payload) => {
-                // Ping -> Pong
+                // Ping -> Pong (serialized via writer mutex)
                 let mut pong = Vec::with_capacity(payload.len() + 2);
                 pong.push(0x8A);
                 pong.push(payload.len().min(125) as u8);
                 pong.extend_from_slice(&payload[..payload.len().min(125)]);
-                let _ = stream.write_all(&pong);
+                if let Ok(mut s) = writer.lock() {
+                    if s.write_all(&pong).is_err() {
+                        break;
+                    }
+                }
             }
             ReadFrameOutcome::Frame(0x1, payload) => {
                 if let Ok(text) = std::str::from_utf8(&payload) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
                         let cmd = val.get("command").unwrap_or(&val);
                         if cmd.get("type").and_then(|v| v.as_str()) == Some("PING") {
-                            let _ = stream.write_all(&encode_ws_text_frame(r#"{"type":"PONG"}"#));
+                            if let Ok(mut s) = writer.lock() {
+                                if s.write_all(&encode_ws_text_frame(r#"{"type":"PONG"}"#)).is_err() {
+                                    break;
+                                }
+                            }
                         } else if let Ok(cmd_str) = serde_json::to_string(cmd) {
                             let _ = app.emit(REMOTE_COMMAND_EVENT, cmd_str);
                         }
@@ -568,8 +619,13 @@ fn handle_connection(
         }
     }
 
+    if let Ok(mut list) = clients.lock() {
+        list.retain(|c| c.id != client_id);
+    }
     client_count.fetch_sub(1, Ordering::Relaxed);
-    let _ = stream.shutdown(Shutdown::Both);
+    if let Ok(s) = writer.lock() {
+        let _ = s.shutdown(Shutdown::Both);
+    }
 }
 
 #[cfg(test)]

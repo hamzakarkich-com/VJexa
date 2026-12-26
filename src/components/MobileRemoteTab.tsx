@@ -14,8 +14,18 @@ export function MobileRemoteTab() {
   const [port, setPort] = useState(REMOTE_DEFAULT_PORT);
   const [status, setStatus] = useState<RemoteServerStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [selectedIp, setSelectedIp] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<'url' | 'pin' | null>(null);
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const activeIp =
+    selectedIp && status?.hostIps?.includes(selectedIp)
+      ? selectedIp
+      : (status?.primaryIp ?? status?.hostIps?.[0] ?? '127.0.0.1');
+
+  const activeWsUrl = status?.running
+    ? `ws://${activeIp}:${status.port}/ws?token=${status.pin}`
+    : null;
 
   const refreshStatus = useCallback(async () => {
     if (!isTauri) return;
@@ -33,8 +43,8 @@ export function MobileRemoteTab() {
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
-    if (!canvas || !status?.running || !status.wsUrl) return;
-    QRCode.toCanvas(canvas, status.wsUrl, {
+    if (!canvas || !status?.running || !activeWsUrl) return;
+    QRCode.toCanvas(canvas, activeWsUrl, {
       width: 176,
       margin: 2,
       color: {
@@ -42,7 +52,7 @@ export function MobileRemoteTab() {
         light: '#edf0f3',
       },
     }).catch(() => {});
-  }, [status?.running, status?.wsUrl]);
+  }, [activeWsUrl, status?.running]);
 
   const handleStart = async () => {
     setBusy(true);
@@ -175,16 +185,11 @@ export function MobileRemoteTab() {
               <div className="mb-1 text-[11px] text-vj-text-muted">Connection URL (QR payload)</div>
               <div className="flex items-center gap-2">
                 <code className="flex-1 truncate rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 font-mono text-[11px] text-vj-primary-text">
-                  {status.wsUrl ?? `ws://127.0.0.1:${status.port}/ws?token=${status.pin}`}
+                  {activeWsUrl}
                 </code>
                 <button
                   type="button"
-                  onClick={() =>
-                    copyText(
-                      status.wsUrl ?? `ws://127.0.0.1:${status.port}/ws?token=${status.pin}`,
-                      'url'
-                    )
-                  }
+                  onClick={() => copyText(activeWsUrl ?? '', 'url')}
                   className="vj-btn vj-btn-secondary vj-btn-sm"
                 >
                   {copiedField === 'url' ? (
@@ -200,9 +205,24 @@ export function MobileRemoteTab() {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <div className="mb-1 text-[11px] text-vj-text-muted">Desktop IP</div>
-                <div className="rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 font-mono text-[12px] text-vj-text">
-                  {status.primaryIp ?? '127.0.0.1'}
-                </div>
+                {status.hostIps.length > 1 ? (
+                  <select
+                    aria-label="Desktop LAN IP"
+                    value={activeIp}
+                    onChange={(e) => setSelectedIp(e.target.value)}
+                    className="vj-select h-8 font-mono text-[12px]"
+                  >
+                    {status.hostIps.map((ip) => (
+                      <option key={ip} value={ip}>
+                        {ip}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="rounded-md border border-vj-border bg-vj-surface px-2.5 py-1.5 font-mono text-[12px] text-vj-text">
+                    {activeIp}
+                  </div>
+                )}
               </div>
               <div>
                 <div className="mb-1 text-[11px] text-vj-text-muted">Session PIN</div>

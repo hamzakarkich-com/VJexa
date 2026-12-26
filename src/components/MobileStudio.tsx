@@ -134,6 +134,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const manualDisconnectRef = useRef(false);
+  const everConnectedRef = useRef(false);
   const tapTimesRef = useRef<number[]>([]);
   const flashTimerRef = useRef<number | null>(null);
   const clipUrlsRef = useRef<Record<string, string>>({});
@@ -238,6 +239,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
   const disconnectRemote = useCallback(() => {
     manualDisconnectRef.current = true;
+    everConnectedRef.current = false;
     if (reconnectTimerRef.current) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -301,6 +303,7 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        everConnectedRef.current = true;
         setConnStatus('connected');
         setConnError(null);
         setMode('remote');
@@ -333,12 +336,15 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
 
       ws.onerror = () => {
         setConnStatus((curr) => (curr === 'auth-error' ? curr : 'error'));
-        setConnError('Could not reach Desktop. Check Wi-Fi, IP, and Windows Firewall.');
+        setConnError(
+          `Could not reach ${targetHost}:${targetPort}. Check Wi-Fi, IP, and Windows Firewall.`
+        );
       };
 
       ws.onclose = (ev) => {
         if (wsRef.current === ws) wsRef.current = null;
         if (ev.code === 4401) {
+          everConnectedRef.current = false;
           setConnStatus('auth-error');
           setConnError('Invalid PIN. Check the code on VJexa Desktop.');
           manualDisconnectRef.current = true;
@@ -346,6 +352,10 @@ export function MobileStudio({ onSwitchToDesktop }: MobileStudioProps) {
         }
         if (manualDisconnectRef.current) {
           setConnStatus((curr) => (curr === 'auth-error' ? curr : 'disconnected'));
+          return;
+        }
+        if (!everConnectedRef.current) {
+          setConnStatus((curr) => (curr === 'auth-error' ? curr : 'error'));
           return;
         }
         setConnStatus('disconnected');
