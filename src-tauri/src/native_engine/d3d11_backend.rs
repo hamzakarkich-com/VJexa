@@ -469,9 +469,10 @@ mod win_impl {
         VISUALIZER_INSTANCED_VS_HLSL,
     };
     use crate::native_engine::hap_decoder::{
-        align_to_block_dim, hap_texture_block_layout, is_hap_file_candidate, HapVariant,
-        HAP_YCOCG_PS_HLSL,
+        align_to_block_dim, hap_texture_block_layout, HapVariant, HAP_YCOCG_PS_HLSL,
     };
+    #[cfg(feature = "d3d11va-mf")]
+    use crate::native_engine::hap_decoder::is_hap_file_candidate;
     #[cfg(feature = "d3d11va-mf")]
     use crate::native_engine::d3d11va_decoder::{
         mf_win::{try_activate_hw_reader, D3d11vaFrame, MfHwReader},
@@ -521,9 +522,12 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
-        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM,
-        DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
         DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    };
+    #[cfg(feature = "d3d11va-mf")]
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM,
     };
     use windows::Win32::Graphics::Dxgi::{
         IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
