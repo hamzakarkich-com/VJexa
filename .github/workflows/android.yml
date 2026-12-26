@@ -68,13 +68,20 @@ jobs:
           node-version: "22"
 
       - name: Set up Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "Using preinstalled Android SDK at ${SDK_ROOT}"
+          if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Install dependencies
         run: npm install
@@ -162,23 +169,23 @@ jobs:
             gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${process.env.BUILD_VER}"`);
 
             if (!gradle.includes("SIGNING_KEY_FILE")) {
-              const signingBlock = `
-          signingConfigs {
-              release {
-                  if (System.getenv("SIGNING_KEY_FILE")) {
-                      storeFile file(System.getenv("SIGNING_KEY_FILE"))
-                      storePassword System.getenv("KEY_STORE_PASSWORD")
-                      keyAlias System.getenv("KEY_ALIAS")
-                      keyPassword System.getenv("KEY_PASSWORD")
-                  }
-              }
-          }
-          `;
-              gradle = gradle.replace("buildTypes {", `${signingBlock}\n    buildTypes {`);
               gradle = gradle.replace(
-                /release\s*\{/,
-                `release {\n            if (System.getenv("SIGNING_KEY_FILE")) {\n                signingConfig signingConfigs.release\n            }`
+                /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
+                `$1\n            if (System.getenv("SIGNING_KEY_FILE")) {\n                signingConfig signingConfigs.release\n            }`
               );
+              const signingBlock = `
+    signingConfigs {
+        release {
+            if (System.getenv("SIGNING_KEY_FILE")) {
+                storeFile file(System.getenv("SIGNING_KEY_FILE"))
+                storePassword System.getenv("KEY_STORE_PASSWORD")
+                keyAlias System.getenv("KEY_ALIAS")
+                keyPassword System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+`;
+              gradle = gradle.replace("buildTypes {", `${signingBlock}\n    buildTypes {`);
             }
             fs.writeFileSync(gradlePath, gradle, "utf8");
           '
@@ -209,7 +216,7 @@ jobs:
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
-          printf '%s' "$SIGNING_KEY" | base64 -d > "$RUNNER_TEMP/vjexa-release.jks"
+          printf '%s' "$SIGNING_KEY" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/vjexa-release.jks"
           echo "SIGNING_KEY_FILE=$RUNNER_TEMP/vjexa-release.jks" >> "$GITHUB_ENV"
 
       - name: Build signed release APK and AAB
