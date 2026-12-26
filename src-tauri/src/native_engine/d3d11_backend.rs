@@ -474,8 +474,8 @@ mod win_impl {
     };
     #[cfg(feature = "d3d11va-mf")]
     use crate::native_engine::d3d11va_decoder::{
-        mf_win::{try_activate_hw_reader, MfHwReader},
-        D3d11vaDecoderPool, D3d11vaFrame, D3d11vaSurfaceFormat, HwFallbackReason,
+        mf_win::{try_activate_hw_reader, D3d11vaFrame, MfHwReader},
+        D3d11vaDecoderPool, D3d11vaSurfaceFormat, HwFallbackReason,
     };
     #[cfg(feature = "native-directwrite")]
     use crate::native_engine::text_overlay_dwrite::{
