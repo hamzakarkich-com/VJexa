@@ -1562,6 +1562,13 @@ fn native_audio_stop(
 }
 
 #[tauri::command]
+fn native_audio_visualizer_frame(
+    state: tauri::State<'_, NativeEngineManager>,
+) -> Result<native_engine::visualizer_native::VisualizerSyncFrame, String> {
+    state.native_audio_visualizer_frame()
+}
+
+#[tauri::command]
 fn get_d3d11va_pool_status(
     state: tauri::State<'_, NativeEngineManager>,
 ) -> Result<native_engine::d3d11va_decoder::D3d11vaPoolStatus, String> {
@@ -1667,6 +1674,7 @@ pub fn run() {
             native_audio_open,
             native_audio_control,
             native_audio_stop,
+            native_audio_visualizer_frame,
             native_renderer_set_loop_mode,
             get_d3d11va_pool_status,
             get_native_text_status,

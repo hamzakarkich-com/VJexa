@@ -100,6 +100,8 @@ export class PlaybackEngine {
   private masterOpacity = 100;
   private masterVolume = 100;
   private masterMute = false;
+  private nativeAudioSuppressedLayerId: string | null = null;
+  private externalVisualizerFrames = new Map<string, VisualizerSyncFrame>();
   private blackout = false;
   private flashActive = false;
   private audioPulse = 0;
@@ -587,12 +589,49 @@ export class PlaybackEngine {
           result[l.id] = buildVisualizerSyncFrame(sample);
         }
       }
+      const extFrame = this.externalVisualizerFrames.get(l.id);
+      if (extFrame) {
+        if (!result) result = {};
+        result[l.id] = extFrame;
+      }
     }
     return result;
   }
 
   public getVisualizerFrames(): Record<string, VisualizerSyncFrame> | undefined {
     return this.collectVisualizerFrames();
+  }
+
+  /**
+   * Suppresses (mutes) the WebView2 `<audio>` element for a single layer ONLY while
+   * the native WASAPI backend is actively playing that track (prevents double audio).
+   * Passing `null` immediately restores normal WebView2 volume/mute rules.
+   */
+  public setNativeAudioSuppressedLayer(layerId: string | null): void {
+    const prev = this.nativeAudioSuppressedLayerId;
+    if (prev === layerId) return;
+    this.nativeAudioSuppressedLayerId = layerId;
+    if (prev) {
+      const prevLayer = this.layers.find((l) => l.id === prev);
+      if (prevLayer) this.applyMediaProps(prevLayer);
+    }
+    if (layerId) {
+      const nextLayer = this.layers.find((l) => l.id === layerId);
+      if (nextLayer) this.applyMediaProps(nextLayer);
+    }
+  }
+
+  public getNativeAudioSuppressedLayer(): string | null {
+    return this.nativeAudioSuppressedLayerId;
+  }
+
+  /** Feeds FFT frames sampled from native WASAPI audio into preview/D3D11 visualizers. */
+  public setExternalVisualizerFrame(layerId: string, frame: VisualizerSyncFrame | null): void {
+    if (!frame) {
+      this.externalVisualizerFrames.delete(layerId);
+    } else {
+      this.externalVisualizerFrames.set(layerId, frame);
+    }
   }
 
   private throttledVisualizerSync(): void {
@@ -806,8 +845,16 @@ export class PlaybackEngine {
     const el = this.elements.get(layer.id);
     if (el && typeof HTMLMediaElement !== 'undefined' && el instanceof HTMLMediaElement) {
       if (layer.mediaType === 'video' || layer.mediaType === 'audio') {
-        el.volume = this.computeEffectiveVolume(layer);
-        el.muted = layer.mute || !layer.enabled || this.masterMute || this.blackout || this.masterVolume <= 0;
+        const suppressedByNativeAudio =
+          layer.mediaType === 'audio' && layer.id === this.nativeAudioSuppressedLayerId;
+        el.volume = suppressedByNativeAudio ? 0 : this.computeEffectiveVolume(layer);
+        el.muted =
+          suppressedByNativeAudio ||
+          layer.mute ||
+          !layer.enabled ||
+          this.masterMute ||
+          this.blackout ||
+          this.masterVolume <= 0;
         el.loop = layer.loop && !this.hasValidOutPoint(layer);
         el.playbackRate = normalizeSpeed(layer.speed);
       } else {
@@ -2661,6 +2708,8 @@ export class PlaybackEngine {
     this.onThumbnailCb = undefined;
     this.videoProgress.clear();
     this.reloadingLayerIds.clear();
+    this.nativeAudioSuppressedLayerId = null;
+    this.externalVisualizerFrames.clear();
     this.layerSeekSeq.clear();
     this.vizRevision.clear();
     this.lastVizSampleSig.clear();

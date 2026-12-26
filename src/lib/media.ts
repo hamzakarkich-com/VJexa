@@ -204,7 +204,7 @@ export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = {
   confirmDeletes: true,
   gridSize: 'normal',
   autosaveEnabled: true,
-  outputEngine: 'webview2',
+  outputEngine: 'd3d11',
   computeMode: 'auto',
   performanceMode: 'auto',
   outputAlwaysOnTop: true,
@@ -1049,7 +1049,7 @@ export function sanitizeOutputSettings(input?: Partial<OutputSettings> | null): 
     confirmDeletes: typeof s.confirmDeletes === 'boolean' ? s.confirmDeletes : true,
     gridSize: normalizeGridSize(s.gridSize),
     autosaveEnabled: typeof s.autosaveEnabled === 'boolean' ? s.autosaveEnabled : true,
-    outputEngine: s.outputEngine === 'd3d11' ? 'd3d11' : 'webview2',
+    outputEngine: s.outputEngine === 'webview2' ? 'webview2' : 'd3d11',
     computeMode: normalizeComputeMode(s.computeMode),
     performanceMode:
       s.performanceMode === 'low-end' || s.performanceMode === 'high' || s.performanceMode === 'auto'

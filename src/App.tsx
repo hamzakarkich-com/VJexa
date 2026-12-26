@@ -170,8 +170,13 @@ import {
   nativeRendererSetBlackout,
   nativeRendererSetEffects,
   nativeRendererSetFit,
+  nativeAudioControl,
+  nativeAudioOpen,
+  nativeAudioStop,
+  nativeAudioVisualizerFrame,
   nativeRendererSetOutputMapping,
   nativeRendererSyncClock,
+  nativeRendererSyncTextLayers,
   nativeRendererSyncVisualizers,
   nativeResolveMediaPermissionRequest,
   nativeSavePreferences,
@@ -193,13 +198,21 @@ import {
   VISUALIZER_SYNC_INTERVAL_MS,
   buildD3d11EffectsPayload,
   buildNativeMultiLayerState,
+  buildNativeTextPayloads,
+  buildNativeTextSyncSignature,
   buildNativeVisualizerPayloads,
   classifyD3d11HealthStatus,
   createD3d11SyncCache,
+  hasVisibleTextLayer,
   planD3d11Sync,
   shouldSendVisualizerSync,
   type D3d11SyncCache,
 } from './lib/d3d11Sync';
+import {
+  createNativeAudioSyncState,
+  planNativeAudioSync,
+  type NativeAudioSyncState,
+} from './lib/nativeAudioSync';
 import {
   hasNonNativeD3d11ImageLayer,
   hasVisibleAudioLayer,
@@ -366,6 +379,7 @@ function VJexaStudio() {
   const [nativeOutputActive, setNativeOutputActive] = useState(false);
   const [d3d11OutputActive, setD3d11OutputActive] = useState(false);
   const [d3d11VisualizerReady, setD3d11VisualizerReady] = useState(false);
+  const [d3d11TextReady, setD3d11TextReady] = useState(false);
 
   // Audio-reactive, BPM, MIDI & overlay tool states
   const [bpm, setBpm] = useState(0);
@@ -475,6 +489,12 @@ function VJexaStudio() {
   const d3d11VisualizerReadyRef = useRef(false);
   const d3d11VisualizerLastSentAtRef = useRef(0);
   const d3d11VisualizerHadLayersRef = useRef(false);
+  const d3d11TextReadyRef = useRef(false);
+  const d3d11TextErrorRef = useRef<string | null>(null);
+  const d3d11TextSigRef = useRef('');
+  const d3d11TextHadLayersRef = useRef(false);
+  const nativeAudioSyncRef = useRef<NativeAudioSyncState>(createNativeAudioSyncState());
+  const nativeAudioBusyRef = useRef(false);
   const outputMetricsRef = useRef<OutputMetricsPayload | null>(null);
   const d3d11ImageFallbackRef = useRef(false);
   const settingsRef = useRef<OutputSettings>(initialSettings);
@@ -519,6 +539,10 @@ function VJexaStudio() {
   useEffect(() => {
     d3d11VisualizerReadyRef.current = d3d11VisualizerReady;
   }, [d3d11VisualizerReady]);
+
+  useEffect(() => {
+    d3d11TextReadyRef.current = d3d11TextReady;
+  }, [d3d11TextReady]);
 
   useEffect(() => {
     outputOpenRef.current = outputOpen;
@@ -905,6 +929,10 @@ function VJexaStudio() {
         d3d11VisualizerReadyRef.current = false;
         d3d11VisualizerHadLayersRef.current = false;
         d3d11VisualizerLastSentAtRef.current = 0;
+        d3d11TextReadyRef.current = false;
+        d3d11TextErrorRef.current = null;
+        d3d11TextSigRef.current = '';
+        d3d11TextHadLayersRef.current = false;
         d3d11ImageFallbackRef.current = false;
         d3d11SyncCacheRef.current = createD3d11SyncCache();
         d3d11MultiLayerSigRef.current = '';
@@ -912,9 +940,12 @@ function VJexaStudio() {
         setNativeOutputActive(false);
         setD3d11OutputActive(false);
         setD3d11VisualizerReady(false);
+        setD3d11TextReady(false);
         setOutputOpen(false);
         if (wasD3d11) {
           void d3d11IpcQueueRef.current.enqueueForce(async () => {
+            await nativeRendererSyncVisualizers([]);
+            await nativeRendererSyncTextLayers([]);
             await nativeStopMultiLayers();
             await nativeEngineControl({ type: 'stop' });
             await nativeSetPreferredMediaBackend('webview2-html5');
@@ -985,6 +1016,12 @@ function VJexaStudio() {
               d3d11VisualizerReadyRef.current = nextVizReady;
               setD3d11VisualizerReady(nextVizReady);
             }
+            const nextTextReady = Boolean(rStatus?.textRasterizerReady);
+            d3d11TextErrorRef.current = rStatus?.textError ?? null;
+            if (nextTextReady !== d3d11TextReadyRef.current) {
+              d3d11TextReadyRef.current = nextTextReady;
+              setD3d11TextReady(nextTextReady);
+            }
             return;
           }
 
@@ -993,6 +1030,7 @@ function VJexaStudio() {
           try {
             await d3d11IpcQueueRef.current.enqueueForce(async () => {
               await nativeRendererSyncVisualizers([]);
+              await nativeRendererSyncTextLayers([]);
               await nativeRendererCloseOutput().catch(() => {});
               await nativeStopMultiLayers();
               await nativeEngineControl({ type: 'stop' });
@@ -1004,8 +1042,13 @@ function VJexaStudio() {
             d3d11VisualizerReadyRef.current = false;
             d3d11VisualizerHadLayersRef.current = false;
             d3d11VisualizerLastSentAtRef.current = 0;
+            d3d11TextReadyRef.current = false;
+            d3d11TextErrorRef.current = null;
+            d3d11TextSigRef.current = '';
+            d3d11TextHadLayersRef.current = false;
             setD3d11OutputActive(false);
             setD3d11VisualizerReady(false);
+            setD3d11TextReady(false);
 
             if (health === 'closed-externally') {
               outputControllerRef.current.clearPending();
@@ -1079,6 +1122,7 @@ function VJexaStudio() {
         try {
           await d3d11IpcQueueRef.current.enqueueForce(async () => {
             await nativeRendererSyncVisualizers([]);
+            await nativeRendererSyncTextLayers([]);
             await nativeRendererCloseOutput().catch(() => {});
             await nativeStopMultiLayers();
             await nativeEngineControl({ type: 'stop' });
@@ -1090,8 +1134,13 @@ function VJexaStudio() {
           d3d11VisualizerReadyRef.current = false;
           d3d11VisualizerHadLayersRef.current = false;
           d3d11VisualizerLastSentAtRef.current = 0;
+          d3d11TextReadyRef.current = false;
+          d3d11TextErrorRef.current = null;
+          d3d11TextSigRef.current = '';
+          d3d11TextHadLayersRef.current = false;
           setD3d11OutputActive(false);
           setD3d11VisualizerReady(false);
+          setD3d11TextReady(false);
           const opened = await nativeOpenOutputWindow(
             targetMonitorId,
             outW,
@@ -1130,11 +1179,18 @@ function VJexaStudio() {
 
     const nonNativeImageVisible = hasNonNativeD3d11ImageLayer(layers);
     const audioVisible = hasVisibleAudioLayer(layers);
-    if (nonNativeImageVisible || (audioVisible && !d3d11VisualizerReady)) {
+    const textVisible = hasVisibleTextLayer(layers);
+    if (
+      nonNativeImageVisible ||
+      (audioVisible && !d3d11VisualizerReady) ||
+      (textVisible && !d3d11TextReady)
+    ) {
       triggerWebViewFallback(
         nonNativeImageVisible
           ? 'animated or non-local image layers yet'
-          : 'audio visualizer shader initialization on this GPU'
+          : audioVisible && !d3d11VisualizerReady
+            ? 'audio visualizer shader initialization on this GPU'
+            : d3d11TextErrorRef.current || 'DirectWrite text rasterization on this system'
       );
       return;
     }
@@ -1206,6 +1262,15 @@ function VJexaStudio() {
         void queue.enqueue(async () => {
           if (wasSingleLayer) {
             await nativeEngineControl({ type: 'stop' });
+          }
+          if (d3d11TextReadyRef.current) {
+            const textPayloads = buildNativeTextPayloads(layers, { blackout, masterOpacity });
+            const textSig = buildNativeTextSyncSignature(textPayloads);
+            if (textSig !== d3d11TextSigRef.current) {
+              d3d11TextSigRef.current = textSig;
+              d3d11TextHadLayersRef.current = textPayloads.length > 0;
+              await nativeRendererSyncTextLayers(textPayloads);
+            }
           }
           const poolStatus = await nativeSyncMultiLayers({
             layers: activeNativeLayers.map((l) => buildNativeMultiLayerState(l, liveAudioFrame)),
@@ -1326,6 +1391,7 @@ function VJexaStudio() {
   }, [
     d3d11OutputActive,
     d3d11VisualizerReady,
+    d3d11TextReady,
     layers,
     blackout,
     masterOpacity,
@@ -1424,6 +1490,214 @@ function VJexaStudio() {
     settings.performanceMode,
     engine,
   ]);
+
+  // Sync live DirectWrite text layers into the native D3D11 presenter whenever text
+  // layers are added, edited, reordered, hidden, resized, blacked out, or removed.
+  useEffect(() => {
+    if (!d3d11OutputActive || !d3d11TextReady) {
+      if (d3d11TextHadLayersRef.current && d3d11OutputActiveRef.current) {
+        d3d11TextHadLayersRef.current = false;
+        d3d11TextSigRef.current = '';
+        void nativeRendererSyncTextLayers([]);
+      }
+      return;
+    }
+    const payloads = buildNativeTextPayloads(layers, { blackout, masterOpacity });
+    const sig = buildNativeTextSyncSignature(payloads);
+    if (sig === d3d11TextSigRef.current) return;
+    if (payloads.length === 0 && !d3d11TextHadLayersRef.current) {
+      d3d11TextSigRef.current = '';
+      return;
+    }
+    d3d11TextSigRef.current = sig;
+    d3d11TextHadLayersRef.current = payloads.length > 0;
+    void nativeRendererSyncTextLayers(payloads).then((ok) => {
+      if (!ok && payloads.length > 0) {
+        d3d11TextErrorRef.current = 'DirectWrite text sync failed';
+        d3d11TextReadyRef.current = false;
+        setD3d11TextReady(false);
+        showStatus(
+          'DirectWrite text sync failed — switching text overlay to WebView2 fallback',
+          4500
+        );
+      }
+    });
+  }, [d3d11OutputActive, d3d11TextReady, layers, blackout, masterOpacity, showStatus]);
+
+  // Route local audio playback through native WASAPI/Symphonia on Windows desktop
+  // when Direct3D 11 engine is selected, preventing double audio by suppressing the
+  // WebView2 `<audio>` element ONLY while native audio is confirmed active.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const nativeEnabled = settings.outputEngine === 'd3d11';
+    const syncState = nativeAudioSyncRef.current;
+    const plan = planNativeAudioSync(
+      syncState,
+      layers,
+      { masterVolume, masterMute, blackout },
+      nativeEnabled,
+      (id) => engine.getLayerSeekSeq(id)
+    );
+
+    // Always apply anti-double-playback guard strictly according to confirmed native state.
+    engine.setNativeAudioSuppressedLayer(plan.suppressedWebviewLayerId);
+
+    if (plan.kind === 'noop' || nativeAudioBusyRef.current) {
+      return;
+    }
+
+    if (plan.kind === 'stop') {
+      const prevLayerId = syncState.activeLayerId;
+      nativeAudioBusyRef.current = true;
+      syncState.activeLayerId = null;
+      syncState.activePath = null;
+      syncState.lastSeekSeq = 0;
+      syncState.lastPlaying = null;
+      syncState.lastLoop = null;
+      syncState.lastMixSig = '';
+      engine.setNativeAudioSuppressedLayer(null);
+      if (prevLayerId) engine.setExternalVisualizerFrame(prevLayerId, null);
+      void nativeAudioStop().finally(() => {
+        nativeAudioBusyRef.current = false;
+      });
+      return;
+    }
+
+    if (plan.kind === 'open' && plan.open && plan.targetLayerId && plan.targetPath) {
+      const { targetLayerId, targetPath, open } = plan;
+      const layerSeekSeq = engine.getLayerSeekSeq(targetLayerId);
+      nativeAudioBusyRef.current = true;
+      void nativeAudioOpen(open.path, open.autoplay, open.loopEnabled, open.startMs)
+        .then(async (status) => {
+          if (status && status.available && !status.lastError) {
+            await nativeAudioControl({
+              playing: open.mix.playing,
+              loopEnabled: open.mix.loopEnabled,
+              layerVolume: open.mix.layerVolume,
+              layerMute: open.mix.layerMute,
+              masterVolume: open.mix.masterVolume,
+              masterMute: open.mix.masterMute,
+              blackout: open.mix.blackout,
+            });
+            syncState.activeLayerId = targetLayerId;
+            syncState.activePath = targetPath;
+            syncState.lastSeekSeq = layerSeekSeq;
+            syncState.lastPlaying = open.mix.playing;
+            syncState.lastLoop = open.mix.loopEnabled;
+            syncState.lastMixSig = [
+              open.mix.playing ? 1 : 0,
+              open.mix.loopEnabled ? 1 : 0,
+              Math.round(open.mix.layerVolume * 10),
+              open.mix.layerMute ? 1 : 0,
+              Math.round(open.mix.masterVolume * 10),
+              open.mix.masterMute ? 1 : 0,
+              open.mix.blackout ? 1 : 0,
+            ].join('|');
+            syncState.failedPathKey = null;
+            engine.setNativeAudioSuppressedLayer(targetLayerId);
+          } else {
+            syncState.activeLayerId = null;
+            syncState.activePath = null;
+            syncState.failedPathKey = `${targetLayerId}::${targetPath}`;
+            engine.setNativeAudioSuppressedLayer(null);
+            engine.setExternalVisualizerFrame(targetLayerId, null);
+          }
+        })
+        .catch(() => {
+          syncState.activeLayerId = null;
+          syncState.activePath = null;
+          syncState.failedPathKey = `${targetLayerId}::${targetPath}`;
+          engine.setNativeAudioSuppressedLayer(null);
+          engine.setExternalVisualizerFrame(targetLayerId, null);
+        })
+        .finally(() => {
+          nativeAudioBusyRef.current = false;
+        });
+      return;
+    }
+
+    if (plan.kind === 'control' && plan.control && plan.targetLayerId) {
+      const cmd = plan.control;
+      const targetLayerId = plan.targetLayerId;
+      const layerSeekSeq = engine.getLayerSeekSeq(targetLayerId);
+      nativeAudioBusyRef.current = true;
+      void nativeAudioControl(cmd)
+        .then((status) => {
+          if (status && status.available && !status.lastError) {
+            syncState.lastSeekSeq = layerSeekSeq;
+            syncState.lastPlaying = cmd.playing;
+            syncState.lastLoop = cmd.loopEnabled;
+            syncState.lastMixSig = [
+              cmd.playing ? 1 : 0,
+              cmd.loopEnabled ? 1 : 0,
+              Math.round(cmd.layerVolume * 10),
+              cmd.layerMute ? 1 : 0,
+              Math.round(cmd.masterVolume * 10),
+              cmd.masterMute ? 1 : 0,
+              cmd.blackout ? 1 : 0,
+            ].join('|');
+          } else {
+            syncState.activeLayerId = null;
+            syncState.activePath = null;
+            engine.setNativeAudioSuppressedLayer(null);
+            engine.setExternalVisualizerFrame(targetLayerId, null);
+          }
+        })
+        .catch(() => {
+          syncState.activeLayerId = null;
+          syncState.activePath = null;
+          engine.setNativeAudioSuppressedLayer(null);
+          engine.setExternalVisualizerFrame(targetLayerId, null);
+        })
+        .finally(() => {
+          nativeAudioBusyRef.current = false;
+        });
+    }
+  }, [layers, masterVolume, masterMute, blackout, settings.outputEngine, engine]);
+
+  // Poll compact FFT visualizer frames from native WASAPI audio while a native track is active.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const lowEndTier = resolvePerformanceProfile(settings.performanceMode).tier === 'low-end';
+    const intervalMs = lowEndTier
+      ? VISUALIZER_SYNC_INTERVAL_LOW_END_MS
+      : VISUALIZER_SYNC_INTERVAL_MS;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      const activeId = nativeAudioSyncRef.current.activeLayerId;
+      if (!activeId || inFlight || !nativeAudioSyncRef.current.lastPlaying) return;
+      inFlight = true;
+      void nativeAudioVisualizerFrame()
+        .then((frame) => {
+          if (frame && nativeAudioSyncRef.current.activeLayerId === activeId) {
+            engine.setExternalVisualizerFrame(activeId, frame);
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, intervalMs);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [settings.performanceMode, engine]);
+
+  // Stop native WASAPI audio cleanly on window unload / component unmount.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const cleanupAudio = () => {
+      const prevId = nativeAudioSyncRef.current.activeLayerId;
+      nativeAudioSyncRef.current = createNativeAudioSyncState();
+      engine.setNativeAudioSuppressedLayer(null);
+      if (prevId) engine.setExternalVisualizerFrame(prevId, null);
+      void nativeAudioStop();
+    };
+    window.addEventListener('beforeunload', cleanupAudio);
+    return () => {
+      window.removeEventListener('beforeunload', cleanupAudio);
+      cleanupAudio();
+    };
+  }, [engine]);
 
   // Sync fullscreenchange listener so exiting browser fullscreen via browser UI updates state
   useEffect(() => {
@@ -2687,6 +2961,7 @@ function VJexaStudio() {
       const activeLayers = engine.getLayers();
       const nonNativeImageVisible = hasNonNativeD3d11ImageLayer(activeLayers);
       const audioLayerVisible = hasVisibleAudioLayer(activeLayers);
+      const textLayerVisible = hasVisibleTextLayer(activeLayers);
       if (settings.outputEngine === 'd3d11' && nonNativeImageVisible) {
         d3d11FallbackReason = 'animated or non-local image layers use WebView2 Output';
       } else if (settings.outputEngine === 'd3d11') {
@@ -2702,12 +2977,15 @@ function VJexaStudio() {
           await new Promise((resolve) => window.setTimeout(resolve, 140));
           const rStatus = await nativeGetRendererStatus();
           const vizReady = Boolean(rStatus?.visualizerShaderReady);
+          const textReady = Boolean(rStatus?.textRasterizerReady);
+          d3d11TextErrorRef.current = rStatus?.textError ?? null;
           if (
             rStatus?.d3d11Compiled &&
             rStatus.deviceCreated &&
             rStatus.swapchainActive &&
             !rStatus.lastError &&
-            (!audioLayerVisible || vizReady)
+            (!audioLayerVisible || vizReady) &&
+            (!textLayerVisible || textReady)
           ) {
             d3d11SyncCacheRef.current = createD3d11SyncCache();
             d3d11MultiLayerSigRef.current = '';
@@ -2716,10 +2994,14 @@ function VJexaStudio() {
             d3d11VisualizerReadyRef.current = vizReady;
             d3d11VisualizerHadLayersRef.current = false;
             d3d11VisualizerLastSentAtRef.current = 0;
+            d3d11TextReadyRef.current = textReady;
+            d3d11TextSigRef.current = '';
+            d3d11TextHadLayersRef.current = false;
             nativeOutputActiveRef.current = true;
             outputOpenRef.current = true;
             setD3d11OutputActive(true);
             setD3d11VisualizerReady(vizReady);
+            setD3d11TextReady(textReady);
             setNativeOutputActive(true);
             setOutputOpen(true);
             const adapterLabel = rStatus.adapterName ?? 'GPU';
@@ -2735,15 +3017,19 @@ function VJexaStudio() {
             (audioLayerVisible && !vizReady
               ? rStatus?.visualizerError ||
                 'audio visualizer shaders failed to initialize on this GPU'
-              : rStatus && !rStatus.d3d11Compiled
-                ? 'Native Direct3D 11 is only available on Windows builds'
-                : 'Direct3D 11 swapchain failed to initialize');
+              : textLayerVisible && !textReady
+                ? rStatus?.textError || 'DirectWrite text rasterizer unavailable on this system'
+                : rStatus && !rStatus.d3d11Compiled
+                  ? 'Native Direct3D 11 is only available on Windows builds'
+                  : 'Direct3D 11 swapchain failed to initialize');
           await nativeRendererSyncVisualizers([]);
+          await nativeRendererSyncTextLayers([]);
           await nativeRendererCloseOutput().catch(() => {});
           await nativeSetPreferredMediaBackend('webview2-html5');
         } catch (err) {
           d3d11FallbackReason =
             err instanceof Error ? err.message : 'Direct3D 11 initialization error';
+          await nativeRendererSyncTextLayers([]).catch(() => {});
           await nativeRendererCloseOutput().catch(() => {});
           await nativeSetPreferredMediaBackend('webview2-html5');
         }
@@ -2760,8 +3046,13 @@ function VJexaStudio() {
         if (opened) {
           d3d11OutputActiveRef.current = false;
           d3d11VisualizerReadyRef.current = false;
+          d3d11TextReadyRef.current = false;
+          d3d11TextErrorRef.current = null;
+          d3d11TextSigRef.current = '';
+          d3d11TextHadLayersRef.current = false;
           setD3d11OutputActive(false);
           setD3d11VisualizerReady(false);
+          setD3d11TextReady(false);
           nativeOutputActiveRef.current = true;
           outputOpenRef.current = true;
           setNativeOutputActive(true);
@@ -2825,6 +3116,7 @@ function VJexaStudio() {
       try {
         await d3d11IpcQueueRef.current.enqueueForce(async () => {
           await nativeRendererSyncVisualizers([]);
+          await nativeRendererSyncTextLayers([]);
           await nativeRendererCloseOutput();
           await nativeStopMultiLayers();
           await nativeEngineControl({ type: 'stop' });
@@ -2845,10 +3137,15 @@ function VJexaStudio() {
         d3d11VisualizerReadyRef.current = false;
         d3d11VisualizerHadLayersRef.current = false;
         d3d11VisualizerLastSentAtRef.current = 0;
+        d3d11TextReadyRef.current = false;
+        d3d11TextErrorRef.current = null;
+        d3d11TextSigRef.current = '';
+        d3d11TextHadLayersRef.current = false;
         d3d11ImageFallbackRef.current = false;
         nativeOutputActiveRef.current = false;
         setD3d11OutputActive(false);
         setD3d11VisualizerReady(false);
+        setD3d11TextReady(false);
         setNativeOutputActive(false);
       }
     } else if (nativeOutputActiveRef.current) {

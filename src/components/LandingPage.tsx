@@ -94,7 +94,7 @@ const SPECS: Array<{ label: string; value: string }> = [
   { label: 'Layer effects & speed', value: 'Brightness, contrast, saturation, hue, blur, invert, mirror · 0.25x–2.0x · In/Out loop' },
   { label: 'Audio visualizers', value: 'Waveform, Bars, Circle, Mirror-Bars · Device selector, Meter & Tap BPM' },
   { label: 'MIDI & safety', value: 'Web MIDI Learn (Note/CC) · Blackout (B), Master Mute (F6), Emergency Stop' },
-  { label: 'Output engines', value: 'WebView2 (default, Always-on-Top) + Experimental Direct3D 11 (single video)' },
+  { label: 'Output engines', value: 'Direct3D 11 (native default on Windows, Always-on-Top) + WebView2 automatic fallback' },
   { label: 'Performance tuning', value: 'Auto / Low-End / High modes · Eco Preview · Pre-scaled LRU image cache' },
   { label: 'FFmpeg & ffprobe', value: 'Bundled LGPL v2.1+ in Setup/MSI · SHA-256 in-app install for Portable' },
   { label: 'Runtime dependency', value: 'Microsoft Edge WebView2 (preinstalled on Windows 11)' },

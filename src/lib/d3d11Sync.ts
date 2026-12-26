@@ -3,10 +3,15 @@ import {
   computeAudioModulatedParams,
   hasActiveAudioMod,
   normalizeLayerEffects,
+  normalizeTextConfig,
   normalizeVisualizerConfig,
   type AudioModSignalFrame,
 } from './media';
-import type { NativeMultiLayerState, NativeVisualizerLayerPayload } from './tauriBridge';
+import type {
+  NativeMultiLayerState,
+  NativeTextOverlayLayerPayload,
+  NativeVisualizerLayerPayload,
+} from './tauriBridge';
 
 export interface D3d11EffectsPayload {
   opacity: number;
@@ -553,3 +558,137 @@ export function buildNativeMultiLayerState(
     mirror_x: fx.mirror,
   };
 }
+
+const DEFAULT_NATIVE_TEXT_FONT_FAMILY = 'Plus Jakarta Sans';
+
+/**
+ * Parses CSS `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hex color strings into straight RGBA `[0..1]`.
+ * Matches `text_overlay_dwrite::parse_css_hex_rgba`.
+ */
+export function parseCssHexToRgba01(
+  raw: string | null | undefined,
+  fallback: [number, number, number, number] = [1, 1, 1, 1]
+): [number, number, number, number] {
+  if (typeof raw !== 'string') return fallback;
+  const hex = raw.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(hex)) {
+    const r = parseInt(hex[0] + hex[0], 16) / 255;
+    const g = parseInt(hex[1] + hex[1], 16) / 255;
+    const b = parseInt(hex[2] + hex[2], 16) / 255;
+    return [r, g, b, 1];
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(hex)) {
+    const r = parseInt(hex.slice(0, 2), 16) / 255;
+    const g = parseInt(hex.slice(2, 4), 16) / 255;
+    const b = parseInt(hex.slice(4, 6), 16) / 255;
+    return [r, g, b, 1];
+  }
+  if (/^[0-9a-fA-F]{8}$/.test(hex)) {
+    const r = parseInt(hex.slice(0, 2), 16) / 255;
+    const g = parseInt(hex.slice(2, 4), 16) / 255;
+    const b = parseInt(hex.slice(4, 6), 16) / 255;
+    const a = parseInt(hex.slice(6, 8), 16) / 255;
+    return [r, g, b, a];
+  }
+  return fallback;
+}
+
+/** Returns `true` if any enabled text layer contains non-whitespace characters. */
+export function hasVisibleTextLayer(
+  layers: ReadonlyArray<Pick<LayerState, 'enabled' | 'mediaType' | 'textConfig'>>
+): boolean {
+  return layers.some(
+    (l) => l.enabled && l.mediaType === 'text' && Boolean(normalizeTextConfig(l.textConfig).text.trim())
+  );
+}
+
+/**
+ * Converts active text layers into `NativeTextOverlayLayerPayload[]` for DirectWrite
+ * rasterization inside the D3D11 presenter.
+ *
+ * Units match both `drawTextOverlay` (`src/lib/media.ts`) and `text_overlay_dwrite.rs`:
+ * - `offsetX` / `offsetY`: percentage of viewport `[-100..100]`
+ * - `bgColorRgba[3]`: `0` when `bgOpacity === 0` (transparent, no background box)
+ * - `opacity`: normalized `[0..1]` including layer opacity, fade factor, master opacity, blackout
+ * - Unicode / Arabic RTL text is passed verbatim to DirectWrite
+ */
+export function buildNativeTextPayloads(
+  layers: ReadonlyArray<LayerState>,
+  master: { blackout: boolean; masterOpacity: number }
+): NativeTextOverlayLayerPayload[] {
+  if (master.blackout) return [];
+  const masterOp = Number.isFinite(master.masterOpacity)
+    ? Math.max(0, Math.min(1, master.masterOpacity / 100))
+    : 0;
+  if (masterOp <= 0.001) return [];
+
+  const out: NativeTextOverlayLayerPayload[] = [];
+  for (const layer of layers) {
+    if (!layer.enabled || layer.mediaType !== 'text') continue;
+    const cfg = normalizeTextConfig(layer.textConfig);
+    if (!cfg.text.trim()) continue;
+    const layerOp = Number.isFinite(layer.opacity) ? Math.max(0, Math.min(1, layer.opacity / 100)) : 0;
+    const fadeOp = Number.isFinite(layer.fadeFactor) ? Math.max(0, Math.min(1, layer.fadeFactor)) : 0;
+    const opacity = layerOp * fadeOp * masterOp;
+    if (opacity <= 0.001) continue;
+
+    const colorRgba = parseCssHexToRgba01(cfg.color, [1, 1, 1, 1]);
+    const bgRgb = parseCssHexToRgba01(cfg.bgColor, [0.04, 0.05, 0.08, 1]);
+    const bgAlpha = Math.max(0, Math.min(1, cfg.bgOpacity / 100));
+    const offsetX =
+      typeof cfg.offsetX === 'number' && Number.isFinite(cfg.offsetX)
+        ? Math.max(-100, Math.min(100, cfg.offsetX))
+        : 0;
+    const offsetY =
+      typeof cfg.offsetY === 'number' && Number.isFinite(cfg.offsetY)
+        ? Math.max(-100, Math.min(100, cfg.offsetY))
+        : 0;
+
+    out.push({
+      layerId: layer.id,
+      zIndex: layer.zIndex,
+      blendMode: layer.blendMode,
+      spec: {
+        layerId: layer.id,
+        text: cfg.text,
+        fontFamily: DEFAULT_NATIVE_TEXT_FONT_FAMILY,
+        fontSizePx: cfg.fontSize,
+        colorRgba,
+        bgColorRgba: [bgRgb[0], bgRgb[1], bgRgb[2], bgAlpha],
+        align: cfg.align,
+        position: cfg.position,
+        offsetX,
+        offsetY,
+        opacity,
+      },
+    });
+  }
+
+  out.sort((a, b) => a.zIndex - b.zIndex || a.layerId.localeCompare(b.layerId));
+  return out;
+}
+
+/** Builds a compact deterministic signature for deduplicating text-layer IPC calls. */
+export function buildNativeTextSyncSignature(
+  payloads: ReadonlyArray<NativeTextOverlayLayerPayload>
+): string {
+  if (payloads.length === 0) return '';
+  return JSON.stringify(
+    payloads.map((p) => [
+      p.layerId,
+      p.zIndex,
+      p.blendMode,
+      p.spec.text,
+      p.spec.fontFamily,
+      Math.round(p.spec.fontSizePx * 10),
+      p.spec.colorRgba.map((c) => Math.round(c * 255)),
+      p.spec.bgColorRgba.map((c) => Math.round(c * 255)),
+      p.spec.align,
+      p.spec.position,
+      Math.round(p.spec.offsetX * 10),
+      Math.round(p.spec.offsetY * 10),
+      Math.round(p.spec.opacity * 1000),
+    ])
+  );
+}
+

@@ -3,18 +3,18 @@ import { DEFAULT_OUTPUT_SETTINGS, sanitizeOutputSettings } from '../src/lib/medi
 import { buildCapabilityNotes, formatBinarySourceLabel } from '../src/lib/tauriBridge';
 
 describe('outputEngine preferences sanitization', () => {
-  it('defaults outputEngine to webview2', () => {
-    expect(DEFAULT_OUTPUT_SETTINGS.outputEngine).toBe('webview2');
-    expect(sanitizeOutputSettings(undefined).outputEngine).toBe('webview2');
-    expect(sanitizeOutputSettings({}).outputEngine).toBe('webview2');
+  it('defaults outputEngine to d3d11', () => {
+    expect(DEFAULT_OUTPUT_SETTINGS.outputEngine).toBe('d3d11');
+    expect(sanitizeOutputSettings(undefined).outputEngine).toBe('d3d11');
+    expect(sanitizeOutputSettings({}).outputEngine).toBe('d3d11');
   });
 
-  it('preserves valid d3d11 selection and falls back on unknown values', () => {
+  it('preserves explicit webview2 fallback and defaults unknown values to d3d11', () => {
     expect(sanitizeOutputSettings({ outputEngine: 'd3d11' }).outputEngine).toBe('d3d11');
     expect(sanitizeOutputSettings({ outputEngine: 'webview2' }).outputEngine).toBe('webview2');
     expect(
-      sanitizeOutputSettings({ outputEngine: 'vulkan' as unknown as 'webview2' }).outputEngine
-    ).toBe('webview2');
+      sanitizeOutputSettings({ outputEngine: 'vulkan' as unknown as 'd3d11' }).outputEngine
+    ).toBe('d3d11');
   });
 });
 

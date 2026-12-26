@@ -7,6 +7,7 @@ import type {
   OutputSettings,
   ProjectData,
   SceneSyncMessage,
+  VisualizerSyncFrame,
 } from '../types';
 
 /**
@@ -112,7 +113,7 @@ export function buildCapabilityNotes(input: {
   nativeRenderer?: NativeRendererDiagnostics | null;
 }): string[] {
   const notes: string[] = [
-    'Default compositor: WebView2 HTML5 multi-layer canvas engine (always available as fallback).',
+    'Default output on Windows: Native Direct3D 11 (with automatic WebView2 HTML5 fallback when unavailable).',
   ];
 
   if (input.ffmpegAvailable) {
@@ -148,7 +149,7 @@ export function buildCapabilityNotes(input: {
       notes.push(`Native Direct3D 11 status: ${r.lastError}`);
     } else {
       notes.push(
-        'Native Direct3D 11 output is compiled and selectable under Settings -> Output (experimental, video-layer focused; falls back to WebView2 on error).'
+        'Native Direct3D 11 output is compiled and selected by default under Settings -> Output (falls back automatically to WebView2 if unavailable or on error).'
       );
     }
   } else {
@@ -180,6 +181,12 @@ interface RawNativeRendererStatus {
   last_frame_format: string | null;
   visualizer_shader_ready?: boolean;
   visualizer_error?: string | null;
+  text_rasterizer_ready?: boolean;
+  text_error?: string | null;
+  spout_active?: boolean;
+  spout_error?: string | null;
+  ndi_active?: boolean;
+  ndi_error?: string | null;
   last_error: string | null;
 }
 
@@ -204,6 +211,12 @@ function mapNativeRendererStatus(raw: RawNativeRendererStatus): NativeRendererDi
     lastFrameFormat: raw.last_frame_format ?? null,
     visualizerShaderReady: Boolean(raw.visualizer_shader_ready),
     visualizerError: raw.visualizer_error ?? null,
+    textRasterizerReady: Boolean(raw.text_rasterizer_ready),
+    textError: raw.text_error ?? null,
+    spoutActive: Boolean(raw.spout_active),
+    spoutError: raw.spout_error ?? null,
+    ndiActive: Boolean(raw.ndi_active),
+    ndiError: raw.ndi_error ?? null,
     lastError: raw.last_error ?? null,
   };
 }
@@ -625,6 +638,7 @@ export interface MultiLayerPoolStatus {
   active_decoders: number;
   active_video_layers: number;
   active_image_layers?: number;
+  active_text_layers?: number;
   active_audio_layers?: number;
   cached_images?: number;
   cached_image_bytes?: number;
@@ -1231,6 +1245,90 @@ export async function nativeAudioStop(): Promise<NativeAudioStatusPayload | null
     return await internals.invoke<NativeAudioStatusPayload>('native_audio_stop');
   } catch {
     return null;
+  }
+}
+
+export interface NativeAudioControlParams {
+  playing?: boolean;
+  loopEnabled?: boolean;
+  seekMs?: number | null;
+  layerVolume?: number;
+  layerMute?: boolean;
+  masterVolume?: number;
+  masterMute?: boolean;
+  blackout?: boolean;
+}
+
+export async function nativeAudioControl(
+  params: NativeAudioControlParams
+): Promise<NativeAudioStatusPayload | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<NativeAudioStatusPayload>('native_audio_control', {
+      playing: params.playing ?? null,
+      loopEnabled: params.loopEnabled ?? null,
+      seekMs:
+        typeof params.seekMs === 'number' && Number.isFinite(params.seekMs)
+          ? Math.max(0, Math.round(params.seekMs))
+          : null,
+      layerVolume:
+        typeof params.layerVolume === 'number' && Number.isFinite(params.layerVolume)
+          ? params.layerVolume
+          : null,
+      layerMute: params.layerMute ?? null,
+      masterVolume:
+        typeof params.masterVolume === 'number' && Number.isFinite(params.masterVolume)
+          ? params.masterVolume
+          : null,
+      masterMute: params.masterMute ?? null,
+      blackout: params.blackout ?? null,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeAudioVisualizerFrame(): Promise<VisualizerSyncFrame | null> {
+  const internals = getTauriInternals();
+  if (!internals) return null;
+  try {
+    return await internals.invoke<VisualizerSyncFrame>('native_audio_visualizer_frame');
+  } catch {
+    return null;
+  }
+}
+
+export interface NativeTextOverlaySpecPayload {
+  layerId: string;
+  text: string;
+  fontFamily: string;
+  fontSizePx: number;
+  colorRgba: [number, number, number, number];
+  bgColorRgba: [number, number, number, number];
+  align: string;
+  position: string;
+  offsetX: number;
+  offsetY: number;
+  opacity: number;
+}
+
+export interface NativeTextOverlayLayerPayload {
+  layerId: string;
+  zIndex: number;
+  blendMode: string;
+  spec: NativeTextOverlaySpecPayload;
+}
+
+export async function nativeRendererSyncTextLayers(
+  layers: NativeTextOverlayLayerPayload[]
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals) return false;
+  try {
+    return await internals.invoke<boolean>('native_renderer_sync_text_layers', { layers });
+  } catch {
+    return false;
   }
 }
 

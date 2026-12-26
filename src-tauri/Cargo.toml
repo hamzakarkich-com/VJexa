@@ -13,7 +13,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [features]
-default = []
+# Enable verified native subsystems by default; spout/ndi remain disabled at runtime unless toggled on.
+# Keep d3d11va-mf opt-in until Windows CI verifies the PROPVARIANT fix and live SourceReader wiring.
+default = ["hap", "native-audio", "native-directwrite", "spout", "ndi"]
 native-audio = ["dep:cpal", "dep:symphonia"]
 native-directwrite = ["windows/Foundation_Numerics"]
 d3d11va-mf = [

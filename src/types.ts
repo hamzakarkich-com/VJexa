@@ -300,6 +300,12 @@ export interface NativeRendererDiagnostics {
   lastFrameFormat: string | null;
   visualizerShaderReady?: boolean;
   visualizerError?: string | null;
+  textRasterizerReady?: boolean;
+  textError?: string | null;
+  spoutActive?: boolean;
+  spoutError?: string | null;
+  ndiActive?: boolean;
+  ndiError?: string | null;
   lastError: string | null;
 }
 

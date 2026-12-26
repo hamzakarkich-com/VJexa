@@ -8,10 +8,14 @@ import {
   VISUALIZER_SYNC_INTERVAL_MS,
   buildD3d11EffectsPayload,
   buildNativeMultiLayerState,
+  buildNativeTextPayloads,
+  buildNativeTextSyncSignature,
   buildNativeVisualizerPayloads,
   createD3d11SyncCache,
   effectsEqual,
   evaluateSustainedDriftSeek,
+  hasVisibleTextLayer,
+  parseCssHexToRgba01,
   planD3d11Sync,
   shouldSendVisualizerSync,
   type D3d11EffectsPayload,
@@ -551,3 +555,105 @@ describe('D3D11 transform and extended effect payload mapping', () => {
     expect(multi.rgb_split).toBeCloseTo(50, 4);
   });
 });
+
+describe('native DirectWrite text sync contract', () => {
+  it('parses CSS #RGB, #RRGGBB, and #RRGGBBAA hex colors accurately', () => {
+    expect(parseCssHexToRgba01('#fff')).toEqual([1, 1, 1, 1]);
+    expect(parseCssHexToRgba01('#00ff80')).toEqual([0, 1, 128 / 255, 1]);
+    expect(parseCssHexToRgba01('#11223300')[3]).toBe(0);
+    expect(parseCssHexToRgba01('invalid', [0.2, 0.3, 0.4, 1])).toEqual([0.2, 0.3, 0.4, 1]);
+  });
+
+  it('maps bgOpacity=0 to transparent alpha, preserves Unicode/Arabic RTL and offsets, and sorts by zIndex', () => {
+    const base = {
+      id: 'txt-rtl',
+      name: 'Title',
+      path: 'text:rtl',
+      sourceUrl: '',
+      mediaType: 'text' as const,
+      enabled: true,
+      playing: true,
+      loop: false,
+      speed: 1,
+      opacity: 80,
+      fadeFactor: 0.5,
+      zIndex: 5,
+      blendMode: 'screen' as const,
+      volume: 100,
+      mute: true,
+      positionMs: 0,
+      durationMs: 0,
+      effects: {
+        brightness: 100,
+        contrast: 100,
+        saturation: 100,
+        hue: 0,
+        hueShiftDeg: 0,
+        invert: false,
+        mirror: false,
+        offsetX: 0,
+        offsetY: 0,
+        scaleX: 1,
+        scaleY: 1,
+        rotationDeg: 0,
+        vignette: 0,
+        rgbSplit: 0,
+      },
+      textConfig: {
+        text: 'مرحبا بالعالم — Live 2026',
+        fontSize: 64,
+        color: '#ffcc00',
+        bgColor: '#000000',
+        bgOpacity: 0,
+        align: 'right' as const,
+        position: 'top' as const,
+        offsetX: -12,
+        offsetY: 8,
+      },
+    };
+    const second = {
+      ...base,
+      id: 'txt-lower',
+      zIndex: 2,
+      opacity: 100,
+      fadeFactor: 1,
+      textConfig: {
+        ...base.textConfig,
+        text: 'Lower Third',
+        bgOpacity: 60,
+        align: 'left' as const,
+        position: 'bottom' as const,
+        offsetX: 0,
+        offsetY: 0,
+      },
+    };
+
+    expect(hasVisibleTextLayer([base, second])).toBe(true);
+    const payloads = buildNativeTextPayloads([base, second], { blackout: false, masterOpacity: 100 });
+    expect(payloads).toHaveLength(2);
+    expect(payloads.map((p) => p.layerId)).toEqual(['txt-lower', 'txt-rtl']);
+    expect(payloads[0].spec.bgColorRgba[3]).toBeCloseTo(0.6, 5);
+    expect(payloads[1].spec.bgColorRgba[3]).toBe(0);
+    expect(payloads[1].spec.text).toBe('مرحبا بالعالم — Live 2026');
+    expect(payloads[1].spec.offsetX).toBe(-12);
+    expect(payloads[1].spec.offsetY).toBe(8);
+    expect(payloads[1].spec.align).toBe('right');
+    expect(payloads[1].spec.position).toBe('top');
+    expect(payloads[1].spec.opacity).toBeCloseTo(0.4, 5);
+    expect(buildNativeTextSyncSignature(payloads)).not.toBe('');
+
+    // Blackout, masterOpacity=0, or empty/disabled text layers clear to [].
+    expect(buildNativeTextPayloads([base, second], { blackout: true, masterOpacity: 100 })).toEqual([]);
+    expect(buildNativeTextPayloads([base, second], { blackout: false, masterOpacity: 0 })).toEqual([]);
+    const cleared = buildNativeTextPayloads(
+      [{ ...base, enabled: false }, { ...second, textConfig: { ...second.textConfig, text: '   ' } }],
+      { blackout: false, masterOpacity: 100 }
+    );
+    expect(cleared).toEqual([]);
+    expect(buildNativeTextSyncSignature(cleared)).toBe('');
+    expect(
+      hasVisibleTextLayer([{ ...base, textConfig: { ...base.textConfig, text: '   ' } }])
+    ).toBe(false);
+  });
+});
+

@@ -544,22 +544,22 @@ export function SettingsDialog({
             </label>
             <select
               id="settings-output-engine"
-              value={draftSettings.outputEngine ?? 'webview2'}
+              value={draftSettings.outputEngine ?? 'd3d11'}
               onChange={(e) =>
                 setDraftSettings((s) => ({
                   ...s,
-                  outputEngine: (e.target.value === 'd3d11' ? 'd3d11' : 'webview2') as OutputEngineMode,
+                  outputEngine: (e.target.value === 'webview2' ? 'webview2' : 'd3d11') as OutputEngineMode,
                 }))
               }
               className="vj-select vj-select-lg"
             >
-              <option value="webview2">WebView2 (Standard — Default)</option>
-              <option value="d3d11">Direct3D 11 (Native Experimental — Windows)</option>
+              <option value="d3d11">Direct3D 11 (Native Default — Windows)</option>
+              <option value="webview2">WebView2 (Compatibility Fallback)</option>
             </select>
             <p className="mt-2 text-[11px] leading-relaxed text-vj-text-muted">
-              {(draftSettings.outputEngine ?? 'webview2') === 'd3d11'
-                ? 'Opens a native borderless Direct3D 11 output window supporting multi-layer video (via FFmpeg subprocess pipes), local static images, instanced audio visualizers, transforms/effects, blend modes, and multi-slice mapping. Camera, text, animated GIFs, and remote URLs fall back automatically to WebView2. Note: the “NVIDIA Overlay (Alt+Z)” toast is an external driver overlay — disable it for vjexa.exe in the NVIDIA App if desired.'
-                : 'Uses the proven multi-layer WebView2 HTML5 canvas compositor supporting video, image, text, camera, transitions, and blend modes.'}
+              {(draftSettings.outputEngine ?? 'd3d11') === 'd3d11'
+                ? 'Default on Windows. Opens a native borderless Direct3D 11 output window supporting multi-layer video (via FFmpeg subprocess pipes & native HAP), local static images, instanced audio visualizers, transforms/effects, blend modes, and multi-slice mapping. Automatically falls back to WebView2 if unavailable, or when camera, text, animated GIFs, or remote URLs are visible. Note: the “NVIDIA Overlay (Alt+Z)” toast is an external driver overlay — disable it for vjexa.exe in the NVIDIA App if desired.'
+                : 'Uses the multi-layer WebView2 HTML5 canvas compositor supporting video, image, text, camera, transitions, and blend modes. Also used automatically when running in a browser or when Direct3D 11 is unavailable.'}
             </p>
           </div>
 
@@ -1176,9 +1176,9 @@ export function SettingsDialog({
               {
                 label: 'Output engine selected',
                 value:
-                  (settings.outputEngine ?? 'webview2') === 'd3d11'
-                    ? 'Direct3D 11 (Experimental)'
-                    : 'WebView2 (Standard)',
+                  (settings.outputEngine ?? 'd3d11') === 'd3d11'
+                    ? 'Direct3D 11 (Native Default)'
+                    : 'WebView2 (Fallback)',
                 badge: null as string | null,
               },
               {

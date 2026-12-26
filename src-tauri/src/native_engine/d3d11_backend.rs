@@ -469,7 +469,13 @@ mod win_impl {
         VISUALIZER_INSTANCED_VS_HLSL,
     };
     use crate::native_engine::hap_decoder::{
-        align_to_block_dim, hap_texture_block_layout, HapVariant, HAP_YCOCG_PS_HLSL,
+        align_to_block_dim, hap_texture_block_layout, is_hap_file_candidate, HapVariant,
+        HAP_YCOCG_PS_HLSL,
+    };
+    #[cfg(feature = "d3d11va-mf")]
+    use crate::native_engine::d3d11va_decoder::{
+        mf_win::{try_activate_hw_reader, MfHwReader},
+        D3d11vaDecoderPool, D3d11vaFrame, D3d11vaSurfaceFormat, HwFallbackReason,
     };
     #[cfg(feature = "native-directwrite")]
     use crate::native_engine::text_overlay_dwrite::{
@@ -515,7 +521,8 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
-        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16_UNORM,
+        DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
         DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
@@ -830,6 +837,18 @@ mod win_impl {
         ndi_sender: Option<NdiSender>,
         #[cfg(feature = "ndi")]
         ndi_error: Option<String>,
+        #[cfg(feature = "d3d11va-mf")]
+        d3d11va_pool: D3d11vaDecoderPool,
+        #[cfg(feature = "d3d11va-mf")]
+        hw_sources: HashMap<String, HwSourceEntry>,
+        #[cfg(feature = "d3d11va-mf")]
+        hw_failed_paths: HashSet<String>,
+        #[cfg(feature = "d3d11va-mf")]
+        hw_surface_formats: HashMap<String, D3d11vaSurfaceFormat>,
+        #[cfg(feature = "d3d11va-mf")]
+        hw_loop_mode: LoopMode,
+        #[cfg(feature = "d3d11va-mf")]
+        hw_speed: f64,
         frame_tex: Option<FrameTextures>,
         layer_textures: HashMap<String, FrameTextures>,
         layer_texture_versions: HashMap<String, u64>,
@@ -840,6 +859,21 @@ mod win_impl {
         is_hardware: bool,
         nv12_srv_supported: bool,
         has_frame: bool,
+    }
+
+    #[cfg(feature = "d3d11va-mf")]
+    struct HwSourceEntry {
+        reader: MfHwReader,
+        path: String,
+        next_frame_at: Instant,
+    }
+
+    #[cfg(feature = "d3d11va-mf")]
+    enum HwPollResult {
+        FrameReady,
+        Waiting,
+        FallbackToFfmpeg,
+        DeviceLost(String),
     }
 
     unsafe extern "system" fn output_wnd_proc(
@@ -1438,6 +1472,18 @@ mod win_impl {
                 ndi_sender: None,
                 #[cfg(feature = "ndi")]
                 ndi_error: None,
+                #[cfg(feature = "d3d11va-mf")]
+                d3d11va_pool: D3d11vaDecoderPool::for_gpu(gpu_class),
+                #[cfg(feature = "d3d11va-mf")]
+                hw_sources: HashMap::new(),
+                #[cfg(feature = "d3d11va-mf")]
+                hw_failed_paths: HashSet::new(),
+                #[cfg(feature = "d3d11va-mf")]
+                hw_surface_formats: HashMap::new(),
+                #[cfg(feature = "d3d11va-mf")]
+                hw_loop_mode: LoopMode::Forward,
+                #[cfg(feature = "d3d11va-mf")]
+                hw_speed: 1.0,
                 frame_tex: None,
                 layer_textures: HashMap::new(),
                 layer_texture_versions: HashMap::new(),
@@ -2259,11 +2305,319 @@ mod win_impl {
             self.layer_textures.retain(|k, _| active_keys.contains(k));
             self.layer_texture_versions
                 .retain(|k, _| active_keys.contains(k));
+            #[cfg(feature = "d3d11va-mf")]
+            {
+                let dropped: Vec<String> = self
+                    .hw_sources
+                    .keys()
+                    .filter(|k| !active_keys.contains(*k))
+                    .cloned()
+                    .collect();
+                for key in dropped {
+                    self.hw_sources.remove(&key);
+                    self.hw_surface_formats.remove(&key);
+                    self.d3d11va_pool.release_session(&key);
+                }
+            }
         }
 
         fn clear_layer_textures(&mut self) {
             self.layer_textures.clear();
             self.layer_texture_versions.clear();
+            #[cfg(feature = "d3d11va-mf")]
+            self.release_all_hw_sources();
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn release_all_hw_sources(&mut self) {
+            self.hw_sources.clear();
+            self.hw_surface_formats.clear();
+            self.d3d11va_pool.release_all();
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn record_hw_device_lost(&mut self) {
+            self.hw_sources.clear();
+            self.hw_surface_formats.clear();
+            self.d3d11va_pool.record_device_lost();
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn set_hw_loop_mode(&mut self, mode: LoopMode) {
+            self.hw_loop_mode = mode;
+            for entry in self.hw_sources.values_mut() {
+                entry.reader.set_loop_mode(mode);
+            }
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn set_hw_playback_speed(&mut self, speed: f64) {
+            let safe = clamp_playback_speed(speed);
+            self.hw_speed = safe;
+            for entry in self.hw_sources.values_mut() {
+                entry.reader.set_playback_speed(safe);
+            }
+        }
+
+        /// Creates a single-slice GPU-only `NV12` or `P010` texture with Y + UV SRVs so
+        /// decoder array surfaces (`ArraySize > 1`) stay strictly in VRAM via
+        /// `CopySubresourceRegion` with zero CPU readback.
+        #[cfg(feature = "d3d11va-mf")]
+        fn create_gpu_hw_frame_textures(
+            device: &ID3D11Device,
+            width: u32,
+            height: u32,
+            hw_format: D3d11vaSurfaceFormat,
+        ) -> Result<FrameTextures, String> {
+            let (tex_fmt, y_fmt, uv_fmt) = match hw_format {
+                D3d11vaSurfaceFormat::P010 => (
+                    DXGI_FORMAT_P010,
+                    DXGI_FORMAT_R16_UNORM,
+                    DXGI_FORMAT_R16G16_UNORM,
+                ),
+                D3d11vaSurfaceFormat::Nv12 => (
+                    DXGI_FORMAT_NV12,
+                    DXGI_FORMAT_R8_UNORM,
+                    DXGI_FORMAT_R8G8_UNORM,
+                ),
+                D3d11vaSurfaceFormat::Bgra8 => {
+                    return Err("BGRA8 D3D11VA surface uses FFmpeg/BGRA fallback path".to_string());
+                }
+            };
+            let w = width.max(2) & !1;
+            let h = height.max(2) & !1;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: tex_fmt,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }
+                .map_err(|e| format!("D3D11VA CreateTexture2D failed: {}", e))?;
+            let tex = tex_opt.ok_or_else(|| "D3D11VA CreateTexture2D returned None".to_string())?;
+
+            let make_srv = |fmt: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView, String> {
+                let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous:
+                        windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                            },
+                        },
+                };
+                let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+                unsafe { device.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv_opt)) }
+                    .map_err(|e| format!("D3D11VA CreateShaderResourceView failed: {}", e))?;
+                srv_opt.ok_or_else(|| "D3D11VA SRV returned None".to_string())
+            };
+
+            let y_srv = make_srv(y_fmt)?;
+            let uv_srv = make_srv(uv_fmt)?;
+            let half_w = (w / 2).max(1);
+            let half_h = (h / 2).max(1);
+            Ok(FrameTextures {
+                format: PixelFormat::Nv12,
+                width: w,
+                height: h,
+                plane0: DynamicTexture {
+                    tex: tex.clone(),
+                    srv: y_srv,
+                    width: w,
+                    height: h,
+                    format: y_fmt,
+                },
+                plane1: Some(DynamicTexture {
+                    tex,
+                    srv: uv_srv,
+                    width: half_w,
+                    height: half_h,
+                    format: uv_fmt,
+                }),
+                plane2: None,
+            })
+        }
+
+        #[cfg(feature = "d3d11va-mf")]
+        fn poll_hw_frame_for_source(
+            &mut self,
+            source_key: &str,
+            path: &str,
+            playing: bool,
+            loop_enabled: bool,
+        ) -> HwPollResult {
+            // Skip WARP software mode, HAP codec files, and paths that already fell back.
+            if !self.is_hardware
+                || !self.nv12_srv_supported
+                || path.trim().is_empty()
+                || is_hap_file_candidate(path)
+                || self.hw_failed_paths.contains(path)
+            {
+                return HwPollResult::FallbackToFfmpeg;
+            }
+
+            // Replace reader cleanly if the disk path changed for this source key.
+            if let Some(existing) = self.hw_sources.get(source_key) {
+                if existing.path != path {
+                    self.hw_sources.remove(source_key);
+                    self.hw_surface_formats.remove(source_key);
+                    self.d3d11va_pool.release_session(source_key);
+                }
+            }
+
+            if !self.hw_sources.contains_key(source_key) {
+                let allow_p010 = self.d3d11va_pool.status().budget.allow_p010;
+                // Reserve conservatively for 1080p NV12 first; re-check actual dimensions below.
+                if self
+                    .d3d11va_pool
+                    .try_reserve(source_key, 1920, 1080, D3d11vaSurfaceFormat::Nv12, 4)
+                    .is_err()
+                {
+                    self.hw_failed_paths.insert(path.to_string());
+                    return HwPollResult::FallbackToFfmpeg;
+                }
+                match try_activate_hw_reader(&self.device, path, allow_p010) {
+                    Ok(mut reader) => {
+                        let (rw, rh) = reader.dimensions();
+                        let fmt = reader.format();
+                        self.d3d11va_pool.release_session(source_key);
+                        if self
+                            .d3d11va_pool
+                            .try_reserve(source_key, rw.max(320), rh.max(180), fmt, 4)
+                            .is_err()
+                        {
+                            self.hw_failed_paths.insert(path.to_string());
+                            return HwPollResult::FallbackToFfmpeg;
+                        }
+                        reader.set_loop_mode(if loop_enabled {
+                            self.hw_loop_mode
+                        } else {
+                            LoopMode::Once
+                        });
+                        reader.set_playback_speed(self.hw_speed);
+                        self.hw_sources.insert(
+                            source_key.to_string(),
+                            HwSourceEntry {
+                                reader,
+                                path: path.to_string(),
+                                next_frame_at: Instant::now(),
+                            },
+                        );
+                    }
+                    Err(HwFallbackReason::DeviceLost) => {
+                        self.record_hw_device_lost();
+                        return HwPollResult::DeviceLost(
+                            "D3D11VA device lost during Media Foundation init".to_string(),
+                        );
+                    }
+                    Err(_) => {
+                        self.d3d11va_pool.release_session(source_key);
+                        self.hw_failed_paths.insert(path.to_string());
+                        return HwPollResult::FallbackToFfmpeg;
+                    }
+                }
+            }
+
+            if !playing {
+                return HwPollResult::Waiting;
+            }
+            let now = Instant::now();
+            let desired_loop = if loop_enabled {
+                self.hw_loop_mode
+            } else {
+                LoopMode::Once
+            };
+            let hw_opt: Result<Option<D3d11vaFrame>, HwFallbackReason> = {
+                let Some(entry) = self.hw_sources.get_mut(source_key) else {
+                    return HwPollResult::FallbackToFfmpeg;
+                };
+                if now < entry.next_frame_at {
+                    return HwPollResult::Waiting;
+                }
+                entry.reader.set_loop_mode(desired_loop);
+                entry.reader.set_playback_speed(self.hw_speed);
+                entry.next_frame_at =
+                    now + Duration::from_secs_f64((1.0 / (60.0 * clamp_playback_speed(self.hw_speed))).max(0.004));
+                entry.reader.read_next_frame()
+            };
+
+            match hw_opt {
+                Ok(Some(hw)) => {
+                    let needs_recreate = match (
+                        self.layer_textures.get(source_key),
+                        self.hw_surface_formats.get(source_key).copied(),
+                    ) {
+                        (Some(ft), Some(cur_fmt)) => {
+                            ft.width != hw.width || ft.height != hw.height || cur_fmt != hw.format
+                        }
+                        _ => true,
+                    };
+                    if needs_recreate {
+                        match Self::create_gpu_hw_frame_textures(
+                            &self.device,
+                            hw.width,
+                            hw.height,
+                            hw.format,
+                        ) {
+                            Ok(ft) => {
+                                self.layer_textures.insert(source_key.to_string(), ft);
+                                self.hw_surface_formats.insert(source_key.to_string(), hw.format);
+                            }
+                            Err(_) => {
+                                self.hw_sources.remove(source_key);
+                                self.hw_surface_formats.remove(source_key);
+                                self.d3d11va_pool.release_session(source_key);
+                                self.hw_failed_paths.insert(path.to_string());
+                                return HwPollResult::FallbackToFfmpeg;
+                            }
+                        }
+                    }
+                    if let Some(ft) = self.layer_textures.get(source_key) {
+                        unsafe {
+                            self.context.CopySubresourceRegion(
+                                &ft.plane0.tex,
+                                0,
+                                0,
+                                0,
+                                0,
+                                &hw.texture,
+                                hw.subresource_index,
+                                None,
+                            );
+                        }
+                        self.has_frame = true;
+                        HwPollResult::FrameReady
+                    } else {
+                        HwPollResult::FallbackToFfmpeg
+                    }
+                }
+                Ok(None) => HwPollResult::Waiting,
+                Err(HwFallbackReason::DeviceLost) => {
+                    self.record_hw_device_lost();
+                    HwPollResult::DeviceLost(
+                        "D3D11VA device lost while reading hardware video frame".to_string(),
+                    )
+                }
+                Err(_) => {
+                    self.hw_sources.remove(source_key);
+                    self.hw_surface_formats.remove(source_key);
+                    self.d3d11va_pool.release_session(source_key);
+                    self.hw_failed_paths.insert(path.to_string());
+                    HwPollResult::FallbackToFfmpeg
+                }
+            }
         }
 
         fn draw_textured_quad(
@@ -2998,6 +3352,10 @@ mod win_impl {
                             }
                         }
                         PresenterCommand::SetLoopMode(mode) => {
+                            #[cfg(feature = "d3d11va-mf")]
+                            if let Some(p) = pipeline.as_mut() {
+                                p.set_hw_loop_mode(mode);
+                            }
                             if let Ok(mut s) = status.lock() {
                                 s.loop_mode = mode;
                             }
@@ -3007,6 +3365,10 @@ mod win_impl {
                         }
                         PresenterCommand::SetPlaybackState { playing, speed } => {
                             let safe_speed = clamp_playback_speed(speed);
+                            #[cfg(feature = "d3d11va-mf")]
+                            if let Some(p) = pipeline.as_mut() {
+                                p.set_hw_playback_speed(safe_speed);
+                            }
                             clock.set_playing(playing);
                             clock.set_speed(safe_speed);
                             last_clock_tick = Instant::now();
@@ -3362,6 +3724,36 @@ mod win_impl {
                         let Some(frame_queue) = binding.frame_queue.as_ref() else {
                             continue;
                         };
+                        #[cfg(feature = "d3d11va-mf")]
+                        {
+                            if let Some(p) = pipeline.as_mut() {
+                                match p.poll_hw_frame_for_source(
+                                    &binding.source_key,
+                                    &binding.path,
+                                    binding.playing,
+                                    binding.loop_enabled,
+                                ) {
+                                    HwPollResult::FrameReady => {
+                                        dirty = true;
+                                        min_sleep_ms = min_sleep_ms.min(4);
+                                        if let Ok(mut s) = status.lock() {
+                                            s.last_frame_format = Some(PixelFormat::Nv12);
+                                        }
+                                        continue;
+                                    }
+                                    HwPollResult::Waiting => {
+                                        min_sleep_ms = min_sleep_ms.min(4);
+                                        continue;
+                                    }
+                                    HwPollResult::DeviceLost(err) => {
+                                        if let Ok(mut s) = status.lock() {
+                                            s.last_error = Some(err);
+                                        }
+                                    }
+                                    HwPollResult::FallbackToFfmpeg => {}
+                                }
+                            }
+                        }
                         let clk = layer_clocks.entry(binding.source_key.clone()).or_default();
                         let poll = poll_next_frame_paced(frame_queue, clk);
                         min_sleep_ms = min_sleep_ms.min(poll.wait_ms.clamp(1, 16));
@@ -3494,6 +3886,8 @@ mod win_impl {
                                             err, recovery.attempts
                                         ));
                                     }
+                                    #[cfg(feature = "d3d11va-mf")]
+                                    p.record_hw_device_lost();
                                     p.release_external_io();
                                     p.release_visualizer_pass();
                                     p.release_mapping_pass();
@@ -3726,7 +4120,146 @@ mod win_impl {
             self.shutdown();
         }
     }
+
+    /// Runs a real offscreen 4x 1080p60 Direct3D 11 GPU composition soak pass
+    /// exercising textured quads with transforms/FX, instanced visualizer shader,
+    /// and (when compiled) DirectWrite text overlay rasterization + cache hit path.
+    /// Reports `"d3d11_gpu_soak"` on hardware adapters or `"d3d11_warp_soak"` on WARP.
+    #[cfg(test)]
+    pub fn run_d3d11_soak_benchmark(
+        cfg: &crate::native_engine::bench_harness::BenchmarkConfig,
+    ) -> Result<crate::native_engine::bench_harness::BenchmarkReport, String> {
+        use crate::native_engine::bench_harness::summarize_samples_with_mode;
+
+        let mut pipeline = D3d11Pipeline::new(crate::native_engine::ComputeMode::Auto)?;
+        let out_w = cfg.width.max(320);
+        let out_h = cfg.height.max(180);
+        pipeline.width = out_w;
+        pipeline.height = out_h;
+
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: out_w,
+            Height: out_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt_tex_opt: Option<ID3D11Texture2D> = None;
+        unsafe { pipeline.device.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex_opt)) }
+            .map_err(|e| format!("Soak CreateTexture2D RTV failed: {}", e))?;
+        let rt_tex = rt_tex_opt.ok_or_else(|| "Soak RTV texture was None".to_string())?;
+        let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+        unsafe { pipeline.device.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv_opt)) }
+            .map_err(|e| format!("Soak CreateRenderTargetView failed: {}", e))?;
+        let rtv = rtv_opt.ok_or_else(|| "Soak RTV was None".to_string())?;
+
+        let frame_bytes = vec![128u8; (out_w as usize) * (out_h as usize) * 4];
+        let layer_count = cfg.layer_count.clamp(1, 8);
+        let mut textures = Vec::with_capacity(layer_count);
+        for _ in 0..layer_count {
+            let ft = D3d11Pipeline::create_frame_textures(
+                &pipeline.device,
+                out_w,
+                out_h,
+                PixelFormat::Bgra8,
+            )?;
+            upload_plane(&pipeline.context, &ft.plane0, &frame_bytes, (out_w * 4) as usize, out_h as usize)?;
+            textures.push(ft);
+        }
+
+        let viz = NativeVisualizerLayerState {
+            layer_id: "soak-viz".to_string(),
+            z_index: 10,
+            opacity: 0.8,
+            blend_mode: "screen".to_string(),
+            config: VisualizerConfig::default(),
+            frame: VisualizerSyncFrame {
+                bins: (0..64).map(|i| ((i * 4) % 255) as u8).collect(),
+                wave: (0..64).map(|i| (128 + ((i % 8) as i32 - 4) * 12) as u8).collect(),
+                bass: 0.65,
+                mid: 0.45,
+                high: 0.3,
+            },
+        };
+        let text_layer = NativeTextOverlayLayer {
+            layer_id: "soak-text".to_string(),
+            z_index: 20,
+            blend_mode: "normal".to_string(),
+            spec: crate::native_engine::audio_pipeline::NativeTextOverlaySpec {
+                layer_id: "soak-text".to_string(),
+                text: "VJexa D3D11 Soak".to_string(),
+                font_family: "Segoe UI".to_string(),
+                font_size_px: 48.0,
+                color_rgba: [1.0, 1.0, 1.0, 1.0],
+                bg_color_rgba: [0.0, 0.0, 0.0, 0.0],
+                align: "center".to_string(),
+                position: "bottom".to_string(),
+                offset_x: 0.0,
+                offset_y: 0.0,
+                opacity: 1.0,
+            },
+        };
+
+        let mut samples = Vec::with_capacity(cfg.measured_frames);
+        for i in 0..(cfg.warmup_frames + cfg.measured_frames) {
+            let t0 = Instant::now();
+            unsafe {
+                pipeline
+                    .context
+                    .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                pipeline
+                    .context
+                    .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            for (li, ft) in textures.iter().enumerate() {
+                let phase = ((i + li * 15) as f32) * 0.02;
+                let params = LayerRenderParams {
+                    opacity: 0.75,
+                    brightness: 1.05,
+                    contrast: 1.02,
+                    saturation: 1.1,
+                    blend_mode: li as u32 % 4,
+                    rotation_rad: phase.sin() * 0.15,
+                    scale_x: 1.0 + phase.cos() * 0.05,
+                    scale_y: 1.0 + phase.cos() * 0.05,
+                    vignette: 0.2,
+                    rgb_split: 0.002,
+                    ..LayerRenderParams::default()
+                };
+                pipeline
+                    .draw_textured_quad(ft, params)
+                    .map_err(|(_, e)| e)?;
+            }
+            pipeline.draw_visualizer_layer(&viz).map_err(|(_, e)| e)?;
+            pipeline.draw_text_layer(&text_layer).map_err(|(_, e)| e)?;
+            unsafe {
+                pipeline.context.Flush();
+            }
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if i >= cfg.warmup_frames {
+                samples.push(dt_ms);
+            }
+        }
+
+        let mode = if pipeline.is_hardware {
+            "d3d11_gpu_soak"
+        } else {
+            "d3d11_warp_soak"
+        };
+        Ok(summarize_samples_with_mode(cfg, &samples, mode))
+    }
 }
+
+#[cfg(all(windows, test))]
+pub use win_impl::run_d3d11_soak_benchmark;
 
 #[cfg(windows)]
 pub use win_impl::NativeD3d11Presenter;

@@ -230,4 +230,34 @@ mod tests {
             serde_json::to_string_pretty(&report).expect("serialize benchmark report")
         );
     }
+
+    /// Run explicitly on physical Windows GPU hardware:
+    /// `cargo test --manifest-path src-tauri/Cargo.toml soak_4x_1080p60_d3d11_gpu_harness -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn soak_4x_1080p60_d3d11_gpu_harness() {
+        let cfg = BenchmarkConfig::soak_4x_1080p60();
+        let report = super::super::d3d11_backend::run_d3d11_soak_benchmark(&cfg)
+            .expect("D3D11 offscreen soak benchmark failed");
+        println!(
+            "SOAK SUMMARY [{}]: n={} min={:.3}ms avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms dropped={}/{} budget={:.3}ms est_vram={:.2}MB passed={}",
+            report.soak_mode,
+            report.sample_count,
+            report.min_frame_ms,
+            report.avg_frame_ms,
+            report.p95_frame_ms,
+            report.p99_frame_ms,
+            report.max_frame_ms,
+            report.dropped_frames,
+            report.sample_count,
+            report.target_frame_budget_ms,
+            report.estimated_vram_mb,
+            report.passed_frame_budget,
+        );
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize benchmark report")
+        );
+    }
 }

@@ -133,12 +133,22 @@ pub struct NativeEngineConfig {
     pub pacing: FramePacingConfig,
 }
 
+/// Returns the platform default backend: native D3D11 on Windows, WebView2 elsewhere.
+pub const fn default_preferred_backend() -> EngineBackend {
+    if cfg!(windows) {
+        EngineBackend::NativeFfmpegD3d11
+    } else {
+        EngineBackend::Webview2Html5
+    }
+}
+
 impl NativeEngineConfig {
     /// Produces conservative, stutter-resistant limits balanced for a given GPU class.
     pub fn for_gpu(gpu_class: GpuClass, refresh_hz: u32) -> Self {
+        let preferred_backend = default_preferred_backend();
         if gpu_class.is_integrated() || matches!(gpu_class, GpuClass::Software) {
             Self {
-                preferred_backend: EngineBackend::Webview2Html5,
+                preferred_backend,
                 compute_mode: ComputeMode::Auto,
                 gpu_class,
                 prefer_hw_decode: ComputeMode::Auto.prefer_hw_decode(gpu_class),
@@ -148,7 +158,7 @@ impl NativeEngineConfig {
             }
         } else {
             Self {
-                preferred_backend: EngineBackend::Webview2Html5,
+                preferred_backend,
                 compute_mode: ComputeMode::Auto,
                 gpu_class,
                 prefer_hw_decode: true,
@@ -166,13 +176,17 @@ impl Default for NativeEngineConfig {
     }
 }
 
-/// Parses `VJEXA_MEDIA_ENGINE` safely, defaulting to `Webview2Html5`.
+/// Parses `VJEXA_MEDIA_ENGINE` safely, defaulting to `NativeFfmpegD3d11` on Windows
+/// and `Webview2Html5` elsewhere. Honors explicit `webview2` / `html5` opt-out.
 pub fn parse_backend_flag(raw: Option<&str>) -> EngineBackend {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("native") | Some("native-ffmpeg-d3d11") | Some("d3d11") => {
             EngineBackend::NativeFfmpegD3d11
         }
-        _ => EngineBackend::Webview2Html5,
+        Some("webview2") | Some("webview2-html5") | Some("html5") | Some("browser") => {
+            EngineBackend::Webview2Html5
+        }
+        _ => default_preferred_backend(),
     }
 }
 
@@ -201,6 +215,7 @@ struct ManagerInner {
     output_surface: CompositorSurface,
     external_io: video_io::ExternalVideoIoConfig,
     native_audio: native_audio_backend::NativeAudioController,
+    native_audio_viz: audio_pipeline::NativeAudioVisualizerPipeline,
     d3d11va_pool: d3d11va_decoder::D3d11vaDecoderPool,
     native_text_specs: std::collections::HashMap<String, audio_pipeline::NativeTextOverlaySpec>,
     last_playing: bool,
@@ -208,6 +223,8 @@ struct ManagerInner {
     last_loop_mode: d3d11va_decoder::LoopMode,
     last_device_lost_recoveries: u32,
     last_speed: f64,
+    last_master_volume: f32,
+    last_master_mute: bool,
     last_blackout: Option<bool>,
     last_fit_cover: Option<bool>,
     last_output_mapping: output_mapping::OutputMappingConfig,
@@ -241,6 +258,7 @@ impl NativeEngineManager {
                 output_surface: CompositorSurface::new("output", 1920, 1080, 1.0, false),
                 external_io: video_io::ExternalVideoIoConfig::default(),
                 native_audio: native_audio_backend::NativeAudioController::new(),
+                native_audio_viz: audio_pipeline::NativeAudioVisualizerPipeline::new(48_000, 1024),
                 d3d11va_pool: d3d11va_decoder::D3d11vaDecoderPool::for_gpu(config.gpu_class),
                 native_text_specs: std::collections::HashMap::new(),
                 last_playing: false,
@@ -248,6 +266,8 @@ impl NativeEngineManager {
                 last_loop_mode: d3d11va_decoder::LoopMode::Forward,
                 last_device_lost_recoveries: 0,
                 last_speed: 1.0,
+                last_master_volume: 100.0,
+                last_master_mute: false,
                 last_blackout: None,
                 last_fit_cover: None,
                 last_output_mapping: output_mapping::OutputMappingConfig::default(),
@@ -1120,7 +1140,7 @@ impl NativeEngineManager {
         master_mute: Option<bool>,
         blackout: Option<bool>,
     ) -> Result<native_audio_backend::NativeAudioStatus, String> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "Native engine lock poisoned".to_string())?;
@@ -1137,12 +1157,20 @@ impl NativeEngineManager {
         if let Some(ms) = seek_ms {
             guard.native_audio.seek(ms);
         }
+        if let Some(mv) = master_volume {
+            if mv.is_finite() {
+                guard.last_master_volume = mv.clamp(0.0, 100.0);
+            }
+        }
+        if let Some(mm) = master_mute {
+            guard.last_master_mute = mm;
+        }
         let cur = guard.native_audio.status();
         guard.native_audio.set_mix_state(
             layer_volume.unwrap_or(cur.volume),
             layer_mute.unwrap_or(cur.mute),
-            master_volume.unwrap_or(100.0),
-            master_mute.unwrap_or(false),
+            guard.last_master_volume,
+            guard.last_master_mute,
             blackout.unwrap_or(cur.blackout),
         );
         Ok(guard.native_audio.status())
@@ -1156,6 +1184,23 @@ impl NativeEngineManager {
             .map_err(|_| "Native engine lock poisoned".to_string())?;
         guard.native_audio.stop();
         Ok(guard.native_audio.status())
+    }
+
+    /// Samples the latest compact FFT visualizer frame from the active native audio
+    /// controller's lock-free analysis ring buffer (zero-alloc in steady state).
+    pub fn native_audio_visualizer_frame(
+        &self,
+    ) -> Result<visualizer_native::VisualizerSyncFrame, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Native engine lock poisoned".to_string())?;
+        let ManagerInner {
+            native_audio,
+            native_audio_viz,
+            ..
+        } = &mut *guard;
+        Ok(native_audio.sample_visualizer_frame(native_audio_viz))
     }
 
     /// Returns honest pool budget and compilation status for zero-copy D3D11VA hardware decode.
@@ -1241,11 +1286,17 @@ mod tests {
     }
 
     #[test]
-    fn backend_flag_defaults_safely_to_webview2() {
-        assert_eq!(parse_backend_flag(None), EngineBackend::Webview2Html5);
-        assert_eq!(parse_backend_flag(Some("unknown")), EngineBackend::Webview2Html5);
+    fn backend_flag_defaults_to_native_on_windows_and_honors_overrides() {
+        assert_eq!(parse_backend_flag(None), default_preferred_backend());
+        assert_eq!(parse_backend_flag(Some("unknown")), default_preferred_backend());
         assert_eq!(parse_backend_flag(Some("native")), EngineBackend::NativeFfmpegD3d11);
         assert_eq!(parse_backend_flag(Some("D3D11")), EngineBackend::NativeFfmpegD3d11);
+        assert_eq!(parse_backend_flag(Some("webview2")), EngineBackend::Webview2Html5);
+        assert_eq!(parse_backend_flag(Some("HTML5")), EngineBackend::Webview2Html5);
+        #[cfg(windows)]
+        assert_eq!(default_preferred_backend(), EngineBackend::NativeFfmpegD3d11);
+        #[cfg(not(windows))]
+        assert_eq!(default_preferred_backend(), EngineBackend::Webview2Html5);
     }
 
     #[test]
