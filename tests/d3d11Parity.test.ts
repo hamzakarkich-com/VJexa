@@ -258,7 +258,8 @@ describe('Native Windows parity and stability source invariants', () => {
 
     const decoder = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/decoder.rs'), 'utf8');
     expect(decoder).toContain('s.state == DecoderState::EndOfStream');
-    expect(decoder).toContain('clock.reset_for_seek(0);');
+    expect(decoder).toContain('let epoch = clock.seek_to(0);');
+    expect(decoder).toContain('frames.retain_epoch(epoch);');
 
     const hap = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/hap_decoder.rs'), 'utf8');
     expect(hap).toContain('const MAX_AVI_LIST_DEPTH: u32 = 16;');
