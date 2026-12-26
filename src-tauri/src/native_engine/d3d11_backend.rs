@@ -636,17 +636,18 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-        ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
-        ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC,
-        D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_COLOR,
-        D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFEREX_SRV, D3D11_BUFFER_DESC,
-        D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
-        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-        D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-        D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
-        D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
+        ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11Resource,
+        ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA,
+        D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFEREX_SRV,
+        D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+        D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+        D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+        D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
         D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
@@ -1001,6 +1002,7 @@ mod win_impl {
         ps_bgra: ID3D11PixelShader,
         ps_hap_ycocg: Option<ID3D11PixelShader>,
         sampler: ID3D11SamplerState,
+        rasterizer_cull_none: ID3D11RasterizerState,
         blend_normal: ID3D11BlendState,
         blend_screen: ID3D11BlendState,
         blend_add: ID3D11BlendState,
@@ -1620,6 +1622,18 @@ mod win_impl {
                 .map_err(|e| format!("CreateSamplerState failed: {}", e))?;
             let sampler = sampler_opt.ok_or_else(|| "SamplerState was None".to_string())?;
 
+            let rs_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            let mut rs_opt: Option<ID3D11RasterizerState> = None;
+            unsafe { device.CreateRasterizerState(&rs_desc, Some(&mut rs_opt)) }
+                .map_err(|e| format!("CreateRasterizerState failed: {}", e))?;
+            let rasterizer_cull_none =
+                rs_opt.ok_or_else(|| "RasterizerState was None".to_string())?;
+
             fn make_blend(
                 device: &ID3D11Device,
                 src: D3D11_BLEND,
@@ -1725,6 +1739,7 @@ mod win_impl {
                 ps_bgra,
                 ps_hap_ycocg,
                 sampler,
+                rasterizer_cull_none,
                 blend_normal,
                 blend_screen,
                 blend_add,
@@ -2227,6 +2242,8 @@ mod win_impl {
             };
             unsafe {
                 self.context.RSSetViewports(Some(&[vp]));
+                self.context
+                    .RSSetState(Some(&self.rasterizer_cull_none));
                 self.context.IASetInputLayout(None);
                 self.context
                     .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -3114,6 +3131,8 @@ mod win_impl {
 
             unsafe {
                 self.context.RSSetViewports(Some(&[vp]));
+                self.context
+                    .RSSetState(Some(&self.rasterizer_cull_none));
                 self.context.IASetInputLayout(None);
                 self.context
                     .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);

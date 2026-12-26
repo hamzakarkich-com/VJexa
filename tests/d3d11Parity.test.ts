@@ -267,5 +267,13 @@ describe('Native Windows parity and stability source invariants', () => {
     const pool = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/layer_pool.rs'), 'utf8');
     expect(pool).toContain('start_ms: meta.start_ms');
     expect(pool).toContain('DecoderCommand::SetSpeed');
+
+    const vizNative = readFileSync(resolve(process.cwd(), 'src-tauri/src/native_engine/visualizer_native.rs'), 'utf8');
+    expect(vizNative).toMatch(/CORNERS\[4\]\s*=\s*\{\s*float2\(-1\.0,\s*1\.0\),\s*float2\(\s*1\.0,\s*1\.0\),\s*float2\(-1\.0,\s*-1\.0\),\s*float2\(\s*1\.0,\s*-1\.0\)/);
+    expect(d3d11).toContain('D3D11_CULL_NONE');
+    expect(d3d11).toContain('rasterizer_cull_none');
+
+    const engineSrc = readFileSync(resolve(process.cwd(), 'src/engine/PlaybackEngine.ts'), 'utf8');
+    expect(engineSrc).toMatch(/private sampleAudioViz[\s\S]{0,420}this\.externalVisualizerFrames\.get\(layer\.id\)/);
   });
 });

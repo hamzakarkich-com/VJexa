@@ -2235,6 +2235,11 @@ export class PlaybackEngine {
     if (cfg.source === 'mic') {
       return this.micVisualizerFrame;
     }
+    // Use native WASAPI FFT frames when the backend is driving playback (WebView2 <audio> is muted).
+    const extFrame = this.externalVisualizerFrames.get(layer.id);
+    if (extFrame) {
+      return extFrame;
+    }
     const sample = this.audioAnalyser.sample(layer.id, cfg.smoothing);
     if (layer.playing) {
       this.throttledVisualizerSync();

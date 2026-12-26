@@ -60,11 +60,13 @@ struct VsOut {
 };
 
 VsOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    // Clockwise triangle-strip order in D3D11 NDC (+Y up) so default backface
+    // culling (FrontCounterClockwise = FALSE) never discards visualizer quads.
     static const float2 CORNERS[4] = {
-        float2(-1.0, -1.0),
-        float2( 1.0, -1.0),
         float2(-1.0,  1.0),
-        float2( 1.0,  1.0)
+        float2( 1.0,  1.0),
+        float2(-1.0, -1.0),
+        float2( 1.0, -1.0)
     };
 
     VisualizerQuadInstance inst = g_instances[iid];
