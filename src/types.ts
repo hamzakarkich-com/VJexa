@@ -485,6 +485,13 @@ export interface SceneSyncMessage {
     seekSeq?: number;
   }>;
   visualizerFrames?: Record<string, VisualizerSyncFrame>;
+  audioModFrame?: {
+    bass?: number;
+    mid?: number;
+    high?: number;
+    energy?: number;
+    beat?: number;
+  };
   blackout?: boolean;
   flashActive?: boolean;
   audioPulse?: number;

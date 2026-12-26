@@ -203,6 +203,7 @@ import {
   buildNativeVisualizerPayloads,
   classifyD3d11HealthStatus,
   createD3d11SyncCache,
+  effectsEqual,
   hasVisibleTextLayer,
   planD3d11Sync,
   shouldSendVisualizerSync,
@@ -1206,8 +1207,7 @@ function VJexaStudio() {
       (a, b) => a.zIndex - b.zIndex || a.id.localeCompare(b.id)
     );
 
-    const liveVizFrames = engine.getVisualizerFrames();
-    const liveAudioFrame = liveVizFrames ? Object.values(liveVizFrames)[0] ?? null : null;
+    const liveAudioFrame = engine.getAudioModSignalFrame();
 
     // Multi-layer native path: route 2+ video layers OR any scene containing native
     // static image layers through SourceDecoderPool + D3D11 compositor so image+video
@@ -1251,7 +1251,7 @@ function VJexaStudio() {
             fx.invert ? 1 : 0,
             fx.mirror ? 1 : 0,
             am
-              ? `${am.source}:${am.opacityAmount}:${am.scaleAmount}:${am.rotationDegAmount}:${am.hueShiftDegAmount}:${am.rgbSplitAmount}:${Math.round((liveAudioFrame?.bass ?? 0) * 50)}:${Math.round((liveAudioFrame?.mid ?? 0) * 50)}:${Math.round((liveAudioFrame?.high ?? 0) * 50)}`
+              ? `${am.source}:${am.opacityAmount}:${am.scaleAmount}:${am.rotationDegAmount}:${am.hueShiftDegAmount}:${am.rgbSplitAmount}:${Math.round((liveAudioFrame?.bass ?? 0) * 50)}:${Math.round((liveAudioFrame?.mid ?? 0) * 50)}:${Math.round((liveAudioFrame?.high ?? 0) * 50)}:${Math.round((liveAudioFrame?.energy ?? 0) * 50)}:${Math.round((liveAudioFrame?.beat ?? 0) * 50)}`
               : '',
           ];
         }),
@@ -1488,6 +1488,148 @@ function VJexaStudio() {
     layers,
     blackout,
     masterOpacity,
+    settings.performanceMode,
+    engine,
+  ]);
+
+  const hasActiveNativeAudioMod = layers.some(
+    (l) =>
+      l.enabled &&
+      hasActiveAudioMod(l.audioMod) &&
+      ((l.mediaType === 'video' && Boolean(l.path)) || isNativeD3d11StaticImageLayer(l))
+  );
+
+  // Stream live Audio React modulation (~30 Hz standard, ~25 Hz low-end) to native D3D11
+  // for both multi-layer (video + static image) and single-video output paths.
+  useEffect(() => {
+    if (!d3d11OutputActive || blackout || !hasActiveNativeAudioMod) return;
+
+    const lowEndTier = resolvePerformanceProfile(settings.performanceMode).tier === 'low-end';
+    const intervalMs = lowEndTier
+      ? VISUALIZER_SYNC_INTERVAL_LOW_END_MS
+      : VISUALIZER_SYNC_INTERVAL_MS;
+    let inFlight = false;
+    let cancelled = false;
+    const queue = d3d11IpcQueueRef.current;
+
+    const pushAudioMod = () => {
+      if (cancelled || inFlight || !d3d11OutputActiveRef.current) return;
+      const epoch = queue.currentEpoch();
+      const liveAudioFrame = engine.getAudioModSignalFrame();
+      const currentLayers = engine.getLayers();
+      const activeVideoLayers = currentLayers
+        .filter((l) => l.enabled && l.mediaType === 'video' && Boolean(l.path))
+        .sort((a, b) => a.zIndex - b.zIndex);
+      const activeNativeImageLayers = currentLayers
+        .filter((l) => l.enabled && isNativeD3d11StaticImageLayer(l))
+        .sort((a, b) => a.zIndex - b.zIndex);
+      const activeNativeLayers = [...activeVideoLayers, ...activeNativeImageLayers].sort(
+        (a, b) => a.zIndex - b.zIndex || a.id.localeCompare(b.id)
+      );
+      if (!activeNativeLayers.some((l) => hasActiveAudioMod(l.audioMod))) return;
+
+      if (activeVideoLayers.length >= 2 || activeNativeImageLayers.length > 0) {
+        const sig = JSON.stringify({
+          blackout,
+          masterOpacity,
+          masterVolume,
+          masterMute,
+          width: settings.width,
+          height: settings.height,
+          fitMode: settings.fitMode,
+          layers: activeNativeLayers.map((l) => {
+            const fx = normalizeLayerEffects(l.effects);
+            const am = hasActiveAudioMod(l.audioMod) ? normalizeAudioMod(l.audioMod) : null;
+            return [
+              l.id,
+              l.mediaType,
+              l.path,
+              l.zIndex,
+              l.playing,
+              l.loop,
+              Math.round(l.opacity * 100),
+              Math.round(l.fadeFactor * 1000),
+              l.blendMode,
+              Math.round((fx.offsetX ?? 0) * 10),
+              Math.round((fx.offsetY ?? 0) * 10),
+              Math.round((fx.scaleX ?? 1) * 100),
+              Math.round((fx.scaleY ?? 1) * 100),
+              Math.round((fx.rotationDeg ?? 0) * 10),
+              fx.brightness,
+              fx.contrast,
+              fx.saturation,
+              fx.hue,
+              fx.hueShiftDeg ?? 0,
+              fx.vignette ?? 0,
+              fx.rgbSplit ?? 0,
+              fx.invert ? 1 : 0,
+              fx.mirror ? 1 : 0,
+              am
+                ? `${am.source}:${am.opacityAmount}:${am.scaleAmount}:${am.rotationDegAmount}:${am.hueShiftDegAmount}:${am.rgbSplitAmount}:${Math.round((liveAudioFrame?.bass ?? 0) * 50)}:${Math.round((liveAudioFrame?.mid ?? 0) * 50)}:${Math.round((liveAudioFrame?.high ?? 0) * 50)}:${Math.round((liveAudioFrame?.energy ?? 0) * 50)}:${Math.round((liveAudioFrame?.beat ?? 0) * 50)}`
+                : '',
+            ];
+          }),
+        });
+        if (sig === d3d11MultiLayerSigRef.current) return;
+        d3d11MultiLayerSigRef.current = sig;
+        inFlight = true;
+        void queue
+          .enqueue(async () => {
+            if (!d3d11OutputActiveRef.current || epoch !== queue.currentEpoch()) return;
+            await nativeSyncMultiLayers({
+              layers: activeNativeLayers.map((l) => buildNativeMultiLayerState(l, liveAudioFrame)),
+              blackout,
+              master_opacity: masterOpacity,
+              master_volume: masterVolume,
+              master_mute: masterMute,
+              output_width: settings.width,
+              output_height: settings.height,
+              fit_mode: settings.fitMode === 'cover' ? 'cover' : 'contain',
+            });
+          }, epoch)
+          .finally(() => {
+            inFlight = false;
+          });
+        return;
+      }
+
+      const topVideo = activeVideoLayers[activeVideoLayers.length - 1];
+      if (!topVideo || !hasActiveAudioMod(topVideo.audioMod)) return;
+      const effOpacity = Math.max(
+        0,
+        Math.min(1, (topVideo.opacity / 100) * (masterOpacity / 100) * topVideo.fadeFactor)
+      );
+      const nextEffects = buildD3d11EffectsPayload(topVideo, effOpacity, liveAudioFrame);
+      if (
+        d3d11SyncCacheRef.current.effects &&
+        effectsEqual(d3d11SyncCacheRef.current.effects, nextEffects)
+      ) {
+        return;
+      }
+      d3d11SyncCacheRef.current = { ...d3d11SyncCacheRef.current, effects: nextEffects };
+      inFlight = true;
+      void queue
+        .enqueue(() => nativeRendererSetEffects(nextEffects), epoch)
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const timer = window.setInterval(pushAudioMod, intervalMs);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    d3d11OutputActive,
+    blackout,
+    hasActiveNativeAudioMod,
+    masterOpacity,
+    masterVolume,
+    masterMute,
+    settings.width,
+    settings.height,
+    settings.fitMode,
     settings.performanceMode,
     engine,
   ]);

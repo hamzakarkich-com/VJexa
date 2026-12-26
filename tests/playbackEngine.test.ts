@@ -458,4 +458,67 @@ describe('PlaybackEngine', () => {
       vi.useRealTimers();
     }
   });
+
+  it('resolves getAudioModSignalFrame priority (visualizer -> mic -> pulse), exports audioModFrame, and keeps audioMod images animating', () => {
+    engine.setParallel(true);
+    const img = engine.triggerClip(makeClip('img-react', 'image'), 'data:image/png;base64,AA==');
+    engine.updateLayer(img.id, {
+      audioMod: {
+        enabled: true,
+        source: 'bass',
+        opacityAmount: 0,
+        scaleAmount: 0.5,
+        rotationDegAmount: 0,
+        hueShiftDegAmount: 0,
+        rgbSplitAmount: 0,
+      },
+    });
+
+    expect(engine.getAudioModSignalFrame()).toBeNull();
+    expect(engine.hasActiveMotion()).toBe(false);
+
+    // Priority 3: audioPulse fallback
+    engine.setAudioPulse(0.8);
+    const pulseFrame = engine.getAudioModSignalFrame();
+    expect(pulseFrame?.bass).toBeCloseTo(0.8, 5);
+    expect(engine.getSnapshot().audioModFrame?.bass).toBeCloseTo(0.8, 5);
+
+    // Priority 2: live mic frame overrides pulse and triggers listener even without an audio visualizer layer
+    let emits = 0;
+    const unsub = engine.subscribe(() => {
+      emits += 1;
+    });
+    const micFrame = { bins: [10, 20], wave: [128, 128], bass: 0.65, mid: 0.3, high: 0.1 };
+    engine.setAudioPulse(0);
+    engine.setMicVisualizerFrame(micFrame);
+    expect(emits).toBeGreaterThan(0);
+    expect(engine.getAudioModSignalFrame()?.bass).toBeCloseTo(0.65, 5);
+    expect(engine.getSnapshot().audioModFrame?.bass).toBeCloseTo(0.65, 5);
+    expect(engine.hasActiveMotion()).toBe(true);
+
+    // Priority 1: active audio visualizer external frame overrides mic frame
+    const vizLayer = engine.triggerClip(
+      {
+        ...makeClip('aud-viz', 'video'),
+        mediaType: 'audio',
+        extension: '.mp3',
+        path: 'C:\\Media\\track.mp3',
+      },
+      'blob:mock-audio'
+    );
+    const extFrame = { bins: [200, 150], wave: [140, 110], bass: 0.95, mid: 0.55, high: 0.25 };
+    engine.setExternalVisualizerFrame(vizLayer.id, extFrame);
+    expect(engine.getAudioModSignalFrame()?.bass).toBeCloseTo(0.95, 5);
+    expect(engine.getSnapshot().audioModFrame?.bass).toBeCloseTo(0.95, 5);
+
+    // Turning mic off clears frame cleanly
+    engine.setExternalVisualizerFrame(vizLayer.id, null);
+    engine.setMicVisualizerFrame(null);
+    expect(engine.getAudioModSignalFrame()).toBeNull();
+    expect(engine.getSnapshot().audioModFrame).toBeUndefined();
+
+    unsub();
+    engine.dispose();
+    host.remove();
+  });
 });

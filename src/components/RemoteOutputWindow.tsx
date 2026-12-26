@@ -557,12 +557,20 @@ export function RemoteOutputWindow() {
       if (snap.flashActive || (snap.audioPulse ?? 0) > 0.01) {
         return { shouldLoop: true, rvfcTargets: null };
       }
+      const hasAudioModSignal = Boolean(
+        snap.audioModFrame ||
+          (snap.visualizerFrames && Object.keys(snap.visualizerFrames).length > 0) ||
+          (snap.audioPulse ?? 0) > 0.01
+      );
       let hasPlayingVideo = false;
       let hasFade = false;
       const targets: HTMLVideoElement[] = [];
       for (const l of visibleLayers) {
         if (l.fadingOut || l.fadeFactor < 0.999) {
           hasFade = true;
+        }
+        if (hasAudioModSignal && hasActiveAudioMod(l.audioMod)) {
+          return { shouldLoop: true, rvfcTargets: null };
         }
         if (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')) {
           return { shouldLoop: true, rvfcTargets: null };
@@ -637,6 +645,8 @@ export function RemoteOutputWindow() {
         const vizValues = snap.visualizerFrames ? Object.values(snap.visualizerFrames) : [];
         if (vizValues.length > 0 && vizValues[0]) {
           sharedModFrame = vizValues[0];
+        } else if (snap.audioModFrame) {
+          sharedModFrame = snap.audioModFrame;
         } else if (pulse > 0.001) {
           sharedModFrame = {
             bass: pulse,

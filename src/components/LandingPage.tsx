@@ -56,33 +56,29 @@ const PRODUCT_SCREENSHOTS: ProductScreenshot[] = [
     index: '01',
     src: '/store-screenshots/01-studio-workspace.png',
     title: 'Live Multi-Layer VJ Studio',
-    caption:
-      'Main deck workspace showing searchable clip grids, active layer stack, blend controls, opacity faders, and live preview monitoring in v0.2.88.',
-    alt: 'VJexa v0.2.88 Live Multi-Layer VJ Studio workspace showing clip decks, layer controls, and real-time program preview on Windows',
+    caption: 'Searchable clip grids, layer stack, blend controls, and live program preview.',
+    alt: 'VJexa Live Multi-Layer VJ Studio workspace showing clip decks, layer controls, and real-time program preview on Windows',
   },
   {
     index: '02',
     src: '/store-screenshots/02-direct3d11-output.png',
     title: 'Native Direct3D 11 Output',
-    caption:
-      'Borderless Always-on-Top Screen 2 projector output driven by VJexa’s native Windows x64 Direct3D 11 renderer with automatic WebView2 fallback.',
-    alt: 'VJexa v0.2.88 Native Direct3D 11 Output settings and Always-on-Top dual-monitor projector output configuration on Windows',
+    caption: 'Borderless Screen 2 projector output running on Windows Direct3D 11.',
+    alt: 'VJexa Native Direct3D 11 Output settings and Always-on-Top dual-monitor projector output configuration on Windows',
   },
   {
     index: '03',
     src: '/store-screenshots/03-media-engine-bundled-ffmpeg.png',
     title: 'Bundled FFmpeg & Live Diagnostics',
-    caption:
-      'Built-in Media Engine status displaying bundled LGPL FFmpeg and ffprobe detection, hardware decode controls, and live output diagnostics.',
-    alt: 'VJexa v0.2.88 Media Engine panel confirming bundled LGPL FFmpeg and ffprobe binaries with live diagnostics on Windows',
+    caption: 'Built-in FFmpeg detection, hardware decode toggles, and output diagnostics.',
+    alt: 'VJexa Media Engine panel confirming bundled LGPL FFmpeg and ffprobe binaries with live diagnostics on Windows',
   },
   {
     index: '04',
     src: '/store-screenshots/04-midi-controller-setup.png',
     title: 'MIDI Controller Mapping',
-    caption:
-      'Web MIDI Learn interface for binding hardware pads, knobs, and faders to clip triggers, layer opacity, blackout, and transition controls.',
-    alt: 'VJexa v0.2.88 MIDI Controller Setup dialog showing Note and CC mappings with MIDI Learn enabled',
+    caption: 'Bind hardware pads, knobs, and faders to triggers, opacity, and blackout.',
+    alt: 'VJexa MIDI Controller Setup dialog showing Note and CC mappings with MIDI Learn enabled',
   },
 ];
 
@@ -91,67 +87,67 @@ const FAQ_ITEMS: Array<{ question: string; answer: string }> = [
   {
     question: 'Is VJexa a free alternative to Resolume for Windows?',
     answer:
-      'Yes. VJexa is completely free, open-source live VJ software for Windows 10 and Windows 11 (x64) with no watermark, subscription, or account required. It focuses on reliable essentials for DJs, churches, clubs, and live events: multi-layer video, image, text, camera, and visualizer decks, blend modes, effects, MIDI Learn, and Always-on-Top dual-monitor output.',
+      'Yes. VJexa is free, open-source live VJ software for Windows 10/11 (x64) with no watermark, subscription, or account. It covers multi-layer decks, blend modes, effects, MIDI Learn, and dual-monitor output.',
   },
   {
     question: 'What are the Windows Direct3D 11 and GPU requirements?',
     answer:
-      'VJexa runs on 64-bit Windows 10 or Windows 11 with Microsoft Edge WebView2 Runtime (preinstalled on Windows 11) and any Direct3D 11 capable GPU, including Intel Integrated Graphics. Native Direct3D 11 Output is the default renderer on Windows x64, and VJexa automatically falls back to WebView2 Output if a layer type or GPU driver requires it. Adaptive Performance Mode (Auto, Low-End, High) keeps older laptops responsive.',
+      '64-bit Windows 10 or 11, Edge WebView2 Runtime (preinstalled on Windows 11), and any Direct3D 11 GPU including Intel Integrated Graphics. Automatic WebView2 fallback and Adaptive Performance Mode keep older laptops smooth.',
   },
   {
     question: 'Do I need to install FFmpeg separately?',
     answer:
-      'No. Windows Setup (.exe), MSI, and Microsoft Store (.msix) packages bundle static LGPL v2.1+ ffmpeg.exe and ffprobe.exe binaries from BtbN/FFmpeg-Builds, so no manual PATH setup is needed. Portable EXE users can also download SHA-256 verified binaries in one click from Settings.',
+      'No. Setup (.exe), MSI, and Microsoft Store (.msix) bundle static LGPL v2.1+ ffmpeg.exe and ffprobe.exe from BtbN/FFmpeg-Builds with zero PATH setup. Portable EXE downloads them in one click from Settings.',
   },
   {
     question: 'How do dual-monitor projector and LED wall outputs work?',
     answer:
-      'Select any connected monitor, projector, or LED processor in Output Controls to open a borderless fullscreen window on Screen 2. With Always on Top enabled by default, Screen 2 stays above the taskbar and notifications without stealing keyboard focus from your controls on Screen 1. Hover Screen 2 to reveal Exit Output (Esc), or press B for instant blackout.',
+      'Pick any connected display in Output Controls to open a borderless, Always-on-Top fullscreen window on Screen 2 without stealing focus from Screen 1. Hover to reveal Exit Output (Esc), or press B for blackout.',
   },
   {
     question: 'Can I use MIDI controllers with VJexa?',
     answer:
-      'Yes. Connect any class-compliant USB MIDI controller and use built-in Web MIDI Learn to map Note pads, knobs, and CC faders to clip triggers, layer opacity, blend controls, master mute, and blackout. Mappings are stored locally inside your setup and require no cloud service.',
+      'Yes. Use built-in Web MIDI Learn with any class-compliant USB MIDI controller to map Note pads and CC faders to clips, opacity, blend modes, mute, and blackout. Mappings save locally.',
   },
   {
     question: 'Does VJexa work offline and respect my privacy?',
     answer:
-      'Yes. VJexa works completely offline with no accounts, no ads, and no personal telemetry. All media files, projects, MIDI mappings, and autosaves stay on your PC. Optional camera and microphone inputs are processed strictly on-device for live feeds and audio visualizers and are never recorded or uploaded.',
+      'Yes. It runs fully offline with no accounts, ads, or personal telemetry. Media, projects, and MIDI mappings stay on your PC; camera and mic inputs are processed strictly on-device.',
   },
   {
     question: 'What is the difference between the Microsoft Store version and the Setup installer?',
     answer:
-      'Both versions include the full VJexa app and bundled LGPL FFmpeg/ffprobe. The Microsoft Store (MSIX) edition installs and updates automatically through Microsoft Store with no in-app self-updater, while the direct GitHub Setup (.exe) and MSI packages include optional signed HTTPS updates and work great for offline or managed venue PCs.',
+      'Both include the full app and bundled FFmpeg. Microsoft Store (MSIX) updates automatically through the Store with no in-app updater; GitHub Setup (.exe) and MSI support optional signed updates for offline or managed PCs.',
   },
   {
     question: 'Which video, image, and audio formats are supported?',
     answer:
-      'VJexa supports 19 media formats: video (MP4, MOV, AVI, MKV, WebM, WMV, M4V), images (JPG, JPEG, PNG with transparency, WebP, BMP, GIF), and audio (MP3, WAV, FLAC, OGG, M4A, AAC). For smoothest live playback on Windows, H.264/AAC MP4 and VP8/VP9 WebM are recommended.',
+      '19 formats: video (MP4, MOV, AVI, MKV, WebM, WMV, M4V), images (JPG, JPEG, PNG with alpha, WebP, BMP, GIF), and audio (MP3, WAV, FLAC, OGG, M4A, AAC). H.264/AAC MP4 and VP8/VP9 WebM perform best.',
   },
   {
     question: 'How do music clips and live audio visualizers work?',
     answer:
-      'Drop any supported audio track onto a deck to drive real-time visualizers (waveform, bars, circle, or mirror-bars) with zero microphone required. For live sound, optionally select a Microphone, Line-In, or Stereo Mix device with sensitivity control, live level meter, and Tap BPM. All audio analysis runs strictly locally.',
+      'Drop any supported audio clip onto a deck for real-time visualizers (waveform, bars, circle, mirror-bars) with no mic needed. You can also select a Mic, Line-In, or Stereo Mix input with level meter and Tap BPM.',
   },
 ];
 
 const SPECS: Array<{ label: string; value: string }> = [
-  { label: 'Operating system', value: 'Windows 10 / Windows 11 (x64)' },
-  { label: 'Current release', value: `v${APP_DISPLAY_VERSION} (Pre-1.0 development)` },
-  { label: 'Default output engine', value: 'Native Direct3D 11 (Windows x64) with automatic WebView2 fallback' },
+  { label: 'Operating system', value: 'Windows 10 / 11 (x64)' },
+  { label: 'Current release', value: `v${APP_DISPLAY_VERSION} (Pre-1.0)` },
+  { label: 'Output engine', value: 'Native Direct3D 11 (x64) · WebView2 fallback' },
   { label: 'Video formats', value: 'MP4, MOV, AVI, MKV, WebM, WMV, M4V' },
   { label: 'Image formats', value: 'JPG, JPEG, PNG (alpha), WebP, BMP, GIF' },
   { label: 'Audio formats', value: 'MP3, WAV, FLAC, OGG, M4A, AAC' },
-  { label: 'Layer types', value: 'Video, Image, Text overlay, Camera, Audio Visualizer' },
-  { label: 'Simultaneous layers', value: 'Up to 8 default (configurable up to 16)' },
+  { label: 'Layer types', value: 'Video, Image, Text, Camera, Audio Visualizer' },
+  { label: 'Simultaneous layers', value: '8 default (up to 16)' },
   { label: 'Blend & transitions', value: 'Normal, Screen, Add, Multiply · Cut, Crossfade, Dip, Additive, Wipe' },
-  { label: 'Effects & playback', value: 'Brightness, contrast, saturation, hue, blur, invert, mirror · 0.25x–2.0x · In/Out loop' },
-  { label: 'Audio visualizers', value: 'Waveform, Bars, Circle, Mirror-Bars · Device selector, Meter & Tap BPM' },
-  { label: 'MIDI & live safety', value: 'Web MIDI Learn (Note/CC) · Blackout (B), Master Mute (F6), Emergency Stop' },
-  { label: 'Distribution', value: `Setup (.exe), MSI (.msi), Portable (.exe), Microsoft Store (MSIX · ${MS_STORE_ID})` },
-  { label: 'FFmpeg & ffprobe', value: 'Bundled LGPL v2.1+ in Setup, MSI & MSIX · SHA-256 download in Portable' },
-  { label: 'Privacy & offline use', value: 'No accounts, no ads, no telemetry · On-device camera & audio only' },
-  { label: 'License & price', value: 'Open source · Free ($0)' },
+  { label: 'Effects & playback', value: 'Color, blur, invert, mirror · 0.25x–2.0x · In/Out loop' },
+  { label: 'Audio visualizers', value: 'Waveform, Bars, Circle, Mirror-Bars · Meter & Tap BPM' },
+  { label: 'MIDI & safety', value: 'Web MIDI Learn (Note/CC) · B, F6, Emergency Stop' },
+  { label: 'Distribution', value: `Setup (.exe), MSI, Portable (.exe), Store (MSIX · ${MS_STORE_ID})` },
+  { label: 'FFmpeg & ffprobe', value: 'LGPL v2.1+ bundled (Setup/MSI/MSIX) · 1-click in Portable' },
+  { label: 'Privacy & offline', value: 'Offline-first · On-device camera & audio' },
+  { label: 'License & price', value: 'Open source · $0' },
 ];
 
 function MicrosoftIcon({ className = 'h-4 w-4' }: { className?: string }) {
@@ -319,10 +315,6 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <span>Windows 10 / 11 (x64)</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums text-vj-primary-text">v{displayVersion}</span>
-                <span aria-hidden="true">·</span>
-                <span>Native Direct3D 11</span>
-                <span aria-hidden="true">·</span>
-                <span>Free &amp; open source</span>
               </div>
 
               <h1 className="text-[clamp(2.15rem,3.9vw,3.35rem)] font-bold leading-[1.08] tracking-tight text-vj-text text-balance">
@@ -331,8 +323,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
 
               <p className="mt-5 max-w-[56ch] text-[16px] leading-[1.65] text-vj-text-secondary">
                 Made for DJs, stage operators, churches, clubs, and live events. Run multi-layer
-                video, image, text, camera, and audio-visualizer decks with bundled FFmpeg, MIDI
-                Learn, and Always-on-Top Screen 2 output—zero setup required.
+                video, image, text, camera, and audio-visualizer decks with MIDI Learn and
+                dual-monitor Screen 2 output.
               </p>
 
               <div className="mt-8 flex flex-wrap items-center gap-3.5">
@@ -357,13 +349,6 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
               </div>
 
               <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px] text-vj-text-muted">
-                <a
-                  href="#download"
-                  className="transition-colors hover:text-vj-primary-text"
-                >
-                  Setup, MSI, Portable &amp; MSIX
-                </a>
-                <span aria-hidden="true">·</span>
                 <a
                   href={REPO_URL}
                   target="_blank"
@@ -392,11 +377,6 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                   priority
                   className="aspect-video h-full w-full object-cover"
                 />
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-5 pb-4 pt-12">
-                  <p className="text-[13px] text-vj-text-secondary">
-                    Video, image, text, camera &amp; audio-reactive decks routed directly to stage screens.
-                  </p>
-                </div>
               </div>
             </div>
           </div>
@@ -405,35 +385,33 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
           <div className="mt-10 grid grid-cols-2 gap-6 border-t border-vj-border pt-8 sm:grid-cols-4">
             <div>
               <p className="font-mono text-[20px] font-semibold tabular-nums text-vj-text">Direct3D 11</p>
-              <p className="mt-1 text-[13px] text-vj-text-muted">Native Windows x64 renderer with WebView2 fallback</p>
+              <p className="mt-1 text-[13px] text-vj-text-muted">Hardware output with WebView2 fallback</p>
             </div>
             <div>
               <p className="font-mono text-[20px] font-semibold tabular-nums text-vj-text">8–16 layers</p>
-              <p className="mt-1 text-[13px] text-vj-text-muted">Video, image, text, camera &amp; music visualizers</p>
+              <p className="mt-1 text-[13px] text-vj-text-muted">Video, image, text, camera &amp; visualizers</p>
             </div>
             <div>
-              <p className="font-mono text-[20px] font-semibold tabular-nums text-vj-text">Bundled</p>
-              <p className="mt-1 text-[13px] text-vj-text-muted">LGPL FFmpeg &amp; ffprobe included in installers</p>
+              <p className="font-mono text-[20px] font-semibold tabular-nums text-vj-text">Bundled FFmpeg</p>
+              <p className="mt-1 text-[13px] text-vj-text-muted">No separate install or PATH setup</p>
             </div>
             <div>
               <p className="font-mono text-[20px] font-semibold tabular-nums text-vj-primary-text">$0 · Local</p>
-              <p className="mt-1 text-[13px] text-vj-text-muted">Open source · No accounts, ads, or telemetry</p>
+              <p className="mt-1 text-[13px] text-vj-text-muted">Open source · No accounts or telemetry</p>
             </div>
           </div>
         </section>
 
-        {/* Product Screenshots Showcase (v0.2.88 1920x1080 captures) */}
+        {/* Product Screenshots Showcase (1920x1080 desktop captures) */}
         <section id="screenshots" className="border-t border-vj-border bg-vj-surface-dim py-20 lg:py-24">
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
             <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
               <div className="max-w-[65ch]">
                 <h2 className="text-[clamp(1.75rem,3vw,2.25rem)] font-bold tracking-tight text-vj-text text-balance">
-                  Inside VJexa v0.2.88
+                  Inside VJexa v{displayVersion}
                 </h2>
                 <p className="mt-3 text-[16px] leading-[1.6] text-vj-text-secondary">
-                  Real 1920×1080 desktop captures showing the multi-layer studio, native Direct3D 11
-                  output, bundled FFmpeg diagnostics, and MIDI mapping panel. Select any frame to
-                  inspect full size.
+                  Real 1920×1080 desktop captures. Select any frame to inspect full size.
                 </p>
               </div>
               <p className="font-mono text-[13px] tabular-nums text-vj-text-muted whitespace-nowrap">
@@ -562,8 +540,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                   </h3>
                   <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
                     Adaptive Performance Mode (Auto, Low-End, High) keeps Intel Integrated Graphics
-                    and modest laptops steady. Caps Canvas2D output cleanly when needed, enables Eco
-                    Preview throttling while Screen 2 is live, and trims heavy UI blur and shadows.
+                    and modest laptops steady with Eco Preview throttling when Screen 2 is live.
                   </p>
                 </div>
                 <p className="mt-6 text-[13px] text-vj-text-muted">
@@ -593,7 +570,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         above the taskbar and notifications without stealing focus from Screen 1.
                         Driven by a{' '}
                         <strong className="font-medium text-vj-text">native Direct3D 11</strong>{' '}
-                        Windows x64 renderer with automatic WebView2 fallback.
+                        renderer with automatic WebView2 fallback.
                       </p>
                     </div>
                     <p className="mt-6 text-[13px] text-vj-text-muted">
@@ -614,10 +591,9 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     Decks, MIDI Learn &amp; live safety
                   </h3>
                   <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                    Organize clips in searchable decks with number-key triggers (1–9), map hardware
-                    pads and faders via Web MIDI Learn (Note/CC), and keep instant Blackout (
-                    <span className="font-mono text-[13px]">B</span>), Master Mute (
-                    <span className="font-mono text-[13px]">F6</span>), and Emergency Stop ready.
+                    Searchable decks with number-key triggers (1–9), Web MIDI Learn (Note/CC), and
+                    instant Blackout (<span className="font-mono text-[13px]">B</span>), Master Mute
+                    (<span className="font-mono text-[13px]">F6</span>), and Emergency Stop.
                   </p>
                 </div>
                 <p className="mt-6 text-[13px] text-vj-text-muted">
@@ -636,9 +612,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     Zero-setup bundled FFmpeg
                   </h3>
                   <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                    Setup.exe, MSI, and Microsoft Store MSIX packages bundle static LGPL v2.1+
-                    FFmpeg &amp; ffprobe from BtbN/FFmpeg-Builds—no manual PATH setup needed.
-                    Portable builds support SHA-256 verified download straight from Settings.
+                    Setup, MSI, and MSIX bundle static LGPL v2.1+ FFmpeg &amp; ffprobe from
+                    BtbN/FFmpeg-Builds. Portable supports one-click SHA-256 download in Settings.
                   </p>
                 </div>
                 <p className="mt-6 text-[13px] text-vj-text-muted">
@@ -657,9 +632,8 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                     Offline projects &amp; reliable recovery
                   </h3>
                   <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                    Atomic JSON v2 saves, missing-file relinking, autosave recovery, and Error
-                    Boundary crash protection keep shows intact. No accounts, no ads, no personal
-                    telemetry—full details in our{' '}
+                    Atomic JSON v2 saves, missing-file relinking, and autosave recovery. Zero
+                    accounts, ads, or personal telemetry — see our{' '}
                     <a
                       href={PRIVACY_URL}
                       className="text-vj-primary-text underline decoration-vj-primary-border underline-offset-2 hover:text-vj-text"
@@ -691,8 +665,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                   Bring in videos, images &amp; music
                 </h3>
                 <p className="mt-2.5 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Select files or scan folders recursively. Bundled FFmpeg &amp; ffprobe generate
-                  thumbnails and probe durations immediately without external installs.
+                  Add files or folders — thumbnails and metadata load automatically.
                 </p>
               </div>
               <div className="py-8 md:px-8">
@@ -701,21 +674,16 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                   Layer visuals, effects &amp; audio input
                 </h3>
                 <p className="mt-2.5 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Trigger clips by click, keys 1–9, or MIDI pads. Stack layers with blend modes,
-                  effects, text overlays, camera feeds, and audio visualizers synced to your track
-                  or selected mic/Line-In device.
+                  Trigger clips, stack blends and effects, and sync visualizers to your audio.
                 </p>
               </div>
               <div className="py-8 md:pl-8">
                 <p className="font-mono text-[13px] tabular-nums text-vj-secondary-text">03. Output</p>
                 <h3 className="mt-2 text-[18px] font-semibold text-vj-text">
-                  Go Always-on-Top fullscreen on Screen 2
+                  Go fullscreen on Screen 2
                 </h3>
                 <p className="mt-2.5 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Choose your projector or LED processor display and launch borderless Direct3D 11
-                  fullscreen output without stealing focus. Press{' '}
-                  <span className="font-mono text-[13px]">B</span> for blackout or{' '}
-                  <span className="font-mono text-[13px]">Esc</span> to exit.
+                  Pin borderless output to your projector — <span className="font-mono text-[13px]">B</span> for blackout, <span className="font-mono text-[13px]">Esc</span> to exit.
                 </p>
               </div>
             </div>
@@ -731,8 +699,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                   Specifications
                 </h2>
                 <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                  Built for predictable live performance on modern rigs and older laptops alike.
-                  Honest about what ships today in v{displayVersion}.
+                  Hardware, format, and runtime details for v{displayVersion}.
                 </p>
               </div>
 
@@ -750,7 +717,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                           </th>
                           <td className="px-5 py-3.5 font-mono text-[13px] tabular-nums text-vj-text">
                             {row.label === 'Current release'
-                              ? `v${displayVersion} (Pre-1.0 development)`
+                              ? `v${displayVersion} (Pre-1.0)`
                               : row.value}
                           </td>
                         </tr>
@@ -769,56 +736,44 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
             <div className="overflow-hidden rounded-lg border border-vj-border-strong bg-vj-surface">
               <div className="vj-brand-line h-[2px] w-full" />
               <div className="p-6 sm:p-10">
-                <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
-                  <div className="max-w-[62ch]">
-                    <div className="mb-2 flex flex-wrap items-center gap-2 text-[13px] text-vj-text-muted">
-                      <span>Windows x64</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums text-vj-primary-text">v{displayVersion}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>Direct GitHub Releases &amp; Microsoft Store</span>
-                    </div>
-                    <h2 className="text-[clamp(1.75rem,3vw,2.5rem)] font-bold tracking-tight text-vj-text text-balance">
-                      Download VJexa for Windows
-                    </h2>
-                    <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
-                      Pick the Setup installer, MSI package, standalone Portable executable, or
-                      Microsoft Store MSIX edition. Every direct release package includes SHA-256
-                      checksums.
-                    </p>
-                    <p className="mt-2.5 text-[12px] leading-relaxed text-vj-text-muted">
-                      Free code signing provided by{' '}
-                      <a
-                        href="https://signpath.io/"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-vj-text-secondary underline decoration-vj-border-strong underline-offset-2 transition-colors hover:text-vj-primary-text"
-                      >
-                        SignPath.io
-                      </a>
-                      , certificate by{' '}
-                      <a
-                        href="https://signpath.org/"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-vj-text-secondary underline decoration-vj-border-strong underline-offset-2 transition-colors hover:text-vj-primary-text"
-                      >
-                        SignPath Foundation
-                      </a>{' '}
-                      (approval pending). For direct GitHub builds, verify your download against{' '}
-                      <span className="font-mono text-vj-text-secondary">SHA256SUMS.txt</span> on the
-                      release page if Windows displays &ldquo;Unknown publisher.&rdquo;
-                    </p>
+                <div className="max-w-[65ch]">
+                  <div className="mb-2 flex flex-wrap items-center gap-2 text-[13px] text-vj-text-muted">
+                    <span>Windows x64</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-vj-primary-text">v{displayVersion}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>GitHub Releases &amp; Microsoft Store</span>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={onLaunchStudio}
-                    className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-md border border-vj-border-strong bg-vj-surface-elevated px-5 py-2.5 text-[14px] font-medium text-vj-text whitespace-nowrap transition-colors hover:border-vj-primary hover:bg-vj-primary-soft cursor-pointer"
-                  >
-                    <Play className="h-4 w-4 text-vj-primary" />
-                    Open Web Preview
-                  </button>
+                  <h2 className="text-[clamp(1.75rem,3vw,2.5rem)] font-bold tracking-tight text-vj-text text-balance">
+                    Download VJexa for Windows
+                  </h2>
+                  <p className="mt-3 text-[15px] leading-[1.6] text-vj-text-secondary">
+                    Choose your installer format below. Direct GitHub builds include SHA-256
+                    checksums.
+                  </p>
+                  <p className="mt-2.5 text-[12px] leading-relaxed text-vj-text-muted">
+                    Free code signing provided by{' '}
+                    <a
+                      href="https://signpath.io/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-vj-text-secondary underline decoration-vj-border-strong underline-offset-2 transition-colors hover:text-vj-primary-text"
+                    >
+                      SignPath.io
+                    </a>
+                    , certificate by{' '}
+                    <a
+                      href="https://signpath.org/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-vj-text-secondary underline decoration-vj-border-strong underline-offset-2 transition-colors hover:text-vj-primary-text"
+                    >
+                      SignPath Foundation
+                    </a>{' '}
+                    (approval pending). Verify direct builds with{' '}
+                    <span className="font-mono text-vj-text-secondary">SHA256SUMS.txt</span> on the
+                    release page if Windows warns &ldquo;Unknown publisher.&rdquo;
+                  </p>
                 </div>
 
                 <div className="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -841,8 +796,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         VJexa-*-Setup.exe (NSIS)
                       </p>
                       <p className="mt-3 text-[13px] leading-[1.55] text-vj-text-secondary">
-                        Bundles LGPL FFmpeg &amp; ffprobe out of the box. Preserves projects and
-                        settings on upgrade.
+                        Full installer with bundled FFmpeg. Preserves projects on upgrade.
                       </p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 text-[13px] font-semibold text-vj-primary-text group-hover:underline">
@@ -870,8 +824,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         ID: {MS_STORE_ID}
                       </p>
                       <p className="mt-3 text-[13px] leading-[1.55] text-vj-text-secondary">
-                        Signed MSIX package with bundled FFmpeg and automatic updates handled by
-                        Microsoft Store.
+                        Signed Store build with automatic updates and bundled FFmpeg.
                       </p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 text-[13px] font-semibold text-vj-text group-hover:text-vj-primary-text">
@@ -899,8 +852,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         VJexa-*.msi
                       </p>
                       <p className="mt-3 text-[13px] leading-[1.55] text-vj-text-secondary">
-                        Native Windows Installer with bundled FFmpeg &amp; ffprobe for managed venue
-                        or church PCs.
+                        Standard Windows Installer for managed venue or church PCs.
                       </p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 text-[13px] font-semibold text-vj-text group-hover:text-vj-primary-text">
@@ -928,8 +880,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                         VJexa-*-Portable.exe
                       </p>
                       <p className="mt-3 text-[13px] leading-[1.55] text-vj-text-secondary">
-                        Run straight from a USB drive or show folder. Optional one-click SHA-256
-                        FFmpeg setup inside Settings.
+                        Runs from USB or a folder. Optional one-click FFmpeg in Settings.
                       </p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 text-[13px] font-semibold text-vj-secondary-text group-hover:underline">
@@ -942,7 +893,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
                 <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-vj-border pt-5 text-[13px] text-vj-text-muted">
                   <span className="inline-flex items-center gap-2">
                     <RefreshCw className="h-3.5 w-3.5 text-vj-primary" />
-                    Rolling stable releases on GitHub with SHA-256 checksums and signed updater metadata.
+                    Rolling stable releases on GitHub with signed updater metadata.
                   </span>
                   <div className="flex flex-wrap items-center gap-4">
                     <a
@@ -977,8 +928,7 @@ export function LandingPage({ onLaunchStudio }: LandingPageProps) {
               Frequently asked questions
             </h2>
             <p className="mt-3 text-[15px] text-vj-text-secondary">
-              Direct answers on Direct3D 11 requirements, bundled FFmpeg, dual-monitor output, MIDI
-              controllers, privacy, and Microsoft Store availability.
+              Quick answers on setup, hardware, formats, and licensing.
             </p>
 
             <div className="mt-10 divide-y divide-vj-border border-y border-vj-border">

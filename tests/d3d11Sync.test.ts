@@ -554,6 +554,73 @@ describe('D3D11 transform and extended effect payload mapping', () => {
     expect(multi.hue_shift_deg).toBeCloseTo(60, 4);
     expect(multi.rgb_split).toBeCloseTo(50, 4);
   });
+
+  it('modulates static image opacity, scale, rotation, hue, and rgbSplit from live beat frames', () => {
+    const imageLayer = {
+      id: 'img-mod',
+      name: 'Reactive Poster',
+      clipId: null,
+      assetId: null,
+      path: 'C:\\media\\poster.png',
+      mediaType: 'image' as const,
+      sourceUrl: '',
+      zIndex: 0,
+      enabled: true,
+      playing: false,
+      fadeFactor: 1,
+      loop: false,
+      mute: true,
+      speed: 1,
+      volume: 0,
+      opacity: 100,
+      blendMode: 'normal' as const,
+      positionMs: 0,
+      durationMs: 0,
+      effects: {
+        brightness: 100,
+        contrast: 100,
+        saturation: 100,
+        hue: 0,
+        hueShiftDeg: 0,
+        blur: 0,
+        invert: false,
+        mirror: false,
+        offsetX: 0,
+        offsetY: 0,
+        scaleX: 1,
+        scaleY: 1,
+        rotationDeg: 0,
+        vignette: 0,
+        rgbSplit: 0,
+      },
+      audioMod: {
+        enabled: true,
+        source: 'beat' as const,
+        opacityAmount: 0.4,
+        scaleAmount: 0.6,
+        rotationDegAmount: -20,
+        hueShiftDegAmount: 90,
+        rgbSplitAmount: 0.25,
+      },
+    };
+
+    const beatFrame = { bass: 0.9, mid: 0.4, high: 0.2, energy: 0.6, beat: 0.5 };
+    const multi = buildNativeMultiLayerState(imageLayer, beatFrame);
+    expect(multi.opacity).toBeCloseTo(80, 4);
+    expect(multi.scale_x).toBeCloseTo(1.15, 4);
+    expect(multi.scale_y).toBeCloseTo(1.15, 4);
+    expect(multi.rotation_deg).toBeCloseTo(-10, 4);
+    expect(multi.hue_shift_deg).toBeCloseTo(45, 4);
+    expect(multi.rgb_split).toBeCloseTo(12.5, 4);
+
+    const single = buildD3d11EffectsPayload(imageLayer, 1, beatFrame);
+    expect(single.opacity).toBeCloseTo(0.8, 4);
+    expect(single.scaleX).toBeCloseTo(1.15, 4);
+    expect(single.scaleY).toBeCloseTo(1.15, 4);
+    expect(single.rotationRad).toBeCloseTo((10 * Math.PI) / 180, 4);
+    expect(single.hueShiftRad).toBeCloseTo((45 * Math.PI) / 180, 4);
+    expect(single.rgbSplit).toBeCloseTo(0.00625, 4);
+  });
 });
 
 describe('native DirectWrite text sync contract', () => {

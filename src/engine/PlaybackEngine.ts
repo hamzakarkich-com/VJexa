@@ -179,10 +179,15 @@ export class PlaybackEngine {
   }
 
   public setMicVisualizerFrame(frame: VisualizerSyncFrame | null): void {
+    const hadFrame = this.micVisualizerFrame !== null;
     this.micVisualizerFrame = frame;
-    if (frame && this.hasActiveMicVisualizer()) {
+    if ((frame || hadFrame) && (this.hasActiveMicVisualizer() || this.hasActiveAudioModLayer())) {
       this.listeners.forEach((fn) => fn());
-      this.throttledVisualizerSync();
+      if (frame) {
+        this.throttledVisualizerSync();
+      } else {
+        this.pushSyncSnapshot(true);
+      }
     }
   }
 
@@ -192,16 +197,58 @@ export class PlaybackEngine {
     );
   }
 
+  private hasActiveAudioModLayer(): boolean {
+    return this.layers.some(
+      (l) => l.enabled && l.opacity > 0.001 && l.fadeFactor > 0.001 && hasActiveAudioMod(l.audioMod)
+    );
+  }
+
+  private hasActiveAudioModSignal(): boolean {
+    if (this.audioPulse > 0.01 || this.micVisualizerFrame !== null) return true;
+    return this.layers.some(
+      (l) =>
+        l.enabled &&
+        l.mediaType === 'audio' &&
+        (l.playing || l.visualizerConfig?.source === 'mic' || this.externalVisualizerFrames.has(l.id))
+    );
+  }
+
+  /**
+   * Resolves the live audio-modulation signal using the same priority order as
+   * the Preview Monitor: active visualizer frame → live mic frame → audio pulse.
+   */
+  public getAudioModSignalFrame(): AudioModSignalFrame | null {
+    const frames = this.collectVisualizerFrames();
+    if (frames) {
+      const first = Object.values(frames)[0];
+      if (first) return first;
+    }
+    if (this.micVisualizerFrame) return this.micVisualizerFrame;
+    if (this.audioPulse > 0.001) {
+      const p = clamp(this.audioPulse, 0, 1);
+      return {
+        bass: p,
+        mid: p * 0.7,
+        high: p * 0.4,
+        energy: p,
+        beat: p > 0.65 ? (p - 0.65) / 0.35 : 0,
+      };
+    }
+    return null;
+  }
+
   public hasActiveMotion(): boolean {
     if (this.blackout) return false;
     if (this.flashActive || this.audioPulse > 0.01) return true;
     if (this.fadeRafs.size > 0) return true;
+    const modSignalActive = this.hasActiveAudioModSignal();
     return this.layers.some(
       (l) =>
         l.enabled &&
         ((l.mediaType === 'video' && l.playing) ||
           l.mediaType === 'camera' ||
-          (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')))
+          (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')) ||
+          (modSignalActive && l.opacity > 0.001 && l.fadeFactor > 0.001 && hasActiveAudioMod(l.audioMod)))
     );
   }
 
@@ -227,10 +274,14 @@ export class PlaybackEngine {
         getMediaDimensions: (id) => this.getMediaDimensions(id),
       }
     );
+    const modSignalActive = this.hasActiveAudioModSignal();
     const targets: HTMLVideoElement[] = [];
     for (const layer of visible) {
       if (layer.mediaType === 'camera') return null;
       if (layer.mediaType === 'audio' && (layer.playing || layer.visualizerConfig?.source === 'mic')) {
+        return null;
+      }
+      if (modSignalActive && hasActiveAudioMod(layer.audioMod)) {
         return null;
       }
       if (layer.mediaType === 'video' && layer.playing && !layer.ended) {
@@ -569,7 +620,22 @@ export class PlaybackEngine {
         seekSeq: this.layerSeekSeq.get(l.id) ?? 0,
       })),
       visualizerFrames: this.collectVisualizerFrames(),
+      audioModFrame: this.buildCompactAudioModFrame(),
     };
+  }
+
+  private buildCompactAudioModFrame(): SceneSyncMessage['audioModFrame'] | undefined {
+    if (!this.hasActiveAudioModLayer()) return undefined;
+    const frame = this.getAudioModSignalFrame();
+    if (!frame) return undefined;
+    const compact: NonNullable<SceneSyncMessage['audioModFrame']> = {
+      bass: frame.bass ?? 0,
+      mid: frame.mid ?? 0,
+      high: frame.high ?? 0,
+    };
+    if (frame.energy !== undefined) compact.energy = frame.energy;
+    if (frame.beat !== undefined) compact.beat = frame.beat;
+    return compact;
   }
 
   private collectVisualizerFrames(): Record<string, VisualizerSyncFrame> | undefined {
@@ -627,10 +693,19 @@ export class PlaybackEngine {
 
   /** Feeds FFT frames sampled from native WASAPI audio into preview/D3D11 visualizers. */
   public setExternalVisualizerFrame(layerId: string, frame: VisualizerSyncFrame | null): void {
+    const hadFrame = this.externalVisualizerFrames.has(layerId);
     if (!frame) {
       this.externalVisualizerFrames.delete(layerId);
     } else {
       this.externalVisualizerFrames.set(layerId, frame);
+    }
+    if ((frame || hadFrame) && this.hasActiveAudioModLayer()) {
+      this.listeners.forEach((fn) => fn());
+      if (frame) {
+        this.throttledVisualizerSync();
+      } else {
+        this.pushSyncSnapshot(true);
+      }
     }
   }
 
@@ -2646,23 +2721,7 @@ export class PlaybackEngine {
   private resolveModSignalFrame(visible: ReadonlyArray<LayerState>): AudioModSignalFrame | null {
     const needsMod = visible.some((l) => hasActiveAudioMod(l.audioMod));
     if (!needsMod) return null;
-    const frames = this.collectVisualizerFrames();
-    if (frames) {
-      const first = Object.values(frames)[0];
-      if (first) return first;
-    }
-    if (this.micVisualizerFrame) return this.micVisualizerFrame;
-    if (this.audioPulse > 0.001) {
-      const p = clamp(this.audioPulse, 0, 1);
-      return {
-        bass: p,
-        mid: p * 0.7,
-        high: p * 0.4,
-        energy: p,
-        beat: p > 0.65 ? (p - 0.65) / 0.35 : 0,
-      };
-    }
-    return null;
+    return this.getAudioModSignalFrame();
   }
 
   private resolveLayerAudioMod(

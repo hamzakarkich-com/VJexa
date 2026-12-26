@@ -6,6 +6,7 @@ import {
   computeImageCacheKey,
   computePreScaleDimensions,
   computeSceneVisualSignature,
+  computeVisibleLayers,
   getDirectMediaLayerId,
   hasNonNativeD3d11ImageLayer,
   hasVisibleImageLayer,
@@ -101,6 +102,29 @@ describe('getDirectMediaLayerId', () => {
             makeImageLayer({ id: 'vid-1', mediaType: 'video', zIndex: 1 }),
             makeImageLayer({ id: 'img-1', mediaType: 'image', zIndex: 2 }),
           ],
+        })
+      )
+    ).toBeNull();
+    const activeMod = {
+      enabled: true,
+      source: 'bass' as const,
+      opacityAmount: 0,
+      scaleAmount: 0.4,
+      rotationDegAmount: 0,
+      hueShiftDegAmount: 0,
+      rgbSplitAmount: 0,
+    };
+    expect(
+      getDirectMediaLayerId(
+        makeSnapshot({
+          layers: [makeImageLayer({ id: 'img-mod', mediaType: 'image', audioMod: activeMod })],
+        })
+      )
+    ).toBeNull();
+    expect(
+      getDirectMediaLayerId(
+        makeSnapshot({
+          layers: [makeImageLayer({ id: 'vid-mod', mediaType: 'video', audioMod: activeMod })],
         })
       )
     ).toBeNull();
@@ -206,6 +230,61 @@ describe('computeSceneVisualSignature & isStaticScene', () => {
     expect(isStaticScene(makeSnapshot({ layers: [makeImageLayer({ mediaType: 'camera' })] }))).toBe(false);
     expect(isStaticScene(makeSnapshot({ layers: [makeImageLayer({ fadeFactor: 0.4 })] }))).toBe(false);
     expect(isStaticScene(makeSnapshot({ flashActive: true }))).toBe(false);
+    expect(
+      isStaticScene(
+        makeSnapshot({
+          layers: [
+            makeImageLayer({
+              audioMod: {
+                enabled: true,
+                source: 'beat',
+                opacityAmount: 0.2,
+                scaleAmount: 0.3,
+                rotationDegAmount: 0,
+                hueShiftDegAmount: 0,
+                rgbSplitAmount: 0,
+              },
+            }),
+          ],
+        })
+      )
+    ).toBe(false);
+  });
+
+  it('tracks live audioModFrame changes in signature and disables occlusion culling for audioMod layers', () => {
+    const activeMod = {
+      enabled: true,
+      source: 'energy' as const,
+      opacityAmount: 0.3,
+      scaleAmount: 0.5,
+      rotationDegAmount: 0,
+      hueShiftDegAmount: 0,
+      rgbSplitAmount: 0,
+    };
+    const silentSnap = makeSnapshot({
+      layers: [makeImageLayer({ audioMod: activeMod })],
+      audioModFrame: { bass: 0, mid: 0, high: 0, energy: 0, beat: 0 },
+    });
+    const loudSnap = makeSnapshot({
+      layers: [makeImageLayer({ audioMod: activeMod })],
+      audioModFrame: { bass: 0.8, mid: 0.5, high: 0.2, energy: 0.7, beat: 0.4 },
+    });
+    expect(computeSceneVisualSignature(loudSnap)).not.toBe(
+      computeSceneVisualSignature(silentSnap)
+    );
+
+    const cull = computeVisibleLayers(
+      [
+        makeImageLayer({ id: 'bg', zIndex: 0 }),
+        makeImageLayer({ id: 'top-mod', zIndex: 1, audioMod: activeMod }),
+      ],
+      1920,
+      1080,
+      'cover',
+      { masterOpacity: 100 }
+    );
+    expect(cull.visible.map((l) => l.id)).toEqual(['bg', 'top-mod']);
+    expect(cull.culledCount).toBe(0);
   });
 });
 

@@ -1,5 +1,10 @@
-import type { FitMode, LayerEffects, SceneSyncMessage, TextLayerConfig } from '../types';
-import { hasActiveAudioMod, hasActiveEffects, hasActiveTransform } from './media';
+import type { AudioModConfig, FitMode, LayerEffects, SceneSyncMessage, TextLayerConfig } from '../types';
+import {
+  hasActiveAudioMod,
+  hasActiveEffects,
+  hasActiveTransform,
+  type AudioModSignalFrame,
+} from './media';
 import { isIdentityOutputMapping } from './outputMapping';
 
 /**
@@ -30,7 +35,8 @@ export function getDirectMediaLayerId(snapshot: SceneSyncMessage): string | null
     only.fadeFactor < 0.999 ||
     only.opacity < 99.9 ||
     only.blendMode !== 'normal' ||
-    hasActiveEffects(only.effects)
+    hasActiveEffects(only.effects) ||
+    hasActiveAudioMod(only.audioMod)
   ) {
     return null;
   }
@@ -127,6 +133,7 @@ export function isStaticScene(snapshot: SceneSyncMessage): boolean {
     if (l.mediaType === 'camera') return false;
     if (l.mediaType === 'audio' && (l.playing || l.visualizerConfig?.source === 'mic')) return false;
     if (l.mediaType === 'video' && l.playing && !l.ended) return false;
+    if (l.opacity > 0.001 && hasActiveAudioMod(l.audioMod)) return false;
   }
   return true;
 }
@@ -143,6 +150,7 @@ export interface CullableLayer {
   fadeFactor: number;
   fadingOut?: boolean;
   effects?: Partial<LayerEffects>;
+  audioMod?: Partial<AudioModConfig>;
 }
 
 export interface OcclusionCullOptions {
@@ -240,6 +248,7 @@ export function computeVisibleLayers<T extends CullableLayer>(
 
     const hasBlur = (l.effects?.blur ?? 0) > 0.001;
     const isTransformed = hasActiveTransform(l.effects);
+    const hasMod = hasActiveAudioMod(l.audioMod);
     const isOpaqueFullBlend =
       l.blendMode === 'normal' &&
       l.opacity >= 99.9 &&
@@ -247,7 +256,8 @@ export function computeVisibleLayers<T extends CullableLayer>(
       rawFade >= 0.999 &&
       !l.fadingOut &&
       !hasBlur &&
-      !isTransformed;
+      !isTransformed &&
+      !hasMod;
     if (!isOpaqueFullBlend) continue;
 
     if (cw <= 0 || ch <= 0) continue;
@@ -516,6 +526,18 @@ export function computeSceneVisualSignature(snapshot: SceneSyncMessage): string 
     return `${header}||`;
   }
 
+  const hasVisibleMod = visible.some((l) => hasActiveAudioMod(l.audioMod));
+  const vizFirst =
+    hasVisibleMod && snapshot.visualizerFrames
+      ? Object.values(snapshot.visualizerFrames)[0] ?? null
+      : null;
+  const modSigFrame: AudioModSignalFrame | null = hasVisibleMod
+    ? (snapshot.audioModFrame ?? vizFirst)
+    : null;
+  const modSigToken = modSigFrame
+    ? `|mod:${Math.round((modSigFrame.bass ?? 0) * 50)},${Math.round((modSigFrame.mid ?? 0) * 50)},${Math.round((modSigFrame.high ?? 0) * 50)},${Math.round((modSigFrame.energy ?? 0) * 50)},${Math.round((modSigFrame.beat ?? 0) * 50)}`
+    : '';
+
   const parts = visible.map((l) =>
     [
       l.id,
@@ -539,7 +561,7 @@ export function computeSceneVisualSignature(snapshot: SceneSyncMessage): string 
     ].join(':')
   );
 
-  return `${header}||${parts.join(';')}`;
+  return `${header}${modSigToken}||${parts.join(';')}`;
 }
 
 export function computeImageCacheKey(
