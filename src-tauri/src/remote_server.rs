@@ -51,7 +51,6 @@ struct RunningServer {
     shutdown: Arc<AtomicBool>,
     clients: Arc<Mutex<Vec<ClientHandle>>>,
     client_count: Arc<AtomicUsize>,
-    next_client_id: Arc<AtomicUsize>,
     last_state_json: Arc<Mutex<Option<String>>>,
 }
 
@@ -131,13 +130,12 @@ impl RemoteServerState {
         let shutdown = Arc::new(AtomicBool::new(false));
         let clients: Arc<Mutex<Vec<ClientHandle>>> = Arc::new(Mutex::new(Vec::new()));
         let client_count = Arc::new(AtomicUsize::new(0));
-        let next_client_id = Arc::new(AtomicUsize::new(1));
         let last_state_json: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_clients = Arc::clone(&clients);
         let accept_count = Arc::clone(&client_count);
-        let accept_next_id = Arc::clone(&next_client_id);
+        let accept_next_id = AtomicUsize::new(1);
         let accept_state = Arc::clone(&last_state_json);
         let accept_pin = pin.clone();
 
@@ -196,7 +194,6 @@ impl RemoteServerState {
             shutdown,
             clients,
             client_count,
-            next_client_id,
             last_state_json,
         });
         drop(guard);

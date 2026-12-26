@@ -27,7 +27,6 @@ import {
 import heroStageImg from '../assets/images/vjexa_hero_stage_1797975064207.webp';
 import multilayerDeskImg from '../assets/images/vjexa_multilayer_visual_1797975064520.webp';
 import projectionOutputImg from '../assets/images/vjexa_projection_output_1797975065453.webp';
-import { StoreScreenshotsCarousel } from './StoreScreenshotsCarousel';
 
 const RELEASES_URL = 'https://github.com/hamzakarkich/VJexa/releases';
 const STABLE_RELEASE_URL = 'https://github.com/hamzakarkich/VJexa/releases/tag/stable';
@@ -481,8 +480,6 @@ export function LandingPage({ onLaunchStudio, onOpenPrivacy }: LandingPageProps)
                 </figure>
               ))}
             </div>
-
-            <StoreScreenshotsCarousel />
           </div>
         </section>
 
